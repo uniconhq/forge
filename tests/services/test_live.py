@@ -22,7 +22,7 @@ import pytest
 
 from forge.adapters.fakes import FakeForge
 from forge.db.tables import Session as SessionRow
-from forge.domain.ids import OrgId
+from forge.domain.ids import OrgId, RunId
 from forge.domain.live import CHANNEL, Audience, Nudge, NudgeKind, read_payload
 from forge.domain.roles import Role, RoleGrant, Scope, contest_scope, task_scope
 from forge.domain.submissions import SubmittedInput
@@ -41,7 +41,6 @@ from tests.services.conftest import (
     signed_in,
     upload,
 )
-from tests.services.test_steps import _job, _mint, _to_run
 
 SOURCE = b"print(1)\n"
 
@@ -88,27 +87,30 @@ async def test_each_status_change_of_a_grading_publishes_its_id_once(
     acme: Acme,
     entered: Entered,
     listening: psycopg.AsyncConnection,
-    clock: FakeClock,
 ) -> None:
     grading = await _submit(setup, acme, entered)
     queued_and_dispatched = await _heard(listening)
 
-    [first, *_] = await _to_run(setup, grading, "grading")
-    await _job(setup, grading, first, await _mint(setup, grading, "grading", first))
-    running = await _heard(listening)
-    # Staff cancel only a grading in system_error: this one is past its
-    # deadline, which writes nothing and so nudges nobody.
     async with setup.unit_of_work() as ctx:
-        running_row = await gradings.find(ctx, grading)
-        assert running_row is not None and running_row.deadline_at is not None
-        clock.set(running_row.deadline_at)
+        row = await gradings.find(ctx, grading)
+        assert row is not None and row.run_id is not None
+        run = RunId(row.run_id)
+    acme.fake.ci.begin(run)
+    await gradings.sweep(setup)
+    running = await _heard(listening)
+    # Staff cancel only a grading in system_error: this one's run ended with
+    # nothing uploaded, which the sweep reads.
+    acme.fake.ci.end(run, "failure")
+    await gradings.sweep(setup)
+    failed = await _heard(listening)
     manager = await organiser(setup, acme.fake, 7, task_scope(entered.task), Role.MANAGER)
     await gradings.cancel(setup, manager, grading, "The checker crashed; this one is not counted.")
     cancelled = await _heard(listening)
 
-    for heard in (queued_and_dispatched, running, cancelled):
+    every = (queued_and_dispatched, running, failed, cancelled)
+    for heard in every:
         assert {(nudge.kind, nudge.id) for nudge in heard} == {(NudgeKind.GRADING, str(grading))}
-    assert [len(heard) for heard in (queued_and_dispatched, running, cancelled)] == [2, 1, 1]
+    assert [len(heard) for heard in every] == [2, 1, 1, 1]
     nudge = cancelled[0]
     assert (nudge.user, nudge.entrant, nudge.scope, nudge.contest) == (
         None,

@@ -173,6 +173,7 @@ from forge.services import (
     scores,
     sessions,
     submitters,
+    task_files,
     task_save,
     timelines,
     uploads,
@@ -425,9 +426,7 @@ async def _uncounted(ctx: Context, workspace: WorkspaceId, task: TaskId) -> set[
     `submissions.max`, by the rule a delayed one is graded again by
     (`gradings.place_of`): those none of whose attempts finished with a
     result and whose latest is a cancel or over the limit, void as on the
-    leaderboards, or reads as a system error, delayed. Whether the CI lost a run
-    is not asked here, under the submit's holds: such a run counts until a
-    read finds it lost and its retry starts.
+    leaderboards, or reads as a system error, delayed.
     """
     rows = (
         await ctx.db.execute(
@@ -440,7 +439,7 @@ async def _uncounted(ctx: Context, workspace: WorkspaceId, task: TaskId) -> set[
     return {
         submission
         for submission, attempts in grouped.items()
-        if gradings.place_of(ctx, attempts) is not Place.HOLDS
+        if gradings.place_of(attempts) is not Place.HOLDS
     }
 
 
@@ -1009,10 +1008,11 @@ async def preview(
             [Problem(path=("moment",), message=f"Preview at {joined(list(PREVIEW_MOMENTS))}.")],
         )
     head = await ctx.forge.content.list_files(PLATFORM, task)
+    request = (await task_files.read_at(ctx, task, head.version)).request
     checked = await ctx.memo.remembered(
         f"preview.checked.{task}.{head.version}",
         CHECKED_KEPT,
-        lambda: task_save.check(ctx, PLATFORM, task, head, {}),
+        lambda: task_save.check(ctx, PLATFORM, task, head, {}, request),
     )
     if checked.errors:
         raise InvalidDefinition(TASK_FILE, list(checked.errors))
@@ -1160,9 +1160,6 @@ async def _read(
     grouped: dict[int, list[Grading]] = {}
     for row in rows:
         grouped.setdefault(row.submission_number, []).append(row)
-    latest = [_latest(found) for found in grouped.values()]
-    gone = await gradings.lost(ctx, latest)
-    await gradings.notice(ctx, latest, gone)
     chosen = None if everything or not grouped else await _chosen_by_leaderboards(ctx, reading)
     return [
         await _submission(
@@ -1171,7 +1168,6 @@ async def _read(
             found,
             min(row.submitted_at for row in grouped[found]),
             grouped[found],
-            gone,
             chosen,
             everything=everything,
         )
@@ -1195,26 +1191,19 @@ async def _chosen_by_leaderboards(ctx: Context, reading: Reading) -> leaderboard
     )
 
 
-def _latest(rows: Sequence[Grading]) -> Grading:
-    """The latest attempt among `rows`, the attempts of one submission."""
-    return max(rows, key=lambda row: row.attempt)
-
-
 async def _submission(
     ctx: Context,
     reading: Reading,
     number: int,
     at: datetime,
     rows: Sequence[Grading],
-    lost: frozenset[uuid.UUID] = frozenset(),
     chosen: leaderboards.Chosen | None = None,
     *,
     everything: bool = False,
 ) -> Submission:
     """The submission as its owner reads it, by the attempt of its grading
-    that counts (`scores.counted`), with `lost` naming the gradings whose
-    runs the CI has lost and `chosen` what the leaderboards' cells counted of
-    the row's submissions; with `everything`, as organisers read it.
+    that counts (`scores.counted`), with `chosen` what the leaderboards'
+    cells counted of the row's submissions; with `everything`, as organisers read it.
     """
     settings = reading.settings
     task = reading.published.name
@@ -1225,7 +1214,7 @@ async def _submission(
         ctx, contest, ctx.forge.workspaces.owner_of(reading.workspace)
     )
     row = scores.counted(rows)
-    status = gradings.status_of(ctx, row, lost)
+    status = GradingStatus(row.status)
     reveal_at = await timelines.reveal(ctx, contest, settings, task)
     result = await _result(
         ctx,
@@ -1297,7 +1286,8 @@ async def _runs(
     everything: bool,
 ) -> Result:
     """A grading as its reader sees it now, from its row (11.3): its
-    values worked out on read (`scores.run_scored`) and shown by what the
+    values worked out on read from it and its score rows
+    (`scores.run_scored`) and shown by what the
     task's latest publication shows now, `after_release` while its results
     are released (`run_showing.shown`, 9.4), so a group moved to `always`
     shows its runs even where its plan did not show them. Its values are
@@ -1318,7 +1308,8 @@ async def _runs(
         if not entries_open(number, counted.shown):
             # Worked out with no mark, so it reads as a submission with none.
             marks = {}
-    scored = await scores.run_scored(ctx, current, settings, extension, row, marks)
+    own = (await scores.score_rows(ctx, [row])).get(row.id, [])
+    scored = await scores.run_scored(ctx, current, settings, extension, row, own, marks)
     released = not everything and await entrant_view.results_released(ctx, current.id)
     coming = reveal_at if reveal_at is not None and not revealed and not everything else None
     return _told(

@@ -11,7 +11,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from forge.db.tables import EnvironmentPreparation
-from forge.domain.environment import LOCK_PATH, Environment, EnvironmentLock, PreparationStatus
+from forge.domain.environment import Environment, EnvironmentLock, PreparationStatus
 from forge.domain.errors import NotFound, PortError, Rejected, TooLarge
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId, VersionId
@@ -22,7 +22,6 @@ from forge.runtime.actions import action
 from forge.runtime.context import Context
 from forge.services.access import Organiser, require
 from forge.services.task_save.records import Preparing, Published
-from forge.services.task_save.writing import _landed_under
 
 log = get_logger(__name__)
 
@@ -159,22 +158,9 @@ async def start(
                 return
             if not await later.forge.content.may_write(task, organiser.user.id):
                 raise Rejected("You no longer have permission to write this task.")
-            locked = await later.forge.content.save_files(
-                PLATFORM,
-                task,
-                {LOCK_PATH: lock.to_bytes()},
-                expected={LOCK_PATH: head.tokens.get(LOCK_PATH)},
-                message="Prepare packages",
-                author=organiser.user.id,
-            )
-            if await _landed_under(later, PLATFORM, task, head, locked, {LOCK_PATH}):
-                raise Rejected("The task changed while its packages were prepared. Save again.")
-            # The row stays locked through both writes. A later save waits,
+            # The row stays locked through the write. A later save waits,
             # then replaces this preparation before changing the task.
-            current = await _current(later, identity)
-            if current is None:
-                return
-            result = await publish(later, lock, locked)
+            result = await publish(later, lock, head.version)
             current.status = "ready"
             current.result = json.loads(json.dumps(asdict(result), default=str))
         except _Replaced:

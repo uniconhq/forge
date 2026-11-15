@@ -7,13 +7,12 @@ a run log's URL stops working when it expires.
 """
 
 import hashlib
+import io
 import uuid
-from datetime import timedelta
 
 import pytest
 
 from forge.adapters.fakes import FakeForge
-from forge.domain.clock import FakeClock
 from forge.domain.errors import Forbidden, NotFound, Rejected, Unavailable
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import OrgId, PrimitiveId, SubmissionId, TaskId, WorkspaceId
@@ -152,27 +151,13 @@ async def test_an_object_belongs_to_the_place_it_was_sent_to(fake: FakeForge) ->
     assert not await fake.uploads.holds(task_repo, as_=bob, digest=digest, size=size)
 
 
-async def test_a_machine_writes_a_result_through_its_url(fake: FakeForge) -> None:
-    url = fake.objects.put_url("logs/g/1.log", expires_in=timedelta(hours=1))
+async def test_the_platform_writes_a_result_and_reads_it_under_a_bound(fake: FakeForge) -> None:
+    await fake.objects.write("logs/g/1.log", io.BytesIO(b"log"))
 
-    fake.objects.put(url, b"log")
-
-    assert url.startswith("http://machines.test/unicon-results/logs/g/1.log")
     assert await fake.objects.read("logs/g/1.log") == b"log"
     assert await fake.objects.read("logs/g/1.log", max_size=3) == b"log"
     with pytest.raises(Rejected):
         await fake.objects.read("logs/g/1.log", max_size=2)
-
-
-async def test_a_result_url_stops_working_when_it_expires(
-    fake: FakeForge, clock: FakeClock
-) -> None:
-    url = fake.objects.put_url("logs/g/2.log", expires_in=timedelta(hours=1))
-
-    clock.advance(timedelta(hours=1, seconds=1))
-
-    with pytest.raises(Forbidden):
-        fake.objects.put(url, b"late")
     with pytest.raises(NotFound):
         await fake.objects.read("logs/g/2.log")
 

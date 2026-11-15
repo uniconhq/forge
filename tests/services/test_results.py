@@ -40,15 +40,14 @@ from forge.services import (
     gradings,
     landing,
     results,
-    steps,
-    task_save,
+    run_read,
     tasks,
     timelines,
 )
 from forge.services.results import ResultsState
 from forge.services.task_save import Draft, Published
 from forge.services.task_save.records import Preparing
-from forge.testing import FakeClock, prepared
+from forge.testing import FakeClock, prepared, save_task
 from tests.services.conftest import SPRING, Acme
 from tests.services.test_pipelines import (
     AFTER_CLOSE,
@@ -86,6 +85,8 @@ DROPPED = RELEASING.replace(
 )
 """RELEASING with its released runs' inputs no longer shown."""
 CONTEST = Scope("acme", "spring")
+SAMPLES = {"samples/1.in", "samples/2.in"}
+"""The inputs of islands' sample runs."""
 
 
 async def _release(setup: Setup, acme: Acme, task: TaskId) -> bool:
@@ -136,7 +137,8 @@ async def test_an_entrant_reads_the_runs_its_grading_showed_alone_until_the_reve
 ) -> None:
     clock.set(BEFORE_CLOSE)
     islands, session = await _graded_submission(setup, acme, RELEASING)
-    # st1 moved to always shows r3 for new gradings; this one did not show it.
+    # st1 moved to always shows tests/3.in's run for new gradings; this one
+    # did not show it.
     sooner = RELEASING.replace(
         "values: [sample_score, sample_time]", "values: [sample_score, sample_time, st1]"
     ).replace("      values: [st1]\n", "")
@@ -147,7 +149,7 @@ async def test_an_entrant_reads_the_runs_its_grading_showed_alone_until_the_reve
     async def st1() -> Any:
         return _values(await _grading(setup, session, islands))["st1"]
 
-    # From the runs this grading showed st1 reads r3, which it did not show,
+    # From the runs this grading showed st1 reads tests/3.in's, which it did not show,
     # so it is missing (item 134); from every run, 1.
     assert await st1() is None
     await _release(setup, acme, islands.task)
@@ -216,8 +218,8 @@ async def test_a_grading_keeps_the_split_it_was_made_with(
 
     async def early_runs(row: Grading) -> set[str]:
         async with setup.unit_of_work() as ctx:
-            plan, _ = await steps.plan_of(ctx, row)
-            return {run.id for run in plan.runs if run.early}
+            plan, _ = await run_read.plan_of(ctx, row)
+            return {str(run.key["input"]) for run in plan.runs if run.early}
 
     await _submit(setup, acme, islands, user=8)
     await _release(setup, acme, islands.task)
@@ -225,8 +227,8 @@ async def test_a_grading_keeps_the_split_it_was_made_with(
     by = {row.submitted_by: row for row in await _rows(setup, "grading")}
     before, during = by[8], by[9]
     assert (before.released_split, during.released_split) == (False, True)
-    assert await early_runs(before) == {"r1", "r2"}
-    assert await early_runs(during) == {"r1", "r2", "r3", "r4"}
+    assert await early_runs(before) == SAMPLES
+    assert await early_runs(during) == SAMPLES | {"tests/3.in", "tests/4.in"}
     assert await _graded(setup, acme, before.id) is GradingStatus.DONE
 
     await _hide(setup, acme, islands.task)
@@ -234,7 +236,7 @@ async def test_a_grading_keeps_the_split_it_was_made_with(
     await _submit(setup, acme, islands, user=10)
     after = {row.submitted_by: row for row in await _rows(setup, "grading")}[10]
     assert after.released_split is False
-    assert await early_runs(after) == {"r1", "r2"}
+    assert await early_runs(after) == SAMPLES
 
     # A regrade made while released takes the released split.
     await _release(setup, acme, islands.task)
@@ -314,9 +316,9 @@ async def _try_save(
     head = await acme.fake.content.list_files(PLATFORM, task)
     edits = {"task.yaml": Edit(text.encode(), head.tokens.get("task.yaml"))}
     try:
-        result = await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        result = await save_task(setup, acme.ada, task, edits, confirm=True)
     except ConfirmationRequired as asked:
-        result = await task_save.save(
+        result = await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.extra["asked"]
         )
 
@@ -332,11 +334,11 @@ async def _warn_save(setup: Setup, acme: Acme, task: TaskId, text: str) -> tuple
     head = await acme.fake.content.list_files(PLATFORM, task)
     edits = {"task.yaml": Edit(text.encode(), head.tokens.get("task.yaml"))}
     with pytest.raises(ConfirmationRequired) as asked:
-        await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        await save_task(setup, acme.ada, task, edits, confirm=True)
     assert (await acme.fake.content.list_files(PLATFORM, task)).version == head.version
     assert asked.value.hiding
     assert isinstance(
-        await task_save.save(
+        await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.value.extra["asked"]
         ),
         Published,
@@ -509,18 +511,18 @@ async def test_a_new_release_asks_again_when_it_adds_to_a_saves_hiding_lines(
     head = await acme.fake.content.list_files(PLATFORM, islands.task)
     changes = {"task.yaml": Edit(content.encode(), head.tokens["task.yaml"])}
     with pytest.raises(ConfirmationRequired) as first:
-        await task_save.save(setup, acme.ada, islands.task, changes)
+        await save_task(setup, acme.ada, islands.task, changes)
     assert len(first.value.hiding) == 1
     await _release(setup, acme, islands.task)
     with pytest.raises(ConfirmationRequired) as second:
-        await task_save.save(
+        await save_task(
             setup, acme.ada, islands.task, changes, confirm=True, asked=first.value.extra["asked"]
         )
     assert len(second.value.hiding) == 2
     assert second.value.extra["asked"] != first.value.extra["asked"]
     assert (await acme.fake.content.list_files(PLATFORM, islands.task)).version == head.version
     assert isinstance(
-        await task_save.save(
+        await save_task(
             setup, acme.ada, islands.task, changes, confirm=True, asked=second.value.extra["asked"]
         ),
         Published,
@@ -550,7 +552,7 @@ async def test_a_release_during_package_preparation_does_not_publish_unconfirmed
     head = await acme.fake.content.list_files(PLATFORM, islands.task)
     changes = {"task.yaml": Edit(content.encode(), head.tokens["task.yaml"])}
     with pytest.raises(ConfirmationRequired) as asked:
-        await task_save.save(setup, acme.ada, islands.task, changes)
+        await save_task(setup, acme.ada, islands.task, changes)
     assert len(asked.value.hiding) == 1
     entered, released = asyncio.Event(), asyncio.Event()
     resolve = acme.fake.packages.prepare
@@ -569,7 +571,7 @@ async def test_a_release_during_package_preparation_does_not_publish_unconfirmed
             yield value
 
     monkeypatch.setattr(acme.fake.packages, "prepare", delayed)
-    pending = await task_save.save(
+    pending = await save_task(
         setup, acme.ada, islands.task, changes, confirm=True, asked=asked.value.extra["asked"]
     )
     assert isinstance(pending, Preparing)
@@ -581,9 +583,10 @@ async def test_a_release_during_package_preparation_does_not_publish_unconfirmed
     assert state.status == "refused" and "shown" in (state.reason or ""), state
     assert await acme.fake.workspaces.list_publications(islands.task) == before
     with pytest.raises(ConfirmationRequired) as changed:
-        await task_save.save(setup, acme.ada, islands.task, {})
+        await save_task(setup, acme.ada, islands.task, {})
     assert len(changed.value.hiding) == 2
-    final = await task_save.save(
+    final = await save_task(
         setup, acme.ada, islands.task, {}, confirm=True, asked=changed.value.extra["asked"]
     )
+    final = await prepared(setup, acme.ada, islands.task, final)
     assert isinstance(final, Published)

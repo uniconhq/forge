@@ -32,8 +32,10 @@ from forge.domain.definitions import (
     letters,
     parse_contest,
     parse_task,
+    request_shape_problems,
     starter_contest,
     starter_task,
+    task_of,
     title_of,
 )
 from forge.domain.errors import ServiceError
@@ -43,10 +45,12 @@ from forge.domain.yaml_models import (
     InvalidDefinition,
     Problem,
     load_yaml,
+    mapping_or_empty,
     one_line,
     parse_size,
     path_text,
 )
+from forge.testing import classic_task
 
 NOW = datetime(2026, 9, 29, 10, 30, tzinfo=UTC)
 
@@ -666,38 +670,6 @@ def test_submissions_take_a_count_and_a_rate_of_their_own() -> None:
 
 
 @pytest.mark.parametrize(
-    ("extra", "path", "sentence"),
-    [
-        ("test_groups: {main: {each: 1}}\n", "test_groups", "scoring's groups"),
-        ("credit: fraction\n", "credit", "scoring's values"),
-        ("release_at: 2026-06-01T10:00:00Z\n", "release_at", "on the task's timeline"),
-        ("hidden: true\n", "hidden", "scoring's show after_deadline"),
-        ("limits: {submissions: 50}\n", "limits", "the most submissions"),
-        ("subtasks: [{id: s1}]\n", "subtasks", "groups of runs"),
-        ("stages: [{id: final}]\n", "stages", "set on each leaderboard"),
-        ("inputs: {contestant: []}\n", "inputs.contestant", "List each input"),
-        ("inputs: {setter: []}\n", "inputs.setter", "List each input"),
-        ("submissions: {rate: 1 per 30s}\n", "submissions.rate", "1 every 30 seconds"),
-    ],
-)
-def test_a_retired_task_key_is_refused_at_its_path_with_what_replaced_it(
-    extra: str, path: str, sentence: str
-) -> None:
-    problems = task_problems(task_text(extra))
-
-    assert paths(problems) == [path]
-    assert sentence in problems[0]["message"]
-
-
-def test_an_input_named_contestant_in_the_new_mapping_is_still_the_old_shape() -> None:
-    # `inputs` is keyed by the workflow's input ids; `contestant` and `setter`
-    # were the old two lists, so either key is refused whatever it holds.
-    problems = task_problems(task_text("inputs: {setter: 3}\n"))
-
-    assert paths(problems) == ["inputs.setter"]
-
-
-@pytest.mark.parametrize(
     ("text", "path"),
     [
         ("workflow: unicon/classic@v6\nscoring: {}\n", "name"),
@@ -805,9 +777,16 @@ def test_the_starter_contest_on_the_hour_starts_exactly_a_week_on() -> None:
     assert parse_contest(starter_contest("x", on_the_hour)).start == on_the_hour + timedelta(days=7)
 
 
-def test_the_starter_task_is_the_formats() -> None:
-    files = starter_task("Sum of two")
-    task = parse_task(files["task.yaml"])
+def test_the_starter_task_names_no_workflow_so_its_organiser_picks_one() -> None:
+    assert starter_task("Sum of two") == (
+        {"name": "Sum of two"},
+        {"statement.md": b"Write the statement entrants read here.\n"},
+    )
+
+
+def test_the_tests_classic_task_is_the_formats() -> None:
+    request, files = classic_task("Sum of two")
+    task = task_of(request)
 
     assert task.name == "Sum of two"
     assert task.workflow == WorkflowRef("unicon", "classic", "v6")
@@ -827,7 +806,7 @@ def test_the_starter_task_is_the_formats() -> None:
         True,
         True,
     )
-    assert set(files) == {"task.yaml", "statement.md", "1.in", "1.ans"}
+    assert set(files) == {"statement.md", "1.in", "1.ans"}
     assert files["1.in"] == b"1 2\n"
     assert files["1.ans"] == b"3\n"
 
@@ -843,9 +822,13 @@ def test_the_task_admin_keys_are_the_name_and_the_submissions() -> None:
     before = task_text().encode()
     after = before.replace(b"name: T", b"name: U") + b"submissions: {max: 3}\n"
 
-    assert admin_only_changes("task", before, after) == ["name", "submissions"]
+    assert admin_only_changes("task", _read(before), _read(after)) == ["name", "submissions"]
     managers = before.replace(b"scoring: {}", b"scoring: {values: {}}") + b"inputs: {x: 1}\n"
-    assert admin_only_changes("task", before, managers) == []
+    assert admin_only_changes("task", _read(before), _read(managers)) == []
+
+
+def _read(text: bytes) -> dict[str, Any]:
+    return mapping_or_empty(text)
 
 
 def contest_yaml(**changes: Any) -> bytes:
@@ -866,7 +849,9 @@ def contest_yaml(**changes: Any) -> bytes:
     ],
 )
 def test_changing_an_admin_only_contest_key_is_named(key: str, value: Any) -> None:
-    assert admin_only_changes("contest", CONTEST_EXAMPLE, contest_yaml(**{key: value})) == [key]
+    assert admin_only_changes(
+        "contest", _read(CONTEST_EXAMPLE), _read(contest_yaml(**{key: value}))
+    ) == [key]
 
 
 def test_the_managers_contest_keys_change_nothing_admin_only() -> None:
@@ -878,11 +863,11 @@ def test_the_managers_contest_keys_change_nothing_admin_only() -> None:
         tasks=[{"id": "sum-of-two"}],
     )
 
-    assert admin_only_changes("contest", CONTEST_EXAMPLE, changed) == []
+    assert admin_only_changes("contest", _read(CONTEST_EXAMPLE), _read(changed)) == []
 
 
 def test_the_same_settings_written_differently_change_nothing() -> None:
-    assert admin_only_changes("contest", CONTEST_EXAMPLE, contest_yaml()) == []
+    assert admin_only_changes("contest", _read(CONTEST_EXAMPLE), _read(contest_yaml())) == []
 
 
 def test_a_time_written_another_way_is_the_same_time() -> None:
@@ -891,15 +876,23 @@ def test_a_time_written_another_way_is_the_same_time() -> None:
     )
     later = CONTEST_EXAMPLE.replace(b"opens: 2026-05-01T00:00:00Z", b"opens: 2026-05-01T00:00:01Z")
 
-    assert admin_only_changes("contest", CONTEST_EXAMPLE, other_zone) == []
-    assert admin_only_changes("contest", CONTEST_EXAMPLE, later) == ["registration"]
+    assert admin_only_changes("contest", _read(CONTEST_EXAMPLE), _read(other_zone)) == []
+    assert admin_only_changes("contest", _read(CONTEST_EXAMPLE), _read(later)) == ["registration"]
 
 
-def test_a_new_file_names_every_admin_key_it_sets_and_an_unparsable_side_compares_as_empty() -> (
-    None
-):
-    assert admin_only_changes("contest", None, CONTEST_EXAMPLE) == list(CONTEST_ADMIN_KEYS)
-    assert admin_only_changes("task", b"name: [\n", b"name: T\n") == ["name"]
+def test_a_new_file_names_every_admin_key_it_sets() -> None:
+    assert admin_only_changes("contest", {}, _read(CONTEST_EXAMPLE)) == list(CONTEST_ADMIN_KEYS)
+
+
+def test_weights_keys_take_the_type_of_the_repeated_values() -> None:
+    weights = '{block: count, over: {runs: all}, weights: {seed: {"1": 2}}}'
+    text = task_text("repeat: [{inputs: [seed], tuples: [1, 2]}]\n")
+    request = load_yaml(text.replace("scoring: {}", f"scoring: {{values: {{score: {weights}}}}}"))
+    assert isinstance(request, dict)
+
+    task = task_of(request)
+
+    assert task.scoring.values["score"]["weights"] == {"seed": {1: 2}}
 
 
 def test_a_way_written_bare_takes_its_defaults_and_none_at_all_lets_nobody_in() -> None:
@@ -919,4 +912,22 @@ def test_display_refuses_places_with_the_decimals_spelling(how: str) -> None:
             "path": ("leaderboards", "s", "display", 0),
             "message": "Write `decimals`, such as `{total: {decimals: 2}}`.",
         },
+    ]
+
+
+def test_a_request_left_half_done_has_no_part_of_the_wrong_shape() -> None:
+    request, _ = classic_task("Sum")
+    assert request_shape_problems({"name": "Sum", "scoring": None}) == []
+    assert request_shape_problems(request) == []
+    wrong = {
+        **request,
+        "repeat": {"inputs": ["input"]},
+        "scoring": {"show": {"always": {"values": "score"}, "later": {}}},
+        "checks": [{"submit": []}],
+    }
+    assert [problem["path"] for problem in request_shape_problems(wrong)] == [
+        ("repeat",),
+        ("scoring", "show", "always", "values"),
+        ("scoring", "show", "later"),
+        ("checks", 0, "submit"),
     ]

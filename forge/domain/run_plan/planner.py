@@ -14,7 +14,7 @@ from forge.domain.definitions import (
 )
 from forge.domain.grading import WALL_CEILING, Machine, wall_of
 from forge.domain.plan_basics import ReportEntry, StepLimits
-from forge.domain.port_values import escaped, scalar_to_text
+from forge.domain.port_values import scalar_to_text
 from forge.domain.primitives import (
     BATCH_SCALED,
     LIMIT_NAMES,
@@ -72,7 +72,7 @@ from forge.domain.run_task import (
 )
 from forge.domain.run_workflow import ResolvedStep, RunWorkflowCheck
 from forge.domain.types import FILES, Type
-from forge.domain.workflow_definition import SELF_REPORTED, RunWorkflow, references, whole_reference
+from forge.domain.workflow_definition import SELF_REPORTED, RunWorkflow, whole_reference
 from forge.domain.yaml_models import Path, Problem, is_number
 
 
@@ -287,7 +287,7 @@ class _Planner:
         assert isinstance(raw, str)
         found = whole_reference(raw, flat=True)
         if found is None:
-            return self._written(raw, run), []
+            return {"value": raw}, []
         if found.kind == "workflow":
             value: dict[str, Any] = {"workflow": found.name}
             if found.pin:
@@ -301,10 +301,7 @@ class _Planner:
         name = found.name
         declared = self.workflow.inputs[name]
         if name in self.entrant:
-            entrant = self._entrant(name, run)
-            if port.type is Type.TEXT and declared.type is not Type.TEXT:
-                return {"template": "{0}", "parts": [entrant]}, []
-            return entrant, []
+            return self._entrant(name, run), []
         given = self._given(name, run)
         if given is _ABSENT:
             return _ABSENT, []
@@ -314,27 +311,6 @@ class _Planner:
             self.given_by.setdefault(given, name)
             return value, [value] if self._hidden(given, name, run) else []
         return {"value": scalar_to_text(given) if port.type is Type.TEXT else given}, []
-
-    def _written(self, raw: str, run: Any) -> dict[str, Any]:
-        """Text with references written into it: the task's scalars written
-        in now, the entrant's as template parts.
-        """
-        text = ""
-        parts: list[dict[str, Any]] = []
-        last = 0
-        for match, found in references(raw, flat=True):
-            text += escaped(raw[last : match.start()])
-            last = match.end()
-            if found.name in self.entrant:
-                text += f"{{{len(parts)}}}"
-                parts.append(self._entrant(found.name, run))
-            else:
-                given = self._given(found.name, run)
-                text += escaped(scalar_to_text(given) if given is not _ABSENT else "")
-        text += escaped(raw[last:])
-        if not parts:
-            return {"value": text.replace("{{", "{").replace("}}", "}")}
-        return {"template": text, "parts": parts}
 
     def _entrant(self, name: str, run: Any) -> dict[str, Any]:
         part = run.key.get(name) if run is not None else None
@@ -746,9 +722,10 @@ class _Planner:
     def pipelines(self, *, released: bool = False) -> dict[PipelineKind, tuple[PipelineStep, ...]]:
         """The pipelines of a grading made before any release, or with
         `released`, of one made while the task's results are released: the
-        save's, each build of a source of the task's own (`builds`), and the
+        save's, each build of a source of the task's own (`builds`), the
         grading's, one line over every run (#647), its shown runs first in
-        each step (#649).
+        each step (#649), and the score run's, each value's program, which
+        reads the runs a grading gave (Open question 27).
         """
         early = self.task.early(released=released)
         runs = (
@@ -760,7 +737,16 @@ class _Planner:
             for step, made in self.program_steps.items()
             if made.value is None or made.value.report is None
         )
-        return {**({"save": builds} if builds else {}), "grading": self._grading(runs)}
+        scores = tuple(
+            PipelineStep(name=step, step=step, limits=self._limits(step, None))
+            for step, made in self.program_steps.items()
+            if made.value is not None and made.value.report is not None
+        )
+        return {
+            **({"save": builds} if builds else {}),
+            "grading": self._grading(runs),
+            **({"score": scores} if scores else {}),
+        }
 
     def whole(self) -> tuple[PipelineStep, ...]:
         """Every step graded per submission laid out as one pipeline over
@@ -770,20 +756,13 @@ class _Planner:
 
     def _grading(self, runs: tuple[str, ...]) -> tuple[PipelineStep, ...]:
         """The grading's pipeline over `runs`, in that order: each workflow
-        step, then each value's program, which reads the runs before it."""
-        held: list[tuple[str, tuple[str, ...] | None]] = [
-            (step.id, None if self.classes[step.id] == "grading_once" else runs)
-            for step in self.workflow.steps
-        ]
-        made = self._pipeline(held)
-        for name in self.task.programs:
-            program = f"exec-{name}"
-            if program in self.program_steps:
-                made = (
-                    *made,
-                    PipelineStep(name=program, step=program, limits=self._limits(program, None)),
-                )
-        return made
+        step."""
+        return self._pipeline(
+            [
+                (step.id, None if self.classes[step.id] == "grading_once" else runs)
+                for step in self.workflow.steps
+            ]
+        )
 
     def _once_outcomes(self, step_id: str) -> tuple[str, ...]:
         """The outcomes the step's declaration says it gives the same for
@@ -792,7 +771,7 @@ class _Planner:
         return outcome.once_outcomes if outcome is not None else ()
 
     def _pipeline(self, held: list[tuple[str, tuple[str, ...] | None]]) -> tuple[PipelineStep, ...]:
-        """The Woodpecker steps of one pipeline from the workflow steps it
+        """The steps of one pipeline from the workflow steps it
         holds, each with the runs it holds of it, in the workflow's order,
         which they run in: a step reads only the steps before it.
         """

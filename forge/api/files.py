@@ -3,8 +3,8 @@ platform with the organiser as the change's author: a file,
 a folder's entries, the history, a write with its conflict check, a
 rollback as a new change, and a file the organiser uploaded put into a task
 by a save, the door a download of a task's file streams through, a contest's
-or a task's settings as a form's values and a contest's saved from them, the
-runs a task's draft makes, and what they return.
+settings as a form's values and saved from them, the runs a task's draft
+makes, and what they return.
 """
 
 from forge.domain.content import Change, EntryKind, File, TreeEntry, UploadInfo

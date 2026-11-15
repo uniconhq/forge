@@ -1,8 +1,6 @@
 """Names a plan of either format uses: its path, its images, its limits and its report caps."""
 
 import re
-from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Annotated
 
 from pydantic import Field, PlainValidator
@@ -12,8 +10,6 @@ from forge.domain.blocks.numbers import Better, exact
 from forge.domain.primitives import IMAGE
 from forge.domain.yaml_models import Model, Number
 
-PLANS_FOLDER = "plans/"
-PLAN_PATH = "plans/plan.json"
 STEP_ID = r"^[a-z0-9][a-z0-9_-]*$"
 # A step's name inside a plan: a written id, or the path of written ids
 # joined by `/` once a workflow holds another as a box.
@@ -59,13 +55,3 @@ class ReportEntry(Model):
         its bounds, exact.
         """
         return Column(self.better, exact(self.at_least), exact(self.at_most))
-
-
-@dataclass(frozen=True, slots=True)
-class Snapshot:
-    """What a publication's grading depends on: its plan by path in the task
-    repo, and a digest of each data file the plan names, by its path.
-    """
-
-    plans: Mapping[str, bytes]
-    data: Mapping[str, str]

@@ -4,25 +4,26 @@ the cap across the whole expansion.
 """
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from forge.domain.errors import NotFound
-from forge.domain.identity import PLATFORM, AsUser
+from forge.domain.identity import AsUser
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.sessions import Session
-from forge.domain.workflow_boxes import flatten, placed
-from forge.domain.workflow_definition import RunWorkflow, parse_run_workflow
-from forge.domain.yaml_models import InvalidDefinition, path_text
+from forge.domain.workflow_boxes import placed
+from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
+from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import sessions, workflows
+from forge.services import primitives, sessions, workflows
 from forge.services.workflow_boxes import Expanded, expand
 from forge.services.workflows import Box, BoxInput, BoxOutput
-from forge.testing import PLACEHOLDER_DIGEST
+from forge.testing import PLACEHOLDER_DIGEST, workflow_files
 from tests.conftest import sibling
 from tests.services.conftest import Acme, signed_in
 
-CLASSIC = sibling("deploy", "workflows/classic/v6")
+CLASSIC = sibling("deploy", "devseed/workflows/judgekit/classic/v1")
 
 BUILD = """\
 inputs:
@@ -152,20 +153,6 @@ steps:
       entry: ${{ inputs.note }}
 """
 
-TOLD = """\
-inputs:
-  code: {type: folder}
-  language: {type: enum, options: [python]}
-  note: {type: text}
-steps:
-  - id: told
-    use: unicon/exec@v4
-    with:
-      source: ${{ inputs.code }}
-      language: ${{ inputs.language }}
-      entry: "f${{ inputs.note }}"
-"""
-
 COMP = """\
 inputs:
   code: {type: folder}
@@ -177,7 +164,7 @@ steps:
     with:
       source: ${{ inputs.code }}
       language: ${{ inputs.language }}
-      entry: "src/${{ inputs.note }}"
+      entry: ${{ inputs.note }}
 """
 
 PLAY = """\
@@ -208,6 +195,7 @@ steps:
 
 NOOP = (
     f"image: ghcr.io/uniconhq/primitive-noop@{PLACEHOLDER_DIGEST}\n"
+    "command: [run]\n"
     "schema_version: 6\n"
     "limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}\n"
     "outputs:\n"
@@ -250,12 +238,16 @@ async def _version(
     if ("bob", f"{name}.workflow") not in acme.fake.state.repos:
         await workflows.create(setup, bob, "bob", name)
     repo = acme.fake.state.repos[("bob", f"{name}.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": text.encode(), **(extra or {})}, "copy", 8)
+    acme.fake.state.commit(repo, workflow_files(text, **(extra or {})), "copy", 8)
     await workflows.create_version(setup, bob, "bob", name, version)
 
 
+def _request(text: str) -> dict[str, Any]:
+    return load_mapping("the workflow", text)
+
+
 def _run(text: str) -> RunWorkflow:
-    return parse_run_workflow(text.encode())
+    return run_workflow_of(_request(text))
 
 
 async def test_a_boxed_classic_matches_the_flat_one_but_for_paths_and_the_pin(
@@ -264,7 +256,7 @@ async def test_a_boxed_classic_matches_the_flat_one_but_for_paths_and_the_pin(
     bob = await _own(setup, acme)
     await _version(setup, acme, bob, "solve", SOLVE)
     judge_files = {
-        path: content for path, content in _held(CLASSIC).items() if path != "workflow.yaml"
+        path: content for path, content in _held(CLASSIC).items() if path != "request.yaml"
     }
     await _version(setup, acme, bob, "judge", JUDGE, judge_files)
     await _version(setup, acme, bob, "outer", OUTER)
@@ -288,7 +280,7 @@ async def test_a_boxed_classic_matches_the_flat_one_but_for_paths_and_the_pin(
         {path: content for path, content in classic.items() if path.endswith("program.yaml")},
     )
     classic_check = check_run_workflow(
-        _run(classic["workflow.yaml"].decode()), expanded.primitives, classic_files
+        _run(classic["request.yaml"].decode()), expanded.primitives, classic_files
     )
     boxed = placed(
         check_run_workflow(
@@ -318,7 +310,7 @@ async def test_an_output_read_through_two_boxes_keeps_the_ports_meaning(
 ) -> None:
     bob = await _own(setup, acme)
     judge_files = {
-        path: content for path, content in _held(CLASSIC).items() if path != "workflow.yaml"
+        path: content for path, content in _held(CLASSIC).items() if path != "request.yaml"
     }
     await _version(setup, acme, bob, "judge", JUDGE, judge_files)
     await _version(setup, acme, bob, "wrap", WRAP)
@@ -341,15 +333,13 @@ async def test_an_output_read_through_two_boxes_keeps_the_ports_meaning(
         {path: content for path, content in classic.items() if path.endswith("program.yaml")},
     )
     classic_check = check_run_workflow(
-        _run(classic["workflow.yaml"].decode()), expanded.primitives, classic_files
+        _run(classic["request.yaml"].decode()), expanded.primitives, classic_files
     )
     assert checked.outputs["score"].port == classic_check.reports["score"].port
     assert checked.outputs["score"].step == "box/wrap/compare"
 
 
-async def test_an_optional_input_left_out_drops_the_port_and_reads_empty_in_text(
-    setup: Setup, acme: Acme
-) -> None:
+async def test_an_optional_input_left_out_drops_the_port(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     await _version(setup, acme, bob, "optional", OPTIONAL)
     outer = """\
@@ -368,24 +358,6 @@ steps:
     assert "entry" not in expanded.flat.workflow.steps[0].with_
 
 
-def test_an_optional_input_left_out_of_text_reads_empty() -> None:
-    """The check refuses an optional input written into text, so a version
-    cannot hold this inner file. The expansion still reads it as empty.
-    """
-    inner = _run(TOLD)
-    note = inner.inputs["note"].model_copy(update={"optional": True})
-    inner = RunWorkflow.model_construct(
-        inputs={**inner.inputs, "note": note}, steps=inner.steps, outputs={}
-    )
-    outer = _run(
-        "inputs:\n  code: {type: folder}\nsteps:\n  - id: build\n    use: bob/told@v1\n"
-        "    with:\n      code: ${{ inputs.code }}\n      language: python\n"
-    )
-    flat = flatten(outer, {"bob/told@v1": inner}, {"bob/told@v1": 1})
-    assert not isinstance(flat, list)
-    assert flat.workflow.steps[0].with_["entry"] == "f"
-
-
 async def test_a_loop_of_two_is_refused_at_the_outer_box_naming_the_path(
     setup: Setup, acme: Acme
 ) -> None:
@@ -395,7 +367,7 @@ async def test_a_loop_of_two_is_refused_at_the_outer_box_naming_the_path(
     await _version(setup, acme, bob, "b", "steps:\n  - id: back\n    use: bob/a@v1\n", version="v2")
     closing = "steps:\n  - id: inner\n    use: bob/b@v2\n"
     repo = acme.fake.state.repos[("bob", "a.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": closing.encode()}, "loop", 8)
+    acme.fake.state.commit(repo, workflow_files(closing), "loop", 8)
 
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "a", "v2")
@@ -412,6 +384,40 @@ async def test_a_loop_of_two_is_refused_at_the_outer_box_naming_the_path(
     ]
 
 
+async def test_a_chain_of_calls_deeper_than_four_is_refused_at_the_step_that_goes_past(
+    setup: Setup, acme: Acme
+) -> None:
+    _noop(acme, 1)
+    bob = await _own(setup, acme)
+    await _version(setup, acme, bob, "e", "steps:\n  - id: run\n    use: unicon/noop@v1\n")
+    for name, step, inner in [
+        ("d", "fifth", "e"),
+        ("c", "fourth", "d"),
+        ("b", "third", "c"),
+        ("a", "second", "b"),
+    ]:
+        await _version(setup, acme, bob, name, f"steps:\n  - id: {step}\n    use: bob/{inner}@v1\n")
+    four_deep = "steps:\n  - id: first\n    use: bob/b@v1\n"
+    assert await workflows.check(setup, bob, _request(four_deep)) == ()
+
+    five_deep = (
+        "steps:\n  - id: before\n    use: unicon/noop@v1\n  - id: first\n    use: bob/a@v1\n"
+    )
+    with pytest.raises(InvalidDefinition) as refused:
+        await _version(setup, acme, bob, "top", five_deep)
+
+    assert refused.value.errors == [
+        {
+            "path": ("steps", 1, "use"),
+            "message": (
+                "`first/second/third/fourth/fifth` uses bob/e@v1, which nests workflows 5 deep, "
+                "and a workflow may nest them at most 4 deep."
+            ),
+            "step": "first/second/third/fourth/fifth",
+        }
+    ]
+
+
 async def test_a_workflow_holding_itself_is_refused_when_the_check_names_it(
     setup: Setup, acme: Acme
 ) -> None:
@@ -420,16 +426,16 @@ async def test_a_workflow_holding_itself_is_refused_when_the_check_names_it(
     made = await workflows.create(setup, bob, "bob", "held")
     await _version(setup, acme, bob, "held", "steps:\n  - id: run\n    use: unicon/noop@v1\n")
     draft = "steps:\n  - id: again\n    use: bob/held@v1\n"
-    assert await workflows.check(setup, bob, draft) == ()
+    assert await workflows.check(setup, bob, _request(draft)) == ()
 
-    found = await workflows.check(setup, bob, draft, workflow=made.id)
+    found = await workflows.check(setup, bob, _request(draft), workflow=made.id)
     message = (
         "`again` uses bob/held@v1, and bob/held is already on that path, so the workflow "
         "would hold itself."
     )
     assert found == ({"path": ("steps", 0, "use"), "message": message, "step": "again"},)
     repo = acme.fake.state.repos[("bob", "held.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": draft.encode()}, "self", 8)
+    acme.fake.state.commit(repo, workflow_files(draft), "self", 8)
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "held", "v2")
     assert refused.value.errors == [
@@ -437,31 +443,34 @@ async def test_a_workflow_holding_itself_is_refused_when_the_check_names_it(
     ]
 
 
-async def test_a_box_that_cannot_be_opened_or_is_in_an_older_form_is_refused(
-    setup: Setup, acme: Acme
-) -> None:
+async def test_a_box_that_cannot_be_opened_is_refused(setup: Setup, acme: Acme) -> None:
     _noop(acme, 1)
     bob = await _own(setup, acme)
     missing = "steps:\n  - id: box\n    use: bob/missing@v1\n"
-    opened = await workflows.check(setup, bob, missing)
+    opened = await workflows.check(setup, bob, _request(missing))
     assert opened == (
         {
             "path": ("steps", 0, "use"),
             "message": (
                 "Unicon cannot open bob/missing@v1: there is no such primitive or workflow "
-                "at that version, or it is not shared with you."
+                "at that version."
             ),
         },
     )
-    await workflows.create(setup, bob, "bob", "graded")
-    repo = acme.fake.state.repos[("bob", "graded.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": b"test: {input: file}\nsteps: []\n"}, "old", 8)
-    acme.fake.state.create_version(PLATFORM, repo, "v1")
-    graded = "steps:\n  - id: box\n    use: bob/graded@v1\n"
-    [problem] = await workflows.check(setup, bob, graded)
-    assert path_text(problem["path"]) == "steps[0].use"
-    assert problem["message"].startswith(
-        "The workflow bob/graded@v1 is written in an older form that Unicon no longer reads"
+
+
+async def test_a_primitive_reading_the_cache_that_runs_no_boxes_is_refused(
+    setup: Setup, acme: Acme
+) -> None:
+    acme.fake.primitives.add("noop", {"v1": NOOP + b"cache: true\n"})
+    bob = await _own(setup, acme)
+
+    found = await workflows.check(
+        setup, bob, _request("steps:\n  - id: a\n    use: unicon/noop@v1\n")
+    )
+
+    assert found == (
+        {"path": ("steps", 0, "use"), "message": primitives.CACHED.format(use="unicon/noop@v1")},
     )
 
 
@@ -501,19 +510,19 @@ steps:
       code: 1
       language: python
 """
-    assert await workflows.check(setup, bob, unknown) == (
+    assert await workflows.check(setup, bob, _request(unknown)) == (
         {
             "path": ("steps", 0, "with", "extra"),
             "message": "extra is not an input of bob/build@v1, whose inputs are code, language.",
         },
     )
-    assert await workflows.check(setup, bob, missing) == (
+    assert await workflows.check(setup, bob, _request(missing)) == (
         {
             "path": ("steps", 0, "with", "code"),
             "message": "build gives no value for code, which bob/build@v1 needs.",
         },
     )
-    assert await workflows.check(setup, bob, unfit) == (
+    assert await workflows.check(setup, bob, _request(unfit)) == (
         {
             "path": ("steps", 0, "with", "code"),
             "message": "This takes a folder, not a number.",
@@ -542,15 +551,12 @@ steps:
       language: python
       note: ${{ steps.nope.program }}
 """
-    found = await workflows.check(setup, bob, outer)
+    found = await workflows.check(setup, bob, _request(outer))
     inside = [problem for problem in found if problem.get("step") == "build/compile"]
     assert inside == [
         {
             "path": ("steps", 0),
-            "message": (
-                "In `build/compile`: A step's output can be given only whole, "
-                "not written into text."
-            ),
+            "message": "In `build/compile`: There is no step called nope before this one.",
             "step": "build/compile",
         }
     ]
@@ -566,7 +572,7 @@ steps:
       source: ${{ workflow@1.src/ }}
       language: python
 """
-    found = await workflows.check(setup, bob, text)
+    found = await workflows.check(setup, bob, _request(text))
     assert [path_text(problem["path"]) for problem in found] == ["steps[0].with.source"]
     assert "workflow@1.src/" in found[0]["message"]
 
@@ -611,7 +617,7 @@ async def test_the_cap_counts_every_use_of_the_expansion(setup: Setup, acme: Acm
     )
     await _version(setup, acme, bob, "wide", f"steps:\n{steps}\n")
     outer = "steps:\n  - id: box\n    use: bob/wide@v1\n  - id: extra\n    use: unicon/noop@v32\n"
-    found = await workflows.check(setup, bob, outer)
+    found = await workflows.check(setup, bob, _request(outer))
     assert found == (
         {
             "path": ("steps",),
@@ -696,10 +702,11 @@ async def test_an_output_is_once_when_its_port_says_or_its_step_reads_no_repeate
     ]
 
 
-async def test_a_box_the_caller_cannot_read_is_not_found(setup: Setup, acme: Acme) -> None:
+async def test_a_box_of_a_version_there_is_not_is_not_found(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     await _version(setup, acme, bob, "timed", TIMED)
     ada = await signed_in(setup, acme.fake, 7)
 
-    with pytest.raises(NotFound, match="There is no workflow bob/timed@v1 that you can read"):
-        await workflows.box(setup, ada, "bob/timed@v1")
+    assert (await workflows.box(setup, ada, "bob/timed@v1")).inputs
+    with pytest.raises(NotFound, match="There is no workflow bob/timed@v2 that you can read"):
+        await workflows.box(setup, ada, "bob/timed@v2")

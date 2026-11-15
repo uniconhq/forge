@@ -28,10 +28,9 @@ from forge.domain.ids import TaskId
 from forge.domain.leaderboards import LeaderboardView, LeaderboardViewRow
 from forge.domain.roles import Role, Scope
 from forge.domain.submissions import SubmittedInput
-from forge.domain.workflows import Visibility
 from forge.runtime.setup import Setup
-from forge.services import entries, hold, leaderboards, marks, submissions
-from forge.testing import FakeClock, register_entrant
+from forge.services import entries, hold, leaderboards, marks, submissions, task_files
+from forge.testing import FakeClock, register_entrant, workflow_files
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -51,10 +50,9 @@ from tests.services.test_pipelines import (
     _rows,
     _staff,
 )
+from tests.services.test_run_read import CODE, _report, _save
 from tests.services.test_run_task_saves import ISLANDS_DATA, TASKS
-from tests.services.test_steps import CODE, _report, _save
 from tests.test_leaderboards import GRADEBOOK, ICPC, OLYMPIAD
-from tests.test_run_task import CARTPOLE_FILES
 
 CONTEST = Scope("acme", "spring")
 BASE = RUNNING.format(visibility="everyone").replace("tasks:\n  - id: sum\n", "")
@@ -81,11 +79,13 @@ outputs:
 """A prediction task's run workflow: the organiser's scorer reads the
 entrant's predictions against one split's answers and reports their RMSE,
 lower being better, with no worst bound."""
-KAGGLE_FILES = {
-    "workflow.yaml": KAGGLE.encode(),
-    "scorer/score.py": b"print(0.1)\n",
-    "scorer/program.yaml": b"reports:\n  rmse: {better: lower, at_least: 0}\n",
-}
+KAGGLE_FILES = workflow_files(
+    KAGGLE,
+    **{
+        "scorer/score.py": b"print(0.1)\n",
+        "scorer/program.yaml": b"reports:\n  rmse: {better: lower, at_least: 0}\n",
+    },
+)
 HOUSE_PRICES = """\
 name: House prices
 workflow: unicon/kaggle@v1
@@ -223,12 +223,10 @@ async def _workflows(acme: Acme) -> None:
     at `v1`."""
     for name, held in (
         ("islands", TASKS["islands"][1]),
-        ("cartpole", CARTPOLE_FILES),
+        ("cartpole", TASKS["cartpole"][1]),
         ("kaggle", KAGGLE_FILES),
     ):
-        made = await acme.fake.workflows.create_workflow(
-            PLATFORM, "unicon", name, dict(held), Visibility.PUBLIC
-        )
+        made = await acme.fake.workflows.create_workflow(PLATFORM, "unicon", name, dict(held))
         await acme.fake.workflows.create_workflow_version(PLATFORM, made, "v1")
 
 
@@ -273,7 +271,8 @@ async def _submit(
     field: str = "code",
 ) -> int:
     """A submission of `task` by `session`'s entrant through `field`, its
-    grading ended done with `result`; its number."""
+    grading ended done with `result`, whose run `r<n>` is the task's n-th
+    run; its number."""
     made = await upload(setup, acme.fake, session, task, CODE, input=field)
     given = {field: SubmittedInput(uploads=(made.id,))}
     if field == "code":
@@ -283,7 +282,11 @@ async def _submit(
     )
     await setup.settle()
     [row] = [each for each in await _rows(setup, "grading") if each.status != GradingStatus.DONE]
-    await _ended(setup, row, result)
+    head = await acme.fake.content.list_files(PLATFORM, task)
+    async with setup.unit_of_work() as ctx:
+        ids = [run["id"] for run in (await task_files.read_at(ctx, task, head.version)).runs]
+    runs = [run | {"id": ids[int(run["id"][1:]) - 1]} for run in result["runs"]]
+    await _ended(setup, row, result | {"runs": runs})
     return submitted.number
 
 

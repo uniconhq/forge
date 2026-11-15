@@ -8,7 +8,6 @@ import base64
 import binascii
 import logging
 import os
-import re
 import sys
 from datetime import timedelta
 from pathlib import Path
@@ -34,13 +33,12 @@ from pydantic_settings import (
     SettingsConfigDict,
 )
 
-from forge.domain.grading import Slot
+from forge.domain.grading import SLOT_NAME, Slot
 from forge.domain.primitives import IMAGE
 
 KEY_BYTES = 32
 
 ForgeKind = Literal["forgejo", "fake"]
-CiKind = Literal["woodpecker"]
 
 FORGE_PUBLIC_URL = "UNICON_FORGE_PUBLIC_URL"
 
@@ -55,31 +53,11 @@ FORGEJO_VARIABLES = {
 
 DEFAULTED_FORGEJO_FIELDS = ("internal_url",)
 
-WOODPECKER_VARIABLES = {
-    "url": "UNICON_WOODPECKER_URL",
-    "public_url": "UNICON_WOODPECKER_PUBLIC_URL",
-    "token": "UNICON_WOODPECKER_TOKEN",
-}
-
-DEFAULTED_WOODPECKER_FIELDS = ("public_url",)
-
-IMAGE_VARIABLES = {
-    "plugin_git_image": "UNICON_PLUGIN_GIT_IMAGE",
-}
-
-FAKE_IMAGES = {
-    "primitive_base_image": "ghcr.io/uniconhq/primitive-base@sha256:" + "0" * 64,
-    "plugin_git_image": "docker.io/woodpeckerci/plugin-git@sha256:" + "0" * 64,
-}
-"""The images the fake forge's pipelines name unless given. It runs none, so
-a placeholder digest does."""
-
 SLOT_SIZES_VARIABLE = "UNICON_SLOT_SIZES"
+ARTIFACT_MAX_VARIABLE = "UNICON_ARTIFACT_MAX"
 FAKE_SLOT_SIZES = "small:1:2048,big:2:8192"
 """The slot sizes the fake forge plans with unless given: deploy's table,
 `machine/slots.json`, as deploy passes it, which a test holds this to."""
-SLOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
-"""A slot's name, a label's value as a machine's agent declares it."""
 
 S3_VARIABLES = {
     "endpoint": "UNICON_S3_ENDPOINT",
@@ -88,9 +66,6 @@ S3_VARIABLES = {
     "secret_key": "UNICON_S3_SECRET_KEY",
     "results_bucket": "UNICON_S3_RESULTS_BUCKET",
     "uploads_bucket": "UNICON_S3_UPLOADS_BUCKET",
-    "lfs_access_key": "UNICON_S3_LFS_ACCESS_KEY",
-    "lfs_secret_key": "UNICON_S3_LFS_SECRET_KEY",
-    "lfs_bucket": "UNICON_S3_LFS_BUCKET",
 }
 
 MAIL_VARIABLES = {
@@ -128,40 +103,11 @@ class ForgejoSettings(BaseModel):
         return not_blank(value)
 
 
-class WoodpeckerSettings(BaseModel):
-    """The settings of the Woodpecker adapter, each read from the variable
-    `WOODPECKER_VARIABLES` names. `url` is where the package reaches the CI,
-    `public_url` the URL the CI knows itself by, `url` unless given, and
-    `token` its administrator's.
-    """
-
-    model_config = ConfigDict(frozen=True)
-
-    url: HttpUrl
-    public_url: HttpUrl
-    token: SecretStr
-
-    @model_validator(mode="before")
-    @classmethod
-    def _public_url_follows_the_url(cls, data: Any) -> Any:
-        if isinstance(data, dict) and data.get("public_url") is None:
-            return {**data, "public_url": data.get("url")}
-        return data
-
-    @field_validator("*")
-    @classmethod
-    def _no_blank_values(cls, value: Any) -> Any:
-        return not_blank(value)
-
-
 class S3Settings(BaseModel):
     """Where the grading results store is and the key the platform signs in
     to it with, each read from the variable `S3_VARIABLES` names. `endpoint`
     is the store's internal address; the region is `garage` and the bucket
-    `unicon-results` unless given. `lfs_access_key` and `lfs_secret_key` are
-    a second key, one that may only read the forge's large-file bucket,
-    `forgejo-lfs` unless given, which a task's step is handed links
-    into the task's files with. What people upload goes into the forge's
+    `unicon-results` unless given. What people upload goes into the forge's
     own store and is none of this (`port/uploads.py`).
     """
 
@@ -173,9 +119,6 @@ class S3Settings(BaseModel):
     secret_key: SecretStr
     results_bucket: str = "unicon-results"
     uploads_bucket: str = "unicon-uploads"
-    lfs_access_key: str
-    lfs_secret_key: SecretStr
-    lfs_bucket: str = "forgejo-lfs"
 
     @field_validator("*")
     @classmethod
@@ -222,8 +165,8 @@ class MailSettings(BaseModel):
 class NestedVariables(PydanticBaseSettingsSource):
     """Reads the variables a mapping names into one nested setting, so a
     group of settings travels together and every variable keeps its name:
-    the `UNICON_FORGE_*` ones into `forgejo`, the `UNICON_WOODPECKER_*` ones
-    into `woodpecker`, the `UNICON_S3_*` ones into `s3`, and the
+    the `UNICON_FORGE_*` ones into `forgejo`, the `UNICON_S3_*` ones into
+    `s3`, and the
     `UNICON_MAIL_*` ones into `mail`.
     """
 
@@ -249,15 +192,14 @@ class NestedVariables(PydanticBaseSettingsSource):
 
 class Settings(BaseSettings):
     """The package's configuration. `forge` picks the implementation behind
-    the port, and `ci` the CI it grades with, `woodpecker` the one there is.
-    `forgejo`, the settings of the Forgejo adapter, and `woodpecker`, the
-    Woodpecker adapter's, are both required with `UNICON_FORGE=forgejo` and
-    none otherwise; the fake forge grades with the fake CI. `forge_public_url` is
+    the port. `forgejo`, the settings of the Forgejo adapter, are required
+    with `UNICON_FORGE=forgejo` and none otherwise; the fake forge grades
+    with the fake CI. `forge_public_url` is
     where browsers reach the forge, for either implementation. `internal_url`
     is where the forge reaches the platform inside the deployment, the public
     URL unless given: the org event push points there. `machine_url` is
-    where grading machines reach the platform, for each step's doors and the
-    files it uploads, the public URL unless given. `org_creation_open`
+    where grading machines reach the platform, for the results link
+    `score.yml`'s `fetch` reads, the public URL unless given. `org_creation_open`
     says whether any signed-in user may create an org, or only the operator.
     `places_ahead` says whether an entrant's place to submit each task is
     made once it is approved and once the task is first published, so the
@@ -270,14 +212,7 @@ class Settings(BaseSettings):
     `s3`, the object store's settings, is
     required with `forgejo`; the fake keeps its store in memory.
     `mail`, the mail server's settings, is optional, and without it nothing
-    is mailed. A grading's pipelines name two images beside the primitives,
-    by digest, the deployment's choice from its image manifest:
-    `plugin_git_image`, Woodpecker's clone plugin, which checks a submission
-    out, required with `forgejo`, and `primitive_base_image`, the step
-    wrapper's base image its report step runs, optional until the release
-    manifest names it (phase 4.10). A grading started without the base image
-    ends in `system_error` saying so. The fake runs none and names a
-    placeholder for each unless given. `withdrawn_images`, by digest and
+    is mailed. `withdrawn_images`, by digest and
     comma separated, are images no step may run any more, such as an `exec`
     image found with a fault in its walls, dropped at once rather than kept
     while a publication names it, each matched by its digest under any name
@@ -290,7 +225,10 @@ class Settings(BaseSettings):
     with `forgejo`: a step may take the biggest, and each pipeline is fitted
     in the smallest that holds what it runs side by side, with no more boxes
     at once than its cores, and labelled with its name; the fake plans with
-    deploy's table unless given.
+    deploy's table unless given. `artifact_max` is the most bytes one
+    step's artifact may be, zipped or unpacked, since forge holds it on its
+    own disk while it reads it: what that disk holds, set by deploy and
+    required with `forgejo`; the fake sets none.
 
     `database_pool_size` connections to the database stay open in each
     process, `database_pool_overflow` more are opened in a rush, and a
@@ -300,10 +238,10 @@ class Settings(BaseSettings):
     contest; ten seconds is long enough to ride out a rush and short enough
     that a stuck pool shows as an error rather than a page that hangs. The
     database server must have room for every process's pool at once: the
-    deployment runs one backend process, Forgejo and Woodpecker share the
-    server, and Postgres allows 100 connections with three kept for its
-    superuser, so 30 leaves the forge, the CI, the readiness probe and an
-    operator's command more than half. A process that serves live updates
+    deployment runs one backend process, Forgejo shares the server, and
+    Postgres allows 100 connections with three kept for its superuser, so
+    30 leaves the forge, the readiness probe and an operator's command more
+    than half. A process that serves live updates
     holds one connection more, outside the pool, while anyone is watching
     (`runtime/broker.py`). A deployment that runs more backend processes
     keeps their pools' sum under that.
@@ -331,17 +269,14 @@ class Settings(BaseSettings):
     retry_failed: bool = True
 
     forge: ForgeKind = "forgejo"
-    ci: CiKind = "woodpecker"
     forge_public_url: HttpUrl | None = None
     forge_cache: bool = False
     forgejo: ForgejoSettings | None = None
-    woodpecker: WoodpeckerSettings | None = None
     s3: S3Settings | None = None
     mail: MailSettings | None = None
-    primitive_base_image: str | None = None
-    plugin_git_image: str
     withdrawn_images: Annotated[frozenset[str], NoDecode] = frozenset()
     slot_sizes: Annotated[tuple[Slot, ...], NoDecode] = ()
+    artifact_max: PositiveInt | None = None
 
     session_hard_ttl: timedelta = timedelta(days=30)
     session_idle_ttl: timedelta = timedelta(days=14)
@@ -361,7 +296,6 @@ class Settings(BaseSettings):
             init_settings,
             env_settings,
             NestedVariables(settings_cls, "forgejo", FORGEJO_VARIABLES),
-            NestedVariables(settings_cls, "woodpecker", WOODPECKER_VARIABLES),
             NestedVariables(settings_cls, "s3", S3_VARIABLES),
             NestedVariables(settings_cls, "mail", MAIL_VARIABLES),
             dotenv_settings,
@@ -395,15 +329,13 @@ class Settings(BaseSettings):
         if not isinstance(data, dict):
             return data
         if data.get("forge", "forgejo") != "forgejo":
-            images = {name: image for name, image in FAKE_IMAGES.items() if not data.get(name)}
-            slots = {} if data.get("slot_sizes") else {"slot_sizes": FAKE_SLOT_SIZES}
-            return {**data, **images, **slots, "forgejo": None, "woodpecker": None}
+            fakes = {"slot_sizes": FAKE_SLOT_SIZES}
+            kept = {key: value for key, value in data.items() if value or key not in fakes}
+            return {**fakes, **kept, "forgejo": None}
         given = data.get("forgejo")
-        ci = data.get("woodpecker")
-        if isinstance(given, ForgejoSettings) and isinstance(ci, WoodpeckerSettings):
+        if isinstance(given, ForgejoSettings):
             return data
         values = given.model_dump() if isinstance(given, ForgejoSettings) else dict(given or {})
-        ci_values = ci if isinstance(ci, WoodpeckerSettings) else dict(ci or {})
         missing = [] if data.get("forge_public_url") is not None else [FORGE_PUBLIC_URL]
         missing += [
             FORGEJO_VARIABLES[name]
@@ -412,14 +344,6 @@ class Settings(BaseSettings):
             and name not in DEFAULTED_FORGEJO_FIELDS
             and values.get(name) is None
         ]
-        if isinstance(ci_values, dict):
-            missing += [
-                WOODPECKER_VARIABLES[name]
-                for name, field in WoodpeckerSettings.model_fields.items()
-                if field.is_required()
-                and name not in DEFAULTED_WOODPECKER_FIELDS
-                and ci_values.get(name) is None
-            ]
         storage = data.get("s3")
         if not isinstance(storage, S3Settings):
             given_s3 = dict(storage or {})
@@ -428,30 +352,15 @@ class Settings(BaseSettings):
                 for name, field in S3Settings.model_fields.items()
                 if field.is_required() and given_s3.get(name) is None
             ]
-        missing += [variable for name, variable in IMAGE_VARIABLES.items() if not data.get(name)]
         if not data.get("slot_sizes"):
             missing.append(SLOT_SIZES_VARIABLE)
+        if not data.get("artifact_max"):
+            missing.append(ARTIFACT_MAX_VARIABLE)
         if missing:
             raise ValueError(f"UNICON_FORGE=forgejo needs {', '.join(missing)}")
         if values.get("internal_url") is None:
             values["internal_url"] = data["forge_public_url"]
-        return {**data, "forgejo": values, "woodpecker": ci_values}
-
-    @field_validator("primitive_base_image", mode="before")
-    @classmethod
-    def _none_while_empty(cls, value: object) -> object:
-        """An optional image left empty, as a deployment's environment
-        passes one its manifest does not name, is none."""
-        return None if value == "" else value
-
-    @field_validator("primitive_base_image", "plugin_git_image")
-    @classmethod
-    def _an_image_by_digest(cls, value: str | None) -> str | None:
-        if value is not None and not IMAGE.match(value):
-            raise ValueError(
-                "is not an image by digest, such as ghcr.io/uniconhq/primitive-base@sha256:..."
-            )
-        return value
+        return {**data, "forgejo": values}
 
     @field_validator("withdrawn_images", mode="before")
     @classmethod
@@ -686,8 +595,6 @@ def _variable(location: tuple[int | str, ...]) -> str:
     head = str(location[0])
     if head == "forgejo" and len(location) > 1:
         return FORGEJO_VARIABLES.get(str(location[1]), "UNICON_FORGEJO")
-    if head == "woodpecker" and len(location) > 1:
-        return WOODPECKER_VARIABLES.get(str(location[1]), "UNICON_WOODPECKER")
     if head == "s3" and len(location) > 1:
         return S3_VARIABLES.get(str(location[1]), "UNICON_S3")
     if head == "mail" and len(location) > 1:

@@ -96,7 +96,7 @@ def check_run_task(
     """
     binder = _Binder(definition, workflow, checked, paths, secrets, machine)
     binder.bind()
-    runs = binder.make_runs(previous)
+    runs = binder.make_runs()
     groups = binder.groups(runs)
     values = binder.scoring(runs, manifests)
     binder.show(manifests)

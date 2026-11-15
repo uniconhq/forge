@@ -55,14 +55,6 @@ class Rejected(PortError):
     code = "rejected"
 
 
-class VariablesDiffer(Rejected):
-    """The CI asked about a run started with variables other than those the
-    platform starts it with, so it is answered with nothing.
-    """
-
-    code = "variables_differ"
-
-
 class Misconfigured(Rejected):
     """The host refused the platform itself rather than the user: a wrong
     client registration or redirect.
@@ -146,12 +138,12 @@ class ContestantConflict(ServiceError):
     code = "contestant_conflict"
 
 
-class SharedWorkflowOwner(ServiceError):
-    """The user owns the shared or public workflows in `workflows`, which other
-    people may be using.
+class WorkflowOwner(ServiceError):
+    """The user owns the workflows in `workflows`, which other people's tasks
+    may be using, since every workflow is public.
     """
 
-    code = "shared_workflow_owner"
+    code = "workflow_owner"
 
 
 class InvalidPath(ServiceError):
@@ -164,8 +156,8 @@ class InvalidPath(ServiceError):
 
 
 class ReservedPath(ServiceError):
-    """A save writes inside `plans/`, where only the compiler writes. `paths`
-    lists each path it tried.
+    """A save writes a file only forge writes, from the task's request.
+    `paths` lists each path it tried.
     """
 
     code = "reserved_path"
@@ -436,40 +428,6 @@ class InvalidIdempotencyKey(ServiceError):
     """
 
     code = "invalid_idempotency_key"
-
-
-class CiRequestRefused(ServiceError):
-    """A request the CI made about a run that the platform will not answer:
-    its signature does not verify, it names no grading, or the grading it
-    names is not one to start now. The detail says no more than that; the
-    reason goes to the log.
-    """
-
-    code = "ci_request_refused"
-
-
-class InvalidToken(ServiceError):
-    """A grading run's report carries no token, or not the token of the
-    grading it is for. A token of another grading is refused the same way.
-    """
-
-    code = "invalid_token"
-
-
-class GradingClosed(ServiceError):
-    """The grading takes no more from its run: it is not the run's to report
-    on now, because it finished or was cancelled, or its deadline passed.
-    """
-
-    code = "grading_closed"
-
-
-class InvalidCallback(ServiceError):
-    """A grading run's report is not one: not a JSON object, an event this
-    platform does not take, or a progress report without its counts.
-    """
-
-    code = "invalid_callback"
 
 
 class InvalidInvite(ServiceError):

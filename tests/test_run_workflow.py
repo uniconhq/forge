@@ -1,5 +1,5 @@
-"""The run workflow (SIMPLER-CORE.md 7): a file with a test block is
-refused, `unicon/classic@v6` and `unicon/interactive@v4` from deploy's checkout parse
+"""The run workflow (SIMPLER-CORE.md 7):
+`unicon/classic@v6` and `unicon/interactive@v4` from deploy's dev seed parse
 and type against the contract 6 primitives beside this repo, a report of a
 manifest is checked against its `program.yaml` and means what that file
 says, the ports only contract 6 has take their own shapes, each refusal of
@@ -33,29 +33,31 @@ from forge.domain.run_workflow import (
 from forge.domain.types import Type
 from forge.domain.workflow_definition import (
     PIPELINE_STEPS,
+    REFERENCE_ALONE,
     SELF_REPORTED_GIVEN,
     BadReference,
     Reference,
     RunWorkflow,
     parse_reference,
-    parse_run_workflow,
     reserved_message,
+    run_workflow_of,
 )
 from forge.domain.yaml_models import (
     InvalidDefinition,
     Problem,
     already_listed,
-    load_yaml,
+    load_mapping,
     name_rule,
-    one_line,
     path_text,
 )
-from forge.testing import PLACEHOLDER_DIGEST, RUN_WORKFLOWS
+from forge.testing import CLASSIC, CLASSIC_REQUEST, PLACEHOLDER_DIGEST, RUN_WORKFLOWS
 from tests.conftest import sibling
 
 CLASSIC_V4 = "unicon/classic@v6"
 INTERACTIVE_V2 = "unicon/interactive@v4"
 DIGEST = "sha256:" + "a" * 64
+# The request file of each workflow deploy's dev seed makes.
+REQUEST = "request.yaml"
 
 
 def mirrored(name: str) -> PrimitiveDeclaration:
@@ -70,6 +72,7 @@ PICK = parse_primitive(
     f"""\
 schema_version: 6
 image: ghcr.io/acme/pick@{DIGEST}
+command: [run]
 limits: {{time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}}
 inputs:
   files: {{type: named_files, runs: false, names: [input, answer]}}
@@ -94,9 +97,13 @@ def folder(ref: str) -> Path:
 
 
 def document(ref: str) -> dict[str, Any]:
-    found = load_yaml((folder(ref) / "workflow.yaml").read_bytes())
-    assert isinstance(found, dict)
-    return found
+    return load_mapping("the workflow", (folder(ref) / REQUEST).read_bytes())
+
+
+def test_the_fakes_classic_is_the_dev_seeds() -> None:
+    assert document(CLASSIC_V4) == CLASSIC_REQUEST
+    for name in ("diff/diff.py", "diff/program.yaml"):
+        assert CLASSIC[name] == (folder(CLASSIC_V4) / name).read_bytes()
 
 
 def files(ref: str, extra: Mapping[str, bytes] | None = None) -> WorkflowFiles:
@@ -118,7 +125,7 @@ def checked(
     given: dict[str, Any],
     workflow_files: WorkflowFiles | None,
 ) -> RunWorkflowCheck:
-    return check_run_workflow(parse_run_workflow(one_line(given)), primitives, workflow_files)
+    return check_run_workflow(run_workflow_of(given), primitives, workflow_files)
 
 
 def problems(
@@ -131,7 +138,7 @@ def problems(
 
 def refused(given: dict[str, Any]) -> list[Problem]:
     with pytest.raises(InvalidDefinition) as raised:
-        parse_run_workflow(one_line(given))
+        run_workflow_of(given)
     return raised.value.errors
 
 
@@ -143,24 +150,11 @@ def step(given: dict[str, Any], step_id: str) -> dict[str, Any]:
 # The format
 
 
-def test_a_file_with_a_test_block_is_refused() -> None:
-    run = parse_run_workflow("steps:\n  - {id: a, use: unicon/exec@v4}\n")
-    assert isinstance(run, RunWorkflow)
-    assert run.outputs == {}
-    given = document(CLASSIC_V4)
-    given["test"] = {"input": "file"}
-
-    [problem] = refused(given)
-
-    assert path_text(problem["path"]) == "test"
-    assert "repeat" in problem["message"]
-
-
 @pytest.mark.parametrize("ref", list(RUN_WORKFLOWS))
 def test_each_built_in_run_workflow_parses_and_types(
     primitives: dict[str, PrimitiveDeclaration], ref: str
 ) -> None:
-    workflow = parse_run_workflow((folder(ref) / "workflow.yaml").read_bytes())
+    workflow = run_workflow_of(document(ref))
 
     assert isinstance(workflow, RunWorkflow)
     assert check_run_workflow(workflow, primitives, files(ref)).problems == []
@@ -209,43 +203,6 @@ def test_a_bad_reference_lists_the_forms_a_reference_has() -> None:
         "Unicon cannot read ${{ workflow.diff/ x }}. No part of the path can start or end "
         "with a space."
     )
-
-
-@pytest.mark.parametrize(
-    ("path", "key"),
-    [
-        (("inputs", "code"), "contestant"),
-        (("inputs", "code"), "per_test"),
-        (("steps", 0), "per_test"),
-        (("outputs", "time_ms"), "fold"),
-        (("outputs", "time_ms"), "better"),
-        (("outputs", "time_ms"), "at_least"),
-    ],
-)
-def test_what_a_run_workflow_does_not_have_is_refused_at_its_path(
-    path: tuple[str | int, ...], key: str
-) -> None:
-    given = document(CLASSIC_V4)
-    container: Any = given
-    for part in path:
-        container = container[part]
-    container[key] = True if key in ("contestant", "per_test") else 1
-
-    [problem] = refused(given)
-
-    where = ".".join(f"[{part}]" if isinstance(part, int) else part for part in path)
-    assert path_text(problem["path"]) == f"{where.replace('.[', '[')}.{key}"
-
-
-@pytest.mark.parametrize("key", ["report", "reports"])
-def test_a_reports_key_is_named_outputs(key: str) -> None:
-    given = document(CLASSIC_V4)
-    given[key] = given.pop("outputs")
-
-    [problem] = refused(given)
-
-    assert path_text(problem["path"]) == key
-    assert "Rename it outputs." in problem["message"]
 
 
 def test_a_file_output_is_not_a_column(primitives: dict[str, PrimitiveDeclaration]) -> None:
@@ -298,7 +255,7 @@ def test_an_input_named_for_what_unicon_gives_is_refused(name: str) -> None:
     assert problem == {"path": ("inputs", name), "message": reserved_message(name)}
 
 
-@pytest.mark.parametrize("name", ["tests", "public", "plans"])
+@pytest.mark.parametrize("name", ["tests", "public"])
 def test_an_input_named_for_a_folder_of_the_task_is_refused(name: str) -> None:
     given = document(CLASSIC_V4)
     given["inputs"][name] = "file"
@@ -364,7 +321,7 @@ def test_a_step_cannot_take_the_name_of_a_step_unicon_adds(name: str) -> None:
     assert refused(given) == [
         {
             "path": ("steps", 1, "id"),
-            "message": f"{name} is the name of a step Unicon adds to every grading beside the "
+            "message": f"{name} is the name of a step Unicon adds to a grading beside the "
             "workflow's own, so a workflow step cannot take it. Choose another id.",
         }
     ]
@@ -490,28 +447,16 @@ def test_an_enum_port_takes_only_its_options(
 @pytest.mark.parametrize(
     ("args", "message"),
     [
-        (
-            "--data ${{ inputs.input }}",
-            "${{ inputs.input }} is a file, and only text, a number, true or false or an enum "
-            "can be written into text.",
-        ),
-        (
-            "--name ${{ inputs.dialect }}",
-            "${{ inputs.dialect }} is optional, so it can be given only whole, to an optional "
-            "port, not written into text.",
-        ),
-        (
-            "--name ${{ inputs.language",
-            "A ${{ is not closed with }}, or has a brace inside it. Close each one, and remove "
-            "any brace inside.",
-        ),
+        ("--data ${{ inputs.input }}", REFERENCE_ALONE),
+        ("--name ${{ inputs.language", REFERENCE_ALONE),
+        ("${{ inputs.input }} and ${{ inputs.answer }}", REFERENCE_ALONE),
         (
             "${{ steps.solution.outcome }}",
             "A step's outcome is read by Unicon itself, and cannot be given to another step.",
         ),
     ],
 )
-def test_what_cannot_be_written_into_text_is_refused_at_its_port(
+def test_a_value_written_into_text_is_refused_at_its_port(
     primitives: dict[str, PrimitiveDeclaration], args: str, message: str
 ) -> None:
     given = document(CLASSIC_V4)
@@ -583,10 +528,7 @@ def test_a_file_fits_a_folder_port_and_is_never_written_into_text(
 
     step(given, "compare")["with"]["args"] = "--data ${{ workflow.diff/diff.py }}"
     assert problems(primitives, given) == [
-        {
-            "path": ("steps", 1, "with", "args"),
-            "message": "A file of the workflow can be given only whole, not written into text.",
-        }
+        {"path": ("steps", 1, "with", "args"), "message": REFERENCE_ALONE}
     ]
 
 
@@ -626,9 +568,7 @@ def test_a_report_of_the_diff_script_is_checked_against_its_program_yaml(
     score, time_ms = found.reports["score"], found.reports["time_ms"]
 
     assert found.problems == []
-    assert manifest_paths(parse_run_workflow(one_line(document(CLASSIC_V4)))) == {
-        "diff/program.yaml"
-    }
+    assert manifest_paths(run_workflow_of(document(CLASSIC_V4))) == {"diff/program.yaml"}
     assert found.steps["compare"].outputs["score"].type is Type.NUMBER
     compare = found.steps["compare"].program
     assert isinstance(compare.manifest, WorkflowManifest)
@@ -814,7 +754,7 @@ def test_a_report_never_names_what_only_staff_see(
         {
             "path": ("outputs", "note"),
             "message": f"{output} is only for staff to see, and an output is read by a task and "
-            "by a box. Give another output, or leave this one to staff.",
+            "by a workflow that nests it. Give another output, or leave this one to staff.",
         }
     ]
 
@@ -1091,20 +1031,21 @@ def test_a_sum_or_a_max_over_the_programs_sizes_the_container(
     small: dict[str, dict[str, int | Decimal]] = {
         "only": {"time_limit": Decimal("0.0001"), "memory_limit": 256}
     }
-    assert several.item_limits({}, small)["memory_mb"] == 1648
+    assert several.item_limits({}, small)["memory_mb"] == 1728
     assert several.limits is not None
     assert several.item_limits({}) == several.limits.as_mapping()
     one = exec_.for_step(("source", "language", "time_limit", "memory_limit"), "unicon/exec@v4")
     assert isinstance(one, PrimitiveDeclaration)
     sized = one.item_limits({"time_limit": 10, "memory_limit": 2048})
     assert (sized["time_ms"], sized["memory_mb"]) == (23000, 2304)
-    assert one.item_limits({"time_limit": 10, "memory_limit": 256})["memory_mb"] == 1648
+    assert one.item_limits({"time_limit": 10, "memory_limit": 256})["memory_mb"] == 1728
 
 
 TWO = parse_primitive(
     f"""\
 schema_version: 6
 image: ghcr.io/acme/two@{DIGEST}
+command: [run]
 forms:
   one:
     limits: {{time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}}

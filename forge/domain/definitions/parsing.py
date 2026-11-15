@@ -12,15 +12,17 @@ from forge.domain.definitions.basics import (
     _yaml_text,
 )
 from forge.domain.definitions.contest import ContestDefinition
-from forge.domain.definitions.retired_keys import CONTEST_RETIRED, TASK_RETIRED
-from forge.domain.definitions.task import FILE_CEILING, Form, TaskDefinition
+from forge.domain.definitions.retired_keys import CONTEST_RETIRED
+from forge.domain.definitions.task import ENTRANT, FILE_CEILING, Form, TaskDefinition
+from forge.domain.definitions.weights import retyped
 from forge.domain.yaml_models import (
     Path,
+    Problem,
     is_number,
     load_mapping,
-    mapping_or_empty,
     problems_of,
     read_time,
+    shape_problems,
     validate,
 )
 
@@ -34,15 +36,20 @@ def parse_contest(text: bytes | str) -> ContestDefinition:
 
 
 def parse_task(text: bytes | str) -> TaskDefinition:
-    """The `task.yaml` in `text`. A task with no `scoring`, or `scoring`
-    left empty, is refused at that key. Raises `InvalidDefinition` listing
-    every problem with its YAML path.
+    """The task request written as YAML in `text`, as `task_of` reads it."""
+    return task_of(load_mapping(TASK_FILE, text))
+
+
+def task_of(request: Mapping[str, Any]) -> TaskDefinition:
+    """The task request (6.7). A task with no `scoring`, or `scoring` left
+    empty, is refused at that key. Raises `InvalidDefinition` listing every
+    problem with its path.
     """
-    document = load_mapping(TASK_FILE, text)
+    document = retyped(request)
     if "scoring" in document and document["scoring"] is None:
         # A scoring left empty is none, which no task can be.
         del document["scoring"]
-    return validate(TaskDefinition, TASK_FILE, document, TASK_RETIRED)
+    return validate(TaskDefinition, TASK_FILE, document)
 
 
 CONTEST_ADMIN_KEYS = ("name", "description", "state", "visibility", "registration")
@@ -72,17 +79,13 @@ _MISSING = object()
 
 
 def admin_only_changes(
-    kind: Literal["contest", "task"], before: bytes | None, after: bytes | None
+    kind: Literal["contest", "task"], old: Mapping[str, Any], new: Mapping[str, Any]
 ) -> list[str]:
-    """The admin-only top-level keys whose values differ between `before`
-    and `after`, in the order the keys are listed. `before` is none for a
-    new file, and `after` for a file removed. A key added or removed counts
-    as changed. A text that does not
-    parse compares as an empty mapping, because reporting it is
-    validation's work.
+    """The admin-only top-level keys whose values differ between `old` and
+    `new`, in the order the keys are listed. A key added or removed counts
+    as changed.
     """
     keys = CONTEST_ADMIN_KEYS if kind == "contest" else TASK_ADMIN_KEYS
-    old, new = mapping_or_empty(before), mapping_or_empty(after)
     return [
         key
         for key in keys
@@ -140,47 +143,11 @@ visibility: signed-in
 """.encode()
 
 
-def starter_task(name: str) -> dict[str, bytes]:
-    """The files a new task is created with: a `task.yaml` titled `name`
-    that runs the entrant's Python with `unicon/classic@v6` on one test,
-    `1.in`, `1 2`, whose answer, `1.ans`, is `3`, scored by the
-    share of its tests accepted and shown at once, each run with its
-    verdict, and a placeholder statement (`STARTER_STATEMENT`), so the
-    first save publishes. `public/`, where the statement editor puts its
-    pictures, needs no entry in `show`: it is served with the statement.
-    """
-    task = f"""\
-# The task's settings. The format is SIMPLER-CORE.md, sections 8 and 9.
-name: {_yaml_text(name)}
-workflow: unicon/classic@v6
-inputs:
-  code: {{entrant: {{label: Your solution}}}}
-  language: {{entrant: {{label: Language, options: [python]}}}}
-  time_limit: 2
-  memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples:
-      - [1.in, 1.ans]
-scoring:
-  values:
-    score:
-      block: div
-      of:
-        - {{block: sum, over: {{runs: all}}, of: {{run: [all, passed]}}}}
-        - {{block: count, over: {{runs: all}}}}
-  show:
-    always:
-      values: [score]
-      runs:
-        - {{of: all, fields: [verdict, passed]}}
-"""
-    return {
-        TASK_FILE: task.encode(),
-        STATEMENT_FILE: STARTER_STATEMENT,
-        "1.in": b"1 2\n",
-        "1.ans": b"3\n",
-    }
+def starter_task(name: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """What a new task is created with: a request holding its title `name`
+    alone, so its organiser picks the workflow it runs, and a placeholder
+    statement (`STARTER_STATEMENT`)."""
+    return {"name": name}, {STATEMENT_FILE: STARTER_STATEMENT}
 
 
 def statement_written(content: bytes | None) -> bool:
@@ -192,6 +159,19 @@ def statement_written(content: bytes | None) -> bool:
         return False
     text = content.decode("utf-8", errors="replace").strip()
     return bool(text) and text != STARTER_STATEMENT.decode().strip()
+
+
+def request_shape_problems(request: Mapping[str, Any]) -> list[Problem]:
+    """Each place a task request holds a key the format has not or a value
+    of another kind than it takes there, an entrant input's form details
+    among them. A draft may leave anything out, but holds nothing of the
+    wrong shape."""
+    found = shape_problems(request, TaskDefinition)
+    inputs = request.get("inputs")
+    for name, given in inputs.items() if isinstance(inputs, dict) else ():
+        if isinstance(given, dict) and set(given) == {ENTRANT} and given[ENTRANT] is not None:
+            found += shape_problems(given[ENTRANT], Form, ("inputs", name, ENTRANT))
+    return found
 
 
 def form_problems(

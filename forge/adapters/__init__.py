@@ -1,5 +1,5 @@
 """The adapters behind the port, one group per service outside the platform:
-`git` for the git host, `ci` for the CI, `objects` for the store run logs
+`git` for the git host, `ci` for the CI (Forgejo Actions), `objects` for the store run logs
 are kept in and `mail` for the mail server, with `fake` in each for tests,
 and `cached` in front of the git host's reads. Nothing in `domain`,
 `services` or `db` imports this package; `build` is how the runtime gets its
@@ -9,7 +9,7 @@ and `cached` in front of the git host's reads. Nothing in `domain`,
 from pathlib import Path
 
 from forge.adapters.cached import CachedForge
-from forge.adapters.ci.woodpecker import WoodpeckerCi, WoodpeckerConfig
+from forge.adapters.ci.forgejo import ForgejoCi
 from forge.adapters.fakes import FakeForge
 from forge.adapters.git.forgejo import ForgejoConfig, ForgejoForge
 from forge.adapters.mail.smtp import MailConfig, NoMail, SmtpMail
@@ -44,7 +44,6 @@ class JoinedForge:
         self.primitives = git.primitives
         self.uploads = git.uploads
         self.grading = ci.grading
-        self.computes = ci.computes
         self.objects = objects
         self.packages = EnvironmentResolver(resolve_cache)
         self.mail = mail
@@ -71,9 +70,8 @@ class JoinedForge:
 
 
 def build(settings: Settings, *, sign_in_redirect_uri: str) -> Forge:
-    """The forge `UNICON_FORGE` picks, grading with the CI `UNICON_CI`
-    picks, configured from the settings, behind the cache
-    `UNICON_FORGE_CACHE` turns on. `sign_in_redirect_uri` is where the host
+    """The forge `UNICON_FORGE` picks, configured from the settings, behind
+    the cache `UNICON_FORGE_CACHE` turns on. `sign_in_redirect_uri` is where the host
     sends a browser back to after sign-in.
     """
     return CachedForge(
@@ -84,16 +82,12 @@ def build(settings: Settings, *, sign_in_redirect_uri: str) -> Forge:
 def _implementation(settings: Settings, sign_in_redirect_uri: str) -> Forge:
     if settings.forge == "fake":
         if settings.forge_public_url is None:
-            return FakeForge(
-                sign_in_redirect_uri=sign_in_redirect_uri,
-                ci_login_lifetime=settings.session_hard_ttl,
-            )
+            return FakeForge(sign_in_redirect_uri=sign_in_redirect_uri)
         return FakeForge(
             public_url=str(settings.forge_public_url),
             sign_in_redirect_uri=sign_in_redirect_uri,
-            ci_login_lifetime=settings.session_hard_ttl,
         )
-    forgejo, woodpecker, s3 = settings.forgejo, settings.woodpecker, settings.s3
+    forgejo, s3 = settings.forgejo, settings.s3
     if forgejo is None or s3 is None or settings.forge_public_url is None:
         raise Misconfigured("UNICON_FORGE=forgejo without its settings")
     git = ForgejoForge(
@@ -108,21 +102,8 @@ def _implementation(settings: Settings, sign_in_redirect_uri: str) -> Forge:
             sign_ups_open=forgejo.registration_open,
         )
     )
-    match settings.ci:
-        case "woodpecker":
-            if woodpecker is None:
-                raise Misconfigured("UNICON_CI=woodpecker without its settings")
-            ci = WoodpeckerCi(
-                WoodpeckerConfig(
-                    url=str(woodpecker.url),
-                    public_url=str(woodpecker.public_url),
-                    admin_token=woodpecker.token.get_secret_value(),
-                    login_lifetime=settings.session_hard_ttl,
-                ),
-                git.ci_host,
-            )
-        case _:
-            raise Misconfigured(f"UNICON_CI={settings.ci} names no CI this forge grades with")
+    # One client, so the git host's and the CI's calls share one pool.
+    ci = ForgejoCi(git.client)
     return JoinedForge(
         git=git,
         ci=ci,
@@ -136,9 +117,6 @@ def _implementation(settings: Settings, sign_in_redirect_uri: str) -> Forge:
                 uploads_bucket=s3.uploads_bucket,
                 public_url=str(settings.public_url),
                 machine_url=str(settings.machine_url),
-                lfs_access_key=s3.lfs_access_key,
-                lfs_secret_key=s3.lfs_secret_key.get_secret_value(),
-                lfs_bucket=s3.lfs_bucket,
             )
         ),
         mail=_mail(settings),

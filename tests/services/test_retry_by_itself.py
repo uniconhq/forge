@@ -1,20 +1,18 @@
 """A grading that ends in `system_error` is tried again once by itself
-(#442): the CI's report and a read that finds it overdue each start the
-retry once their unit of work commits, in the background, and a start that
-fails is retried by the first read a minute after; nothing runs on a
-timer. The new attempt is marked `automatic`, a second
-failure waits for staff, and staff retry as often as they like, each staff
-attempt that fails getting its one retry by itself. Two retries by itself of
-one grading at once make one attempt, and a staff cancel or retry before it
+(#442): the sweep that reads a run or settles a grading starts the retry
+once its unit of work commits, in the background, and a start
+that fails is retried by the first sweep a minute after; a read starts
+nothing. The new attempt is marked `automatic`, a second failure waits for
+staff, and staff retry as often as they like, each staff attempt that
+fails getting its one retry by itself. Two retries by itself of one
+grading at once make one attempt, and a staff cancel or retry before it
 leaves it nothing to do. While the retry runs, a submission with no result
 reads as queued or grading again, and once its second failure waits, as
 delayed, counted among the contest's failed gradings. Each new attempt
-restarts the run before it (#631), or starts a new one when there is none
-or the CI refuses (#635).
+starts a run of its own.
 """
 
 import asyncio
-import json
 from datetime import timedelta
 from typing import Any
 
@@ -22,19 +20,20 @@ import pytest
 from sqlalchemy import select, update
 
 from forge.db.tables import Grading
-from forge.domain.errors import CiRequestRefused, Conflict, Unavailable
-from forge.domain.grading import NEVER_BEGAN, OVERDUE, GradingStatus
-from forge.domain.ids import OrgId, RunId
+from forge.domain.errors import Conflict, Unavailable
+from forge.domain.grading import MACHINE_WAIT, NEVER_BEGAN, GradingStatus, Run
+from forge.domain.ids import RunId
 from forge.domain.roles import Role, Scope
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
 from forge.runtime.setup import Setup
-from forge.services import gradings, runs, submissions
+from forge.services import gradings, submissions
 from forge.services.gradings import NO_ANSWER, NO_RUN, START_RETRY_WAIT
+from forge.services.run_read import NOTHING
 from forge.settings import Settings
 from forge.testing import APP_URL, FORGE_URL, FakeClock
 from tests.services.conftest import RUNNING, SPRING, Acme, Entered, organiser, upload, write_contest
-from tests.services.test_steps import _job, _mint, _report, _step, _to_run
+from tests.services.test_run_read import _report, _step, _to_run
 
 SOURCE = b"print(sum(map(int, input().split())))\n"
 SUM = Scope("acme", "spring", "sum")
@@ -87,7 +86,7 @@ async def _first_step(setup: Setup, row: Grading) -> str:
 
 async def _fail(setup: Setup, acme: Acme, row: Grading) -> GradingStatus:
     """The grading's first step wrote an `outputs.json` that does not read
-    and its report said so, a system error, and whatever that started in
+    and the sweep read it, a system error, and whatever that started in
     the background has finished.
     """
     step = await _first_step(setup, row)
@@ -178,80 +177,72 @@ async def test_staff_retry_as_often_as_they_like_each_attempt_retried_once_by_it
     assert again.attempt == 5
 
 
-async def test_a_grading_a_read_finds_overdue_is_retried_by_itself_and_ended_saying_why(
+async def test_a_grading_the_sweep_finds_overdue_is_retried_by_itself_and_ended_saying_why(
+    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
+) -> None:
+    await _submit(setup, acme, entered)
+    clock.advance(MACHINE_WAIT)
+
+    # A read finds it waiting and starts nothing.
+    assert (await _told(setup, entered)).status == SubmissionState.GRADING
+    await gradings.sweep(setup)
+    await setup.settle()
+
+    old, new = await _rows(setup)
+    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, NEVER_BEGAN)
+    assert (new.attempt, new.automatic, new.status) == (2, True, GradingStatus.DISPATCHED)
+    assert (await _told(setup, entered)).status == SubmissionState.GRADING
+
+
+async def test_a_run_quiet_with_nothing_uploaded_is_retried_by_itself_once_the_sweep_finds_it(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _submit(setup, acme, entered)
     (first,) = await _rows(setup)
     run = RunId(str(first.run_id))
-    clock.advance(timedelta(hours=3))
-
-    told = await _told(setup, entered)
-
-    # The read that found it overdue told it as delayed, and started the retry.
-    assert (told.attempt, told.status) == (1, SubmissionState.DELAYED)
-    old, new = await _rows(setup)
-    assert (old.status, old.error) == (
-        GradingStatus.SYSTEM_ERROR,
-        NEVER_BEGAN,
-    )
-    assert acme.fake.ci.runs[run].cancelled is True
-    assert (new.attempt, new.automatic, new.status) == (2, True, GradingStatus.DISPATCHED)
-    assert (await _told(setup, entered)).status == SubmissionState.GRADING
-
-
-async def test_a_run_past_its_deadline_is_retried_by_itself_once_found(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    await _submit(setup, acme, entered)
-    (first,) = await _rows(setup)
     step = await _first_step(setup, first)
-    await _job(setup, first.id, step, await _mint(setup, first.id, "grading", step))
-    (running,) = await _rows(setup)
-    assert running.deadline_at is not None
-    clock.set(running.deadline_at)
-    observer = await organiser(setup, acme.fake, 7, Scope("acme", "spring"), Role.OBSERVER)
+    acme.fake.ci.begin(run)
+    clock.advance(MACHINE_WAIT)
 
-    await gradings.feed(setup, observer, SPRING)
+    await gradings.sweep(setup)
     await setup.settle()
 
     old, new = await _rows(setup)
-    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, OVERDUE)
+    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, NOTHING.format(step=step))
     assert (new.attempt, new.automatic) == (2, True)
 
 
-async def test_a_start_that_fails_is_retried_by_the_first_read_a_minute_after(
+async def test_a_start_that_fails_is_retried_by_the_first_sweep_a_minute_after(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     acme.fake.ci.refuse_starts = 1
 
     await _submit(setup, acme, entered)
     clock.advance(START_RETRY_WAIT - timedelta(seconds=1))
-    await _told(setup, entered)
+    await _swept(setup)
 
     (only,) = await _rows(setup)
     assert (only.status, only.error) == (GradingStatus.SYSTEM_ERROR, NO_RUN)
     clock.advance(timedelta(seconds=1))
-    await _told(setup, entered)
+    await _swept(setup)
     old, new = await _rows(setup)
-    assert (old.id, old.status) == (only.id, GradingStatus.SYSTEM_ERROR)
+    assert (old.id, old.status, old.run_id) == (only.id, GradingStatus.SYSTEM_ERROR, None)
     assert (new.attempt, new.automatic, new.status) == (2, True, GradingStatus.DISPATCHED)
-    assert (old.run_id, new.restarts) == (None, None)
-    assert acme.fake.ci.runs[RunId(str(new.run_id))].variables["UNICON_GRADING_ID"] == str(new.id)
+    assert acme.fake.ci.runs[RunId(str(new.run_id))].dispatch.grading == new.id
 
 
 async def test_a_retry_that_cannot_start_either_waits_for_staff(
     setup: Setup, acme: Acme, entered: Entered, monkeypatch: pytest.MonkeyPatch, clock: FakeClock
 ) -> None:
-    async def down(*args: Any, **kwargs: Any) -> RunId:
+    async def down(*args: Any, **kwargs: Any) -> Run:
         raise Unavailable("the CI went away")
 
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", down)
+    monkeypatch.setattr(acme.fake.grading, "start", down)
 
     await _submit(setup, acme, entered)
-    for _ in range(2):
+    for _ in range(3):
         clock.advance(START_RETRY_WAIT)
-        await _told(setup, entered)
+        await _swept(setup)
 
     assert [(row.attempt, row.status, row.error, row.automatic) for row in await _rows(setup)] == [
         (1, GradingStatus.SYSTEM_ERROR, NO_ANSWER, False),
@@ -259,15 +250,20 @@ async def test_a_retry_that_cannot_start_either_waits_for_staff(
     ]
 
 
+async def _swept(setup: Setup) -> None:
+    await gradings.sweep(setup)
+    await setup.settle()
+
+
 async def _broken(setup: Setup, row: Grading) -> None:
     """The grading written as a system error straight into its row, which
-    nothing notices until it is read.
+    nothing notices until the sweep.
     """
     async with setup.unit_of_work() as ctx:
         await ctx.db.execute(
             update(Grading)
             .where(Grading.id == row.id)
-            .values(status=GradingStatus.SYSTEM_ERROR, error=CRASHED)
+            .values(status=GradingStatus.SYSTEM_ERROR, error=CRASHED, finished_at=ctx.now)
         )
 
 
@@ -292,7 +288,7 @@ async def test_two_noticing_one_failure_at_once_make_one_retry(
     ]
 
 
-async def test_many_readers_finding_one_failure_together_start_one_retry(
+async def test_many_sweeps_finding_one_failure_together_start_one_retry(
     setup: Setup, acme: Acme, entered: Entered, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _submit(setup, acme, entered)
@@ -308,9 +304,7 @@ async def test_many_readers_finding_one_failure_together_start_one_retry(
 
     monkeypatch.setattr(gradings.watchdog, "retry_by_itself", counted)
 
-    await asyncio.gather(
-        *(submissions.one(setup, entered.session, entered.task, 1) for _ in range(5))
-    )
+    await asyncio.gather(*(gradings.sweep(setup) for _ in range(3)))
     await setup.settle()
 
     # One start among them, not one each that finds nothing left to do.
@@ -321,15 +315,15 @@ async def test_many_readers_finding_one_failure_together_start_one_retry(
     ]
 
 
-READERS = ["task's gradings", "queue depth"]
-"""A task's readers; a leaderboard reads them too, and starts the retry of
-a failure it finds (`tests.services.test_pipelines`)."""
+READERS = ["entrant's submission", "task's gradings", "queue depth"]
 
 
 async def _read(setup: Setup, acme: Acme, entered: Entered, reader: str) -> None:
     """The contest read the way `reader` reads it."""
     observer = await organiser(setup, acme.fake, 7, SUM, Role.OBSERVER)
     match reader:
+        case "entrant's submission":
+            await _told(setup, entered)
         case "task's gradings":
             assert await gradings.list_gradings(setup, observer, entered.task)
         case "queue depth":
@@ -338,7 +332,7 @@ async def _read(setup: Setup, acme: Acme, entered: Entered, reader: str) -> None
 
 
 @pytest.mark.parametrize("reader", READERS)
-async def test_each_reader_of_a_failure_starts_its_retry_by_itself(
+async def test_a_reader_of_a_failure_starts_no_retry_and_the_sweep_does(
     setup: Setup, acme: Acme, entered: Entered, reader: str
 ) -> None:
     await write_contest(acme.fake, RUNNING.format(visibility="everyone"))
@@ -348,6 +342,8 @@ async def test_each_reader_of_a_failure_starts_its_retry_by_itself(
 
     await _read(setup, acme, entered, reader)
     await setup.settle()
+    assert len(await _rows(setup)) == 1
+    await _swept(setup)
 
     assert [(row.attempt, row.automatic) for row in await _rows(setup)] == [
         (1, False),
@@ -396,8 +392,8 @@ async def test_a_staff_cancel_beside_the_retry_by_itself_waits_for_it_and_finds_
     go_on = asyncio.Event()
     real = gradings.attempt_history._next_attempt
 
-    def next_attempt(*args: Any, **kwargs: Any) -> Grading:
-        found = real(*args, **kwargs)
+    async def next_attempt(*args: Any, **kwargs: Any) -> Grading:
+        found = await real(*args, **kwargs)
         made.set()
         return found
 
@@ -427,46 +423,7 @@ async def test_a_staff_cancel_beside_the_retry_by_itself_waits_for_it_and_finds_
     ]
 
 
-async def _asked(
-    setup: Setup, acme: Acme, clock: FakeClock, run: RunId, *, restarting: RunId | None = None
-) -> str:
-    """Asked with `run`'s variables, for a restart of `restarting` when given."""
-    request = acme.fake.grading.config_request(
-        OrgId("acme"), acme.fake.ci.runs[run].variables, now=clock.now(), run=restarting
-    )
-    return json.dumps(json.loads((await runs.config(setup, request)).body))
-
-
-async def test_a_retry_by_itself_restarts_the_failed_run_answered_with_its_own_steps(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await _submit(setup, acme, entered)
-    (first,) = await _rows(setup)
-    run = RunId(str(first.run_id))
-    restart = acme.fake.grading.restart_pipeline
-    answered: list[str] = []
-
-    async def asking(*args: Any) -> RunId:
-        made = await restart(*args)
-        answered.append(await _asked(setup, acme, clock, made, restarting=args[-1]))
-        return made
-
-    monkeypatch.setattr(acme.fake.grading, "restart_pipeline", asking)
-    await _fail(setup, acme, first)
-
-    _, new = await _rows(setup)
-    restarted = acme.fake.ci.runs[RunId(str(new.run_id))]
-    assert (new.restarts, restarted.parent, new.status) == (run, run, GradingStatus.DISPATCHED)
-    # The variables name the first attempt, but the new one is answered.
-    assert restarted.variables == acme.fake.ci.runs[run].variables
-    assert len(acme.fake.calls_to("start_pipeline")) == 1
-    [answer] = answered
-    assert str(new.id) in answer and str(first.id) not in answer
-    with pytest.raises(CiRequestRefused):
-        await _asked(setup, acme, clock, RunId(str(new.run_id)))
-
-
-async def test_a_staff_retry_restarts_the_run_of_the_attempt_it_retries(
+async def test_each_new_attempt_starts_a_run_of_its_own(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:
     await _submit(setup, acme, entered)
@@ -479,80 +436,9 @@ async def test_a_staff_retry_restarts_the_run_of_the_attempt_it_retries(
     await gradings.retry(setup, manager, second.id)
     await setup.settle()
 
-    *_, third = await _rows(setup)
-    assert (third.attempt, third.restarts) == (3, second.run_id)
-    assert acme.fake.ci.runs[RunId(str(third.run_id))].parent == second.run_id
-    assert len(acme.fake.calls_to("start_pipeline")) == 1
-
-
-@pytest.mark.parametrize("gone", [False, True], ids=["refused", "not-held"])
-async def test_a_restart_the_ci_refuses_or_no_longer_holds_starts_a_new_run(
-    setup: Setup, acme: Acme, entered: Entered, gone: bool
-) -> None:
-    await _submit(setup, acme, entered)
-    (first,) = await _rows(setup)
-    if gone:
-        del acme.fake.ci.runs[RunId(str(first.run_id))]
-    else:
-        acme.fake.ci.refuse_restarts = 1
-
-    await _fail(setup, acme, first)
-
-    _, new = await _rows(setup)
-    started = acme.fake.ci.runs[RunId(str(new.run_id))]
-    assert (new.status, new.restarts, started.parent) == (
-        GradingStatus.DISPATCHED,
-        first.run_id,
-        None,
-    )
-    assert started.variables["UNICON_GRADING_ID"] == str(new.id)
-    assert len(acme.fake.calls_to("start_pipeline")) == 2
-
-
-async def test_a_restart_is_answered_only_for_the_latest_attempt_that_restarts_a_run(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    """So an old run restarted by hand isn't answered while the platform
-    starts a new run of its own."""
-    await _submit(setup, acme, entered)
-    (first,) = await _rows(setup)
-    old = RunId(str(first.run_id))
-    await _fail(setup, acme, first)
-    _, new = await _rows(setup)
-    new_run = RunId(str(new.run_id))
-
-    for restarts in (None, str(old)):
-        async with setup.unit_of_work() as ctx:
-            await ctx.db.execute(
-                update(Grading)
-                .where(Grading.id == new.id)
-                .values(status=GradingStatus.QUEUED, restarts=restarts)
-            )
-        if restarts is None:
-            with pytest.raises(CiRequestRefused):
-                await _asked(setup, acme, clock, old, restarting=old)
-        else:
-            assert str(new.id) in await _asked(setup, acme, clock, old, restarting=old)
-    assert str(new.id) in await _asked(setup, acme, clock, new_run, restarting=old)
-
-
-async def test_a_restart_of_another_run_of_the_line_is_not_answered(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    """So a run restarted by hand while the platform restarts another can't
-    run with the new attempt's steps too."""
-    await _submit(setup, acme, entered)
-    (first,) = await _rows(setup)
-    old = RunId(str(first.run_id))
-    await _fail(setup, acme, first)
-    _, new = await _rows(setup)
-    new_run = RunId(str(new.run_id))
-    async with setup.unit_of_work() as ctx:
-        await ctx.db.execute(
-            update(Grading).where(Grading.id == new.id).values(status=GradingStatus.QUEUED)
-        )
-
-    for restarting in (new_run, None):
-        with pytest.raises(CiRequestRefused):
-            await _asked(setup, acme, clock, new_run, restarting=restarting)
-    assert str(new.id) in await _asked(setup, acme, clock, new_run, restarting=old)
+    rows = await _rows(setup)
+    assert len({row.run_id for row in rows}) == 3
+    assert [acme.fake.ci.runs[RunId(str(row.run_id))].dispatch.grading for row in rows] == [
+        row.id for row in rows
+    ]
+    assert len(acme.fake.calls_to("start")) == 3

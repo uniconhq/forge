@@ -1,7 +1,8 @@
 """Contest and task content: the places that hold the files defining them,
-made and kept protected as the platform, and the files themselves, read as
-the caller and written by the platform alone, with the organiser who saved
-named as each change's author (#443), and a conflict check on every write.
+made and kept protected as the platform, as workflows are kept too, and the
+files themselves, read as the caller and written by the platform alone, with
+the organiser who saved named as each change's author (#443), and a conflict
+check on every write.
 """
 
 from collections.abc import Collection, Mapping
@@ -11,6 +12,7 @@ from forge.domain.content import Change, ConflictToken, File, Files, FileSet, Tr
 from forge.domain.identity import Identity
 from forge.domain.ids import ContestId, OrgId, TaskId, VersionId
 from forge.domain.uploads import Door
+from forge.port.uploads import WorkflowPlace
 
 ContentPlace = ContestId | TaskId
 
@@ -30,21 +32,16 @@ class ContentPort(Protocol):
         """
         ...
 
-    async def create_dispatch(self, org: OrgId) -> None:
-        """Make the org's dispatch place, private, with one first commit,
-        as the platform: where a task's grading runs start at the CI
-        (phase 4.9). One made already changes nothing.
-        """
-        ...
-
-    async def secure(self, place: ContentPlace) -> int:
-        """Give the place what keeps it right, as the platform: the roles of
-        its contest and, for a task, of the task itself reach it; its files
+    async def secure(self, place: ContentPlace | WorkflowPlace) -> int:
+        """Give the place what keeps it right, as the platform: its files
         are written by the platform alone, so no role at the forge changes
-        them there (#443), and its history cannot be rewritten; and for a
-        task, publications are reserved for the platform. Each is checked
-        first and only what is missing is put back, so this can be run
-        again. Returns how many it had to put back.
+        them there (#443), and its history cannot be rewritten. A contest and
+        a task are reached by the roles of their contest and, for a task, of
+        the task itself. A task and a workflow can be changed only through
+        the platform, and all their versions are reserved for it; the CI runs
+        at a task and never at a workflow. Each is checked first and only
+        what is missing is put back, so this can be run again. Returns how
+        many it had to put back.
         """
         ...
 

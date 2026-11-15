@@ -307,6 +307,7 @@ class FakeWorkspaces:
                     changes=note.changes,
                     workflows=note.workflows,
                     checked_first=note.checked_first,
+                    scores_only=note.scores_only,
                     at=self._state.published_at.get((task, number), self._state.clock.now()),
                 )
             )

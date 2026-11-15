@@ -1,7 +1,7 @@
 """Making a task is a request a manager of its contest makes, done before it
 answers: the place with the starter `task.yaml`, `statement.md` and one
 test, `1.in` and `1.ans`, then the roles of the contest and the
-task with its protection and its publications reserved, then its entry at
+task with its protection and every tag reserved, then its entry at
 the end of the `tasks` list in `contest.yaml`, written as the platform: `{id}` in a draft
 contest, and in a published one with `release_at` and `closes` at the
 contest's end, so work in progress shows nothing. Nothing is published; a
@@ -20,11 +20,12 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from forge.domain.ci_files.task_file import GRADE_PATH, read_task
 from forge.domain.content import Edit
 from forge.domain.definitions import (
     STARTER_STATEMENT,
+    TASK_FILE,
     parse_contest,
-    parse_task,
     statement_written,
 )
 from forge.domain.errors import Forbidden, NotFound, Rejected, Unavailable
@@ -34,9 +35,9 @@ from forge.domain.names import Named
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
-from forge.services import making, names, reconcile, task_save, tasks
+from forge.services import making, names, task_save, tasks
 from forge.services.access import Organiser
-from forge.testing import logged
+from forge.testing import logged, save_task
 from tests.services.conftest import (
     SPRING,
     SUM,
@@ -81,12 +82,10 @@ async def test_a_contest_manager_makes_the_task_with_its_files(
         "write_file",
     ]
     repo = acme.fake.state.repos[("acme", "spring.sum.task")]
-    assert sorted(repo.files) == ["1.ans", "1.in", "statement.md", "task.yaml"]
-    assert (repo.files["1.in"], repo.files["1.ans"]) == (b"1 2\n", b"3\n")
-    starter = parse_task(repo.files["task.yaml"])
-    assert (starter.name, str(starter.workflow)) == ("Sum of Two", "unicon/classic@v6")
+    assert sorted(repo.files) == [GRADE_PATH, "statement.md", "task.yaml"]
+    assert read_task(repo.files[TASK_FILE]).request == {"name": "Sum of Two"}
     assert repo.teams == {Scope("acme", "spring"), Scope("acme", "spring", "sum")}
-    assert repo.reserved == {"published/"}
+    assert repo.reserved == {""}
     assert repo.rewrites_refused is True
     assert repo.versions == {}
     assert acme.fake.state.repos[("acme", "spring.contest")].files["contest.yaml"] == (
@@ -350,7 +349,7 @@ async def test_a_task_says_whether_its_published_statement_is_written_and_its_he
     placeholder = await publish(setup, acme, sum_task)
     published = await tasks.state(setup, acme.ada, sum_task)
     head = await acme.fake.content.list_files(PLATFORM, sum_task)
-    kept = await task_save.save(
+    kept = await save_task(
         setup,
         acme.ada,
         sum_task,
@@ -358,10 +357,10 @@ async def test_a_task_says_whether_its_published_statement_is_written_and_its_he
         keep_as_draft=True,
     )
     drafted = await tasks.state(setup, acme.ada, sum_task)
-    written = await task_save.save(setup, acme.ada, sum_task, {})
+    written = await save_task(setup, acme.ada, sum_task, {})
     both = await tasks.state(setup, acme.ada, sum_task)
     blank = await acme.fake.content.list_files(PLATFORM, sum_task)
-    emptied = await task_save.save(
+    emptied = await save_task(
         setup, acme.ada, sum_task, {"statement.md": Edit(b"  \n", blank.tokens["statement.md"])}
     )
 
@@ -398,8 +397,8 @@ async def test_the_contests_tasks_stand_in_its_order_with_drafts_and_timelines(
     await publish(setup, acme, sum_task)
     first = await publish(setup, acme, max_task)
     head = await acme.fake.content.list_files(PLATFORM, max_task)
-    broken = await task_save.save(
-        setup, acme.ada, max_task, {"task.yaml": Edit(b"name: [\n", head.tokens["task.yaml"])}
+    broken = await save_task(
+        setup, acme.ada, max_task, {"task.yaml": Edit(b"name: Max\n", head.tokens["task.yaml"])}
     )
     assert isinstance(broken, task_save.Draft)
     await write_contest(acme.fake, STANDING)
@@ -455,42 +454,3 @@ def _held_at_task(acme: Acme) -> Organiser:
         role=Role.OBSERVER,
         identity=acme.ada.identity,
     )
-
-
-async def test_the_reconcile_makes_a_place_made_before_written_by_the_platform_alone(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    # A contest and a task made before the platform wrote their files alone
-    # (#443): their organisers could still push to them.
-    places = [
-        acme.fake.state.repos[("acme", name)] for name in ("spring.contest", "spring.sum.task")
-    ]
-    for repo in places:
-        repo.platform_only = False
-    statement = await acme.fake.content.read_file(PLATFORM, sum_task, "statement.md")
-    await acme.fake.content.write_file(
-        acme.ada.identity,
-        sum_task,
-        "statement.md",
-        b"Pushed.\n",
-        message="Push",
-        expected=statement.token,
-    )
-
-    async with setup.unit_of_work() as ctx:
-        done = await reconcile.reconcile(ctx)
-    async with setup.unit_of_work() as ctx:
-        again = await reconcile.reconcile(ctx)
-
-    assert (done.secured, again.secured) == (2, 0)
-    assert all(repo.platform_only for repo in places)
-    pushed = await acme.fake.content.read_file(PLATFORM, sum_task, "statement.md")
-    with pytest.raises(Forbidden, match="protected branch"):
-        await acme.fake.content.write_file(
-            acme.ada.identity,
-            sum_task,
-            "statement.md",
-            b"Again.\n",
-            message="Push",
-            expected=pushed.token,
-        )

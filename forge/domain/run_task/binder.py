@@ -28,6 +28,7 @@ from forge.domain.run_task.show_rules import (
     _compiled_later,
     canonical,
     holds,
+    run_id_of,
     show_problems,
 )
 from forge.domain.run_task.task_helpers import (
@@ -248,9 +249,9 @@ class _Binder:
 
     # 8.2: the runs
 
-    def make_runs(self, previous: RunsFile | None) -> list[Run]:
+    def make_runs(self) -> list[Run]:
         """Every combination of the axes' tuples, the first axis outermost,
-        each with its id; none while an axis is refused.
+        each with its id, a hash of its key; none while an axis is refused.
         """
         if self.problems:
             return []
@@ -283,9 +284,7 @@ class _Binder:
                 f"{MOST_RUNS}. Give fewer tuples.",
             )
             return []
-        ids = dict(previous.ids) if previous is not None else {}
-        taken = [int(each[1:]) for each in ids.values() if each[1:].isdigit()]
-        following = max(taken, default=0) + 1
+        ids: dict[str, str] = {}
         runs: list[Run] = []
         titled = [axis.titles for axis in self.axes]
         for combination, chosen in zip(
@@ -295,9 +294,7 @@ class _Binder:
             for part in combination:
                 key.update(part)
             text = canonical(key)
-            if text not in ids:
-                ids[text] = f"r{following}"
-                following += 1
+            ids[text] = run_id_of(text)
             present = tuple(chosen)
             runs.append(Run(ids[text], key, False, present if any(present) else None))
         self.ids = ids
@@ -543,13 +540,7 @@ class _Binder:
                 )
             if isinstance(self.settings.get(name), _Secret):
                 for use in uses:
-                    if not use.whole:
-                        self.refuse(
-                            at,
-                            f"{name} is a secret, and the workflow writes it into text at "
-                            f"{path_text(use.path)}. Give a secret whole, to a port of its own.",
-                        )
-                    elif not use.port.secret or use.port.type is not Type.TEXT:
+                    if not use.port.secret or use.port.type is not Type.TEXT:
                         self.refuse(
                             at,
                             f"{name} is a secret, and the workflow gives it at "

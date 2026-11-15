@@ -1,37 +1,48 @@
 """Editing a workflow after it is made: its draft read with the token a
 save carries, a save as the person with the conflict check, a version made
 only of a draft that checks and never changed after, a definition checked
-on its own, its three visibilities with the list of readers, a read at a
-version as a named user, a copy at a version, the workflows a person may
+on its own, who reads it and who versions it, a read at a version as a
+named user, a copy at a version, the workflows a person may
 read, the newest version a task's notice names, and a version checked
 against the files of its own commit.
 """
 
+import copy
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from forge.domain.errors import Conflict, Forbidden, InvalidName, NotFound, Rejected
+from forge.domain.ci_files.main_file import MAIN_FILE, REFERENCE_IN_LIST
+from forge.domain.errors import Conflict, Forbidden, InvalidName, NotFound
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import WorkflowId
 from forge.domain.program_manifest import MAX_MANIFEST, TOO_LARGE
 from forge.domain.roles import Role, Scope
 from forge.domain.run_plan import RETIRED
 from forge.domain.sessions import Session
-from forge.domain.workflow_definition import WORKFLOW_FILE, parse_workflow_ref
-from forge.domain.workflows import Visibility
+from forge.domain.workflow_definition import VALUES_FILE, parse_workflow_ref
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
 from forge.services import primitives, workflows
-from forge.testing import CLASSIC, PRIMITIVES, RUN_WORKFLOWS
+from forge.testing import CLASSIC, PRIMITIVES, RUN_WORKFLOWS, request_of, workflow_files
 from tests.conftest import sibling
 from tests.services.conftest import Acme, signed_in
 
-WORKFLOW = CLASSIC[WORKFLOW_FILE]
-"""The built-in workflow's `workflow.yaml`."""
-BROKEN_REFERENCE = WORKFLOW.replace(
-    b"output: ${{ steps.solution.output }}", b"output: ${{ steps.solver.output }}"
-).decode()
+REQUEST = request_of(CLASSIC)
+"""The built-in workflow's request, as its `main.yml` reads back."""
+
+
+def _changed(change: Any) -> dict[str, Any]:
+    """A copy of `REQUEST` that `change` has changed."""
+    request = copy.deepcopy(REQUEST)
+    change(request)
+    return request
+
+
+BROKEN_REFERENCE = _changed(
+    lambda r: r["steps"][1]["with"]["files"].update(output="${{ steps.solver.output }}")
+)
 
 
 async def _own(setup: Setup, acme: Acme) -> Session:
@@ -47,16 +58,18 @@ async def test_draft_checks_saved_and_staged_paths_without_reading_their_content
     setup: Setup, acme: Acme
 ) -> None:
     bob = await _own(setup, acme)
-    text = WORKFLOW.decode()
-    unchanged = await workflows.check(setup, bob, text)
+    unchanged = await workflows.check(setup, bob, REQUEST)
     assert not unchanged
-    missing = await workflows.check(setup, bob, text, paths=[])
+    missing = await workflows.check(setup, bob, REQUEST, paths=[])
     assert any("diff/" in problem["message"] for problem in missing)
-    staged = await workflows.check(setup, bob, text, paths=list(CLASSIC))
+    staged = await workflows.check(setup, bob, REQUEST, paths=list(CLASSIC))
     assert not staged
     repo = acme.fake.state.repos[("bob", "tuned.workflow")]
     acme.fake.state.commit(
-        repo, {path: None for path in CLASSIC if path != WORKFLOW_FILE}, "Remove files", 8
+        repo,
+        {path: None for path in CLASSIC if path not in (MAIN_FILE, VALUES_FILE)},
+        "Remove files",
+        8,
     )
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
@@ -68,33 +81,36 @@ async def test_the_owner_reads_the_draft_saves_it_and_versions_it(setup: Setup, 
 
     page = await workflows.view(setup, bob, "bob", "tuned")
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    assert page.summary.editable is True
-    assert page.summary.visibility is Visibility.PRIVATE
-    assert page.summary.versions == ()
-    edited = draft.text.replace("time_limit: 3\n", "time_limit: 4\n", 1)
-    assert edited != draft.text
+    assert page.editable is True
+    assert page.versions == ()
+    edited = copy.deepcopy(draft.request)
+    edited["steps"][1]["with"]["time_limit"] = 4
     saved = await workflows.save(setup, bob, "bob", "tuned", edited, draft.token)
 
-    assert saved.text == edited
+    assert saved.request == edited
     assert saved.token != draft.token
     repo = acme.fake.state.repos[("bob", "tuned.workflow")]
-    assert repo.files["workflow.yaml"] == edited.encode()
+    assert request_of(repo.files) == edited
     assert repo.history[-1].author_id == 8
     assert await workflows.create_version(setup, bob, "bob", "tuned", "v1") == "v1"
-    later = edited.replace("time_limit: 4", "time_limit: 5", 1)
+    later = copy.deepcopy(edited)
+    later["steps"][1]["with"]["time_limit"] = 5
     await workflows.save(setup, bob, "bob", "tuned", later, saved.token)
 
-    assert (await workflows.read_version(setup, bob, "bob/tuned@v1")).text == edited
-    assert (await workflows.view(setup, bob, "bob", "tuned")).summary.versions == ("v1",)
+    assert (await workflows.read_version(setup, bob, "bob/tuned@v1")).request == edited
+    assert (await workflows.view(setup, bob, "bob", "tuned")).versions == ("v1",)
 
 
 async def test_a_save_with_a_stale_token_is_a_conflict(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    await workflows.save(setup, bob, "bob", "tuned", draft.text + "\n", draft.token)
+    changed = draft.request | {"description": "Tuned"}
+    await workflows.save(setup, bob, "bob", "tuned", changed, draft.token)
 
     with pytest.raises(Conflict, match="has changed since you opened it"):
-        await workflows.save(setup, bob, "bob", "tuned", draft.text, draft.token)
+        await workflows.save(setup, bob, "bob", "tuned", draft.request, draft.token)
+    with pytest.raises(Conflict):
+        await workflows.save(setup, bob, "bob", "tuned", draft.request, None)
 
 
 async def test_a_draft_with_problems_saves_and_its_version_is_refused_at_each_path(
@@ -116,17 +132,16 @@ async def test_a_draft_with_problems_saves_and_its_version_is_refused_at_each_pa
     assert acme.fake.state.repos[("bob", "tuned.workflow")].versions == {}
 
 
-async def test_a_version_of_a_draft_that_does_not_parse_is_refused(
-    setup: Setup, acme: Acme
-) -> None:
+async def test_a_version_of_a_half_done_draft_is_refused(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    await workflows.save(setup, bob, "bob", "tuned", "test: {}\nsteps: []\n", draft.token)
+    half = {"steps": [{"id": "solution"}]}
+    await workflows.save(setup, bob, "bob", "tuned", half, draft.token)
 
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
 
-    assert {path_text(error["path"]) for error in refused.value.errors} == {"test", "steps"}
+    assert {path_text(error["path"]) for error in refused.value.errors} == {"steps[0].use"}
 
 
 @pytest.mark.parametrize(
@@ -168,18 +183,10 @@ async def test_someone_else_may_not_save_or_version_a_workflow(setup: Setup, acm
     ada = await signed_in(setup, acme.fake, 7)
 
     with pytest.raises(Forbidden):
-        await workflows.save(setup, ada, "bob", "tuned", "x", None)
+        await workflows.save(setup, ada, "bob", "tuned", {"steps": []}, None)
     with pytest.raises(Forbidden):
         await workflows.create_version(setup, ada, "bob", "tuned", "v1")
-    with pytest.raises(NotFound, match="There is no workflow bob/tuned that you can read"):
-        await workflows.view(setup, ada, "bob", "tuned")
-
-
-async def test_a_draft_over_the_size_is_refused(setup: Setup, acme: Acme) -> None:
-    bob = await _own(setup, acme)
-
-    with pytest.raises(Rejected, match="at most 256 KB"):
-        await workflows.save(setup, bob, "bob", "tuned", "#" * (256 * 1024 + 1), None)
+    assert (await workflows.view(setup, ada, "bob", "tuned")).editable is False
 
 
 # Checking a definition on its own
@@ -188,7 +195,7 @@ async def test_a_draft_over_the_size_is_refused(setup: Setup, acme: Acme) -> Non
 async def test_a_valid_definition_checks_with_no_problem(setup: Setup, acme: Acme) -> None:
     bob = await signed_in(setup, acme.fake, 8)
 
-    assert await workflows.check(setup, bob, WORKFLOW.decode()) == ()
+    assert await workflows.check(setup, bob, REQUEST) == ()
 
 
 async def test_a_bad_step_reference_is_named_at_its_path(setup: Setup, acme: Acme) -> None:
@@ -202,7 +209,16 @@ async def test_a_bad_step_reference_is_named_at_its_path(setup: Setup, acme: Acm
             "message": "There is no step called solver before this one.",
         },
     )
-    assert acme.fake.calls_to("write_workflow_file") == []
+    assert acme.fake.calls_to("write_workflow_files") == []
+
+
+async def test_a_check_names_what_a_draft_save_refuses(setup: Setup, acme: Acme) -> None:
+    bob = await signed_in(setup, acme.fake, 8)
+    listed = _changed(lambda r: r["steps"][0]["with"].update(args=["${{ inputs.code }}"]))
+
+    found = await workflows.check(setup, bob, listed)
+
+    assert {"path": ("steps", 0, "with", "args", 0), "message": REFERENCE_IN_LIST} in found
 
 
 async def test_a_unit_on_an_input_that_is_no_number_is_refused_by_a_check_and_a_version(
@@ -210,16 +226,15 @@ async def test_a_unit_on_an_input_that_is_no_number_is_refused_by_a_check_and_a_
 ) -> None:
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    stray = WORKFLOW.replace(b"title: Language}", b"title: Language, unit: words}")
-    assert stray != WORKFLOW
+    stray = _changed(lambda r: r["inputs"]["language"].update(unit="words"))
     refusal = {
         "path": ("inputs", "language", "unit"),
         "message": "Only a number takes a unit, and language is one of a list. Remove the "
         "unit, or make language a number.",
     }
 
-    found = await workflows.check(setup, bob, stray.decode())
-    await workflows.save(setup, bob, "bob", "tuned", stray.decode(), draft.token)
+    found = await workflows.check(setup, bob, stray)
+    await workflows.save(setup, bob, "bob", "tuned", stray, draft.token)
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
 
@@ -232,15 +247,14 @@ async def test_a_unit_on_a_reported_text_is_refused_by_a_check_and_a_version(
 ) -> None:
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    stray = WORKFLOW.replace(b"title: Compile log}", b"title: Compile log, unit: lines}")
-    assert stray != WORKFLOW
+    stray = _changed(lambda r: r["outputs"]["log"].update(unit="lines"))
     refusal = {
         "path": ("outputs", "log", "unit"),
         "message": "Only a number takes a unit, and log is text. Remove the unit.",
     }
 
-    found = await workflows.check(setup, bob, stray.decode())
-    await workflows.save(setup, bob, "bob", "tuned", stray.decode(), draft.token)
+    found = await workflows.check(setup, bob, stray)
+    await workflows.save(setup, bob, "bob", "tuned", stray, draft.token)
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
 
@@ -253,7 +267,7 @@ async def test_a_definition_that_does_not_parse_is_answered_with_its_paths(
 ) -> None:
     bob = await signed_in(setup, acme.fake, 8)
 
-    found = await workflows.check(setup, bob, "test: {input: file}\nsteps: []\nname: x\n")
+    found = await workflows.check(setup, bob, {"test": {"input": "file"}, "steps": [], "name": "x"})
 
     assert {path_text(problem["path"]) for problem in found} == {"test", "steps", "name"}
 
@@ -261,104 +275,32 @@ async def test_a_definition_that_does_not_parse_is_answered_with_its_paths(
 # Who reads a workflow
 
 
-@pytest.mark.parametrize(
-    ("visibility", "owner_reads", "shared_reads", "stranger_reads"),
-    [
-        (Visibility.PRIVATE, True, False, False),
-        (Visibility.SHARED, True, True, False),
-        (Visibility.PUBLIC, True, True, True),
-    ],
-)
-async def test_a_named_user_reads_a_version_by_the_workflows_visibility(
-    setup: Setup,
-    acme: Acme,
-    visibility: Visibility,
-    owner_reads: bool,
-    shared_reads: bool,
-    stranger_reads: bool,
+async def test_anyone_signed_in_reads_a_version_and_only_its_owner_versions_it(
+    setup: Setup, acme: Acme
 ) -> None:
-    bob = await _own(setup, acme)
-    acme.fake.add_user(31, "cat")
-    acme.fake.add_user(32, "dan")
-    cat = await signed_in(setup, acme.fake, 31)
-    dan = await signed_in(setup, acme.fake, 32)
-    await workflows.create_version(setup, bob, "bob", "tuned", "v1")
-    await workflows.set_visibility(setup, bob, "bob", "tuned", visibility)
-    if visibility is Visibility.SHARED:
-        await workflows.share(setup, bob, "bob", "tuned", "cat")
-
-    for session, expected in ((bob, owner_reads), (cat, shared_reads), (dan, stranger_reads)):
-        try:
-            await workflows.read_version(setup, session, "bob/tuned@v1")
-        except NotFound:
-            read = False
-        else:
-            read = True
-        assert read is expected
-    assert (await workflows.view(setup, bob, "bob", "tuned")).summary.visibility is visibility
-
-
-async def test_a_reader_removed_loses_the_workflow(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     acme.fake.add_user(31, "cat")
     cat = await signed_in(setup, acme.fake, 31)
     await workflows.create_version(setup, bob, "bob", "tuned", "v1")
-    await workflows.set_visibility(setup, bob, "bob", "tuned", Visibility.SHARED)
-    shared = await workflows.share(setup, bob, "bob", "tuned", "cat")
-    assert shared.id == 31
-    assert [
-        reader.username for reader in (await workflows.view(setup, bob, "bob", "tuned")).readers
-    ] == ["cat"]
-    await workflows.read_version(setup, cat, "bob/tuned@v1")
 
-    await workflows.unshare(setup, bob, "bob", "tuned", "cat")
-
-    with pytest.raises(NotFound):
-        await workflows.read_version(setup, cat, "bob/tuned@v1")
-    page = await workflows.view(setup, bob, "bob", "tuned")
-    assert page.readers == ()
-    assert page.summary.visibility is Visibility.PRIVATE
+    assert (await workflows.read_version(setup, cat, "bob/tuned@v1")).request
+    page = await workflows.view(setup, cat, "bob", "tuned")
+    assert page.editable is False
+    with pytest.raises(Forbidden):
+        await workflows.create_version(setup, cat, "bob", "tuned", "v2")
 
 
-@pytest.mark.parametrize("visibility", [Visibility.PRIVATE, Visibility.PUBLIC])
-async def test_private_and_public_empty_the_list_of_readers(
-    setup: Setup, acme: Acme, visibility: Visibility
+async def test_a_new_workflow_is_locked_for_the_platform_and_written_in_its_makers_name(
+    setup: Setup, acme: Acme
 ) -> None:
-    bob = await _own(setup, acme)
-    acme.fake.add_user(31, "cat")
-    await workflows.share(setup, bob, "bob", "tuned", "cat")
+    bob = await signed_in(setup, acme.fake, 8)
 
-    await workflows.set_visibility(setup, bob, "bob", "tuned", visibility)
+    await workflows.create(setup, bob, "bob", "fresh")
 
-    page = await workflows.view(setup, bob, "bob", "tuned")
-    assert page.readers == ()
-    assert page.summary.visibility is visibility
-
-
-async def test_a_public_workflow_takes_no_named_reader(setup: Setup, acme: Acme) -> None:
-    bob = await _own(setup, acme)
-    acme.fake.add_user(31, "cat")
-    await workflows.set_visibility(setup, bob, "bob", "tuned", Visibility.PUBLIC)
-
-    with pytest.raises(Conflict, match="is public"):
-        await workflows.share(setup, bob, "bob", "tuned", "cat")
-
-
-async def test_sharing_with_someone_who_is_not_there_is_not_found(setup: Setup, acme: Acme) -> None:
-    bob = await _own(setup, acme)
-
-    with pytest.raises(NotFound, match="There is no user called nobody"):
-        await workflows.share(setup, bob, "bob", "tuned", "nobody")
-
-
-async def test_only_the_owner_changes_who_reads_it(setup: Setup, acme: Acme) -> None:
-    await _own(setup, acme)
-    ada = await signed_in(setup, acme.fake, 7)
-
-    with pytest.raises(Forbidden):
-        await workflows.set_visibility(setup, ada, "bob", "tuned", Visibility.PUBLIC)
-    with pytest.raises(Forbidden):
-        await workflows.share(setup, ada, "bob", "tuned", "ada")
+    repo = acme.fake.state.repos[("bob", "fresh.workflow")]
+    assert (repo.private, repo.platform_only, repo.rewrites_refused) == (False, True, True)
+    assert (repo.every_branch_platform_only, repo.reserved, repo.actions) == (True, {""}, False)
+    assert repo.history[-1].author_id == 8
 
 
 async def test_an_orgs_manager_edits_its_workflow_and_its_observer_only_reads_it(
@@ -373,20 +315,18 @@ async def test_an_orgs_manager_edits_its_workflow_and_its_observer_only_reads_it
     observed = await workflows.view(setup, bob, "acme", "tuned")
     draft = await workflows.read_draft(setup, ada, "acme", "tuned")
 
-    assert managed.summary.editable is True
-    assert observed.summary.editable is False
+    assert managed.editable is True
+    assert observed.editable is False
     with pytest.raises(Forbidden, match="manager role at acme"):
         await workflows.read_draft(setup, bob, "acme", "tuned")
     with pytest.raises(Forbidden, match="manager role at acme"):
-        await workflows.save(setup, bob, "acme", "tuned", "x", draft.token)
-    with pytest.raises(Forbidden, match="manager role at acme"):
-        await workflows.save_values(setup, bob, "acme", "tuned", {"steps": []}, draft.token)
+        await workflows.save(setup, bob, "acme", "tuned", {"steps": []}, draft.token)
 
 
 # Copying
 
 
-async def test_a_copy_is_the_sources_file_at_a_version_private_and_marked(
+async def test_a_copy_is_the_sources_files_at_a_version_public_marked_and_locked(
     setup: Setup, acme: Acme
 ) -> None:
     bob = await signed_in(setup, acme.fake, 8)
@@ -395,12 +335,16 @@ async def test_a_copy_is_the_sources_file_at_a_version_private_and_marked(
 
     assert made.id == WorkflowId("bob/mine")
     repo = acme.fake.state.repos[("bob", "mine.workflow")]
-    assert repo.private is True
+    assert (repo.private, repo.platform_only, repo.reserved) == (False, True, {""})
     assert repo.marked == "workflow"
-    assert repo.files == CLASSIC
+    assert {path: repo.files[path] for path in CLASSIC if path not in (MAIN_FILE, VALUES_FILE)} == {
+        path: content for path, content in CLASSIC.items() if path not in (MAIN_FILE, VALUES_FILE)
+    }
+    assert request_of(repo.files) == REQUEST
+    assert b"repository: bob/mine.workflow" in repo.files[MAIN_FILE]
     assert repo.history[-1].author_id == 8
     draft = await workflows.read_draft(setup, bob, "bob", "mine")
-    await workflows.save(setup, bob, "bob", "mine", "test: {}\n", draft.token)
+    await workflows.save(setup, bob, "bob", "mine", {"steps": []}, draft.token)
     source = acme.fake.state.repos[("unicon", "classic.workflow")]
     assert source.files == CLASSIC
 
@@ -408,24 +352,23 @@ async def test_a_copy_is_the_sources_file_at_a_version_private_and_marked(
 async def test_a_copy_takes_the_version_named_not_the_draft(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     await workflows.create_version(setup, bob, "bob", "tuned", "v1")
-    first = (await workflows.read_version(setup, bob, "bob/tuned@v1")).text
+    first = (await workflows.read_version(setup, bob, "bob/tuned@v1")).request
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    await workflows.save(setup, bob, "bob", "tuned", first + "# later\n", draft.token)
+    await workflows.save(setup, bob, "bob", "tuned", first | {"description": "later"}, draft.token)
 
     await workflows.copy(setup, bob, "bob/tuned@v1", "bob", "again")
 
-    assert acme.fake.state.repos[("bob", "again.workflow")].files["workflow.yaml"] == (
-        first.encode()
-    )
+    again = acme.fake.state.repos[("bob", "again.workflow")].files
+    assert request_of(again) == first
 
 
-async def test_a_copy_of_a_workflow_one_may_not_read_is_not_found(setup: Setup, acme: Acme) -> None:
+async def test_a_copy_of_a_version_that_is_not_there_is_not_found(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     await workflows.create_version(setup, bob, "bob", "tuned", "v1")
     ada = await signed_in(setup, acme.fake, 7)
 
-    with pytest.raises(NotFound, match="There is no workflow bob/tuned@v1 that you can read"):
-        await workflows.copy(setup, ada, "bob/tuned@v1", "ada", "taken")
+    with pytest.raises(NotFound, match="There is no workflow bob/tuned@v9 that you can read"):
+        await workflows.copy(setup, ada, "bob/tuned@v9", "ada", "taken")
     assert ("ada", "taken.workflow") not in acme.fake.state.repos
 
 
@@ -438,25 +381,17 @@ async def test_a_person_lists_what_they_may_read_and_what_they_may_edit(
     bob = await _own(setup, acme)
     ada = await signed_in(setup, acme.fake, 7)
     await workflows.create(setup, ada, "ada", "hers")
-    await workflows.create(setup, ada, "ada", "shared")
-    await workflows.share(setup, ada, "ada", "shared", "bob")
     await workflows.create(setup, ada, "acme", "orgs")
 
     listed = await workflows.listing(setup, bob)
 
     assert [(item.owner, item.name, item.editable) for item in listed] == [
-        ("ada", "shared", False),
         ("bob", "tuned", True),
-        ("unicon", "classic", False),
     ]
-    assert listed[0].visibility is Visibility.SHARED
-    assert listed[2].versions == ("v6",)
     by_ada = await workflows.listing(setup, ada)
     assert [(item.owner, item.name, item.editable) for item in by_ada] == [
         ("acme", "orgs", True),
         ("ada", "hers", True),
-        ("ada", "shared", True),
-        ("unicon", "classic", False),
     ]
 
 
@@ -477,8 +412,8 @@ async def test_the_newest_version_is_named_once_it_comes_after_the_one_pinned(
         assert (
             await workflows.newer_version(ctx, as_bob, parse_workflow_ref("bob/tuned@v10")) is None
         )
-        stranger = AsUser(7, acme.fake.mint(7))
-        assert await workflows.newer_version(ctx, stranger, pinned) is None
+        anyone = AsUser(7, acme.fake.mint(7))
+        assert await workflows.newer_version(ctx, anyone, pinned) == "v10"
 
 
 async def test_the_larger_number_is_newer(setup: Setup, acme: Acme) -> None:
@@ -507,7 +442,7 @@ async def test_a_tag_under_another_name_is_read_but_never_offered_as_newer(
         on_v1 = await workflows.newer_version(ctx, as_bob, parse_workflow_ref("bob/tuned@v1"))
         on_beta = await workflows.newer_version(ctx, as_bob, parse_workflow_ref("bob/tuned@beta"))
 
-    assert read.text == repo.files["workflow.yaml"].decode()
+    assert read.request == request_of(repo.files)
     assert listed.versions == ("beta", "v1")
     assert on_v1 is None
     assert on_beta is None
@@ -518,8 +453,12 @@ async def test_a_version_is_of_the_save_the_person_made_or_not_made(
 ) -> None:
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    mine = await workflows.save(setup, bob, "bob", "tuned", draft.text + "\n", draft.token)
-    await workflows.save(setup, bob, "bob", "tuned", draft.text + "\n\n", mine.token)
+    mine = await workflows.save(
+        setup, bob, "bob", "tuned", draft.request | {"description": "a"}, draft.token
+    )
+    await workflows.save(
+        setup, bob, "bob", "tuned", draft.request | {"description": "b"}, mine.token
+    )
 
     with pytest.raises(Conflict, match="has been saved again since your save"):
         await workflows.create_version(setup, bob, "bob", "tuned", "v1", mine.token)
@@ -532,14 +471,10 @@ async def test_the_list_leaves_other_peoples_public_workflows_to_the_marketplace
     bob = await _own(setup, acme)
     ada = await signed_in(setup, acme.fake, 7)
     await workflows.create(setup, ada, "ada", "open")
-    await workflows.set_visibility(setup, ada, "ada", "open", Visibility.PUBLIC)
 
     listed = await workflows.listing(setup, bob)
 
-    assert [(item.owner, item.name) for item in listed] == [
-        ("bob", "tuned"),
-        ("unicon", "classic"),
-    ]
+    assert [(item.owner, item.name) for item in listed] == [("bob", "tuned")]
     assert await workflows.read_version(setup, bob, "unicon/classic@v6")
 
 
@@ -582,8 +517,8 @@ async def test_a_retired_primitive_version_is_listed_with_why_and_refused_by_a_c
         "use unicon/exec@v4."
     )
     for use in ("unicon/compile@v3", "unicon/exec@v1", "unicon/exec@v3"):
-        retired = WORKFLOW.replace(b"use: unicon/exec@v4", f"use: {use}".encode(), 1)
-        assert await workflows.check(setup, bob, retired.decode()) == (
+        retired = _changed(lambda r, use=use: r["steps"][0].update(use=use))
+        assert await workflows.check(setup, bob, retired) == (
             {"path": ("steps", 0, "use"), "message": RETIRED},
         )
 
@@ -602,7 +537,7 @@ async def test_a_capitalised_username_lists_and_opens_its_workflows_in_lower_cas
     (mine,) = [item for item in await workflows.listing(setup, bob) if item.editable]
 
     assert (mine.owner, mine.name) == ("bob2", "tuned")
-    assert (await workflows.view(setup, bob, mine.owner, mine.name)).summary.editable
+    assert (await workflows.view(setup, bob, mine.owner, mine.name)).editable
     made = await workflows.copy(setup, bob, f"{mine.owner}/tuned@v1", "bob2", "both")
     assert made.owner == "bob2"
 
@@ -611,34 +546,37 @@ async def test_a_repository_without_the_workflow_mark_is_no_workflow(
     setup: Setup, acme: Acme
 ) -> None:
     bob = await signed_in(setup, acme.fake, 8)
-    acme.fake.state.create_repo(PLATFORM, "bob", "loose.workflow", {"workflow.yaml": WORKFLOW})
+    acme.fake.state.create_repo(PLATFORM, "bob", "loose.workflow", {MAIN_FILE: CLASSIC[MAIN_FILE]})
 
     with pytest.raises(NotFound):
         await workflows.view(setup, bob, "bob", "loose")
     assert "loose" not in [item.name for item in await workflows.listing(setup, bob)]
     with pytest.raises(NotFound):
-        await workflows.save(setup, bob, "bob", "loose", WORKFLOW.decode(), None)
+        await workflows.save(setup, bob, "bob", "loose", REQUEST, None)
     with pytest.raises(NotFound):
         await workflows.copy(setup, bob, "bob/loose@v1", "bob", "copied")
 
 
 async def test_a_create_of_a_name_left_unmarked_finishes_it(setup: Setup, acme: Acme) -> None:
     bob = await signed_in(setup, acme.fake, 8)
-    acme.fake.state.create_repo(PLATFORM, "bob", "loose.workflow", {"workflow.yaml": WORKFLOW})
+    acme.fake.state.create_repo(PLATFORM, "bob", "loose.workflow", {MAIN_FILE: CLASSIC[MAIN_FILE]})
 
     with pytest.raises(Conflict):
         await workflows.create(setup, bob, "bob", "loose")
 
-    assert (await workflows.view(setup, bob, "bob", "loose")).summary.editable
+    assert (await workflows.view(setup, bob, "bob", "loose")).editable
     assert acme.fake.state.repo("bob", "loose.workflow").rewrites_refused
 
 
 def _held(folder: Path) -> dict[str, bytes]:
-    return {
+    """A workflow's files in deploy's dev seed, its request built
+    into `main.yml`."""
+    held = {
         str(path.relative_to(folder)): path.read_bytes()
         for path in folder.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
+    return workflow_files(held.pop("request.yaml"), **held)
 
 
 @pytest.mark.parametrize("ref", list(RUN_WORKFLOWS))
@@ -647,14 +585,18 @@ async def test_a_built_in_run_workflow_versions_with_its_own_files(
 ) -> None:
     bob = await _own(setup, acme)
     repo = acme.fake.state.repos[("bob", "tuned.workflow")]
-    acme.fake.state.commit(repo, _held(sibling("deploy", RUN_WORKFLOWS[ref])), "copy", 8)
+    held = _held(sibling("deploy", RUN_WORKFLOWS[ref]))
+    checked = acme.fake.state.commit(repo, held, "copy", 8)
 
     assert await workflows.create_version(setup, bob, "bob", "tuned", "v1") == "v1"
     reads = [*acme.fake.calls_to("workflow_files"), *acme.fake.calls_to("read_workflow_at")]
     assert reads
     for read in reads:
         assert isinstance(read.identity, AsUser) and read.identity.user_id == 8
-        assert read.arguments["at"] == repo.versions["v1"]
+    assert {read.arguments["at"] for read in reads} == {checked, repo.versions["v1"]}
+    # Only main.yml, built again, differs between the commit checked and the tag.
+    tagged = acme.fake.state.version_files(repo, "v1")
+    assert {path for path in held if tagged[path] != held[path]} == {MAIN_FILE}
 
 
 async def test_a_manifest_over_the_largest_size_is_refused_unread(setup: Setup, acme: Acme) -> None:
@@ -670,20 +612,24 @@ async def test_a_manifest_over_the_largest_size_is_refused_unread(setup: Setup, 
     assert refused.value.errors == [
         {"path": ("steps", 1, "with", "manifest"), "message": f"diff/program.yaml: {TOO_LARGE}"}
     ]
-    assert acme.fake.calls_to("read_workflow_at") == []
+    read = [call.arguments["path"] for call in acme.fake.calls_to("read_workflow_at")]
+    assert read == [VALUES_FILE]
 
 
 async def test_a_run_workflows_path_its_commit_lacks_is_refused_by_a_version_alone(
     setup: Setup, acme: Acme
 ) -> None:
     bob = await _own(setup, acme)
-    text = (sibling("deploy", RUN_WORKFLOWS["unicon/classic@v6"]) / "workflow.yaml").read_bytes()
+    held = _held(sibling("deploy", RUN_WORKFLOWS["unicon/classic@v6"]))
     repo = acme.fake.state.repos[("bob", "tuned.workflow")]
     acme.fake.state.commit(
-        repo, {"workflow.yaml": text, "diff/diff.py": None, "diff/program.yaml": None}, "copy", 8
+        repo,
+        {MAIN_FILE: held[MAIN_FILE], "diff/diff.py": None, "diff/program.yaml": None},
+        "copy",
+        8,
     )
 
-    assert await workflows.check(setup, bob, text.decode()) == ()
+    assert await workflows.check(setup, bob, request_of(held)) == ()
     with pytest.raises(InvalidDefinition) as refused:
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
 
@@ -705,8 +651,12 @@ async def test_a_manifest_listed_but_not_read_as_a_file_is_refused_at_its_port(
     held = _held(sibling("deploy", RUN_WORKFLOWS["unicon/classic@v6"]))
     acme.fake.state.commit(repo, held, "copy", 8)
 
-    async def unreadable(*_: object) -> None:
-        raise NotFound("diff/program.yaml is not a file")
+    read = acme.fake.workflows.read_workflow_at
+
+    async def unreadable(as_: Any, workflow: Any, at: Any, path: str) -> Any:
+        if path == "diff/program.yaml":
+            raise NotFound("diff/program.yaml is not a file")
+        return await read(as_, workflow, at, path)
 
     monkeypatch.setattr(acme.fake.workflows, "read_workflow_at", unreadable)
     with pytest.raises(InvalidDefinition) as refused:

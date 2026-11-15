@@ -68,7 +68,7 @@ from tests.services.conftest import (
     write_contest,
 )
 
-READS = {"read_file", "find_user", "roles_of_user", "verified_emails"}
+READS = {"read_file", "list_tasks", "find_user", "roles_of_user", "verified_emails"}
 
 
 def settings(

@@ -21,9 +21,9 @@ to a time passed, or a task's marks fall below what a row holds
 admin-only keys is refused naming each. One that is written answers with
 what the check notes beside the version (`Written`). A
 write to a task is a save of the task, which publishes it when it is valid
-(`publications.save`). A rollback is not an undo: the file as it was at the
-chosen version is written back as a new change through the same write, so a
-task's rollback is a save too and the history stays whole.
+(`publications.save`). A contest's rollback is not an undo: the file as it
+was at the chosen version is written back as a new change through the same
+write, so the history stays whole.
 
 A file the organiser uploaded is held in the commit as a pointer to its
 bytes in the forge's large-file store, and is read and listed as an upload,
@@ -37,6 +37,7 @@ to the organiser from the forge's store whatever its size.
 import uuid
 from dataclasses import dataclass, replace
 
+from forge.domain.ci_files.task_file import forge_writes
 from forge.domain.content import (
     SMALL_FILE,
     Change,
@@ -47,6 +48,8 @@ from forge.domain.content import (
     TreeEntry,
     Uploaded,
     check_path,
+    check_written_path,
+    in_ci_folder,
     start_of,
 )
 from forge.domain.contest_changes import contest_changes
@@ -63,7 +66,7 @@ from forge.domain.ids import ContestId, TaskId, VersionId, is_commit
 from forge.domain.release import has_started
 from forge.domain.roles import Role, ScopeKind, holds, scope_of_place, task_scope
 from forge.domain.uploads import Door, may_be_pointer, refuse_pointer, upload_info
-from forge.domain.yaml_models import InvalidDefinition
+from forge.domain.yaml_models import InvalidDefinition, mapping_or_empty
 from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import Context
@@ -112,7 +115,7 @@ async def download(
     commit's id as a file read gives it, and what to present there as the
     organiser, for the proxy to fetch it and stream it to them: a typed file
     and an upload alike, an upload as the bytes its pointer names, whatever
-    its size. Any file of the task, `plans/` included, which an observer
+    its size. Any file of the task, forge's included, which an observer
     reads anyway. Needs the observer role reaching the task; `InvalidPath`
     for a path that is not plain and `NotFound` for a version that is not a
     commit's id, which the forge would read as a name. Whether the file is
@@ -138,7 +141,9 @@ async def tree(
     that tells a typed file from an upload, whose pointer is never shown as
     its start, and gives a typed one's start when it is text. A larger file
     is never read, and nor is a pointer-sized one the batch did not answer
-    for, which is read alone to tell (`uploads.may_be_pointer`).
+    for, which is read alone to tell (`uploads.may_be_pointer`). Each
+    entry forge writes itself is marked `forge`, by the rule a write is
+    refused with.
     """
     require(organiser, scope_of_place(place), Role.OBSERVER)
     folder = check_path(path) if path else ""
@@ -152,8 +157,10 @@ async def tree(
         and entry.size <= SMALL_FILE
     }
     blobs = await ctx.forge.content.read_blobs(organiser.identity, place, small) if small else {}
+    ours = forge_writes if scope_of_place(place).kind is ScopeKind.TASK else in_ci_folder
     found: list[TreeEntry] = []
-    for entry in entries:
+    for listed in entries:
+        entry = replace(listed, forge=ours(listed.path))
         content = blobs.get(ConflictToken(entry.token)) if entry.token is not None else None
         if content is None:
             found.append(await _with_upload(ctx, organiser, place, entry))
@@ -236,7 +243,7 @@ async def write(
     """
     scope = scope_of_place(place)
     require(organiser, scope, Role.MANAGER)
-    check_path(path)
+    check_written_path(path)
     if scope.kind is ScopeKind.TASK:
         return await task_save.save(
             ctx,
@@ -248,7 +255,23 @@ async def write(
             keep_as_draft=keep_as_draft,
             message=message,
         )
-    contest = ContestId(place)
+    return await _write_contest(
+        ctx, organiser, ContestId(place), path, content, expected, message, confirm, asked
+    )
+
+
+async def _write_contest(
+    ctx: Context,
+    organiser: Organiser,
+    contest: ContestId,
+    path: str,
+    content: bytes,
+    expected: ConflictToken | None,
+    message: str | None,
+    confirm: bool,
+    asked: str | None,
+) -> Written:
+    scope = scope_of_place(contest)
     refuse_pointer(path, content)
     notes: list[str] = []
     if path == CONTEST_FILE:
@@ -270,9 +293,11 @@ async def write(
                 "The contest changed since this question was asked. Reload it and save again."
             )
         if not holds(organiser.grants, scope, Role.ADMIN):
-            keys = admin_only_changes("contest", before, content)
+            keys = admin_only_changes(
+                "contest", mapping_or_empty(before), mapping_or_empty(content)
+            )
             if keys:
-                log.info("files.refused", place=place, keys=keys, user_id=organiser.user.id)
+                log.info("files.refused", place=contest, keys=keys, user_id=organiser.user.id)
                 raise AdminOnly(admin_only_refusal(scope.name, keys), keys=keys)
         standing = await _last_read(ctx, organiser, contest, before)
         timeline = await timelines.check_contest(ctx, contest, standing, after)
@@ -312,7 +337,7 @@ async def write(
             old = standing.entry(entry.id) if standing is not None else None
             if old is not None and old.withdrawn and not entry.withdrawn:
                 places.ahead_at(ctx, TaskId(f"{contest}/{entry.id}"))
-    log.info("files.written", place=place, path=path, version=version, user_id=organiser.user.id)
+    log.info("files.written", place=contest, path=path, version=version, user_id=organiser.user.id)
     return Written(version, tuple(notes))
 
 
@@ -320,7 +345,7 @@ async def write(
 async def rollback(
     ctx: Context,
     organiser: Organiser,
-    place: Place,
+    contest: ContestId,
     path: str,
     version: VersionId,
     expected: ConflictToken | None,
@@ -328,27 +353,26 @@ async def rollback(
     message: str | None = None,
     confirm: bool = False,
     asked: str | None = None,
-    keep_as_draft: bool = False,
-) -> Written | Published | Draft | Preparing:
-    """Write the file as it was at `version` back as a new change, through
-    `write`, `expected` being the token of the file as it is now. `NotFound`
-    when the file was not there at that version.
+) -> Written:
+    """Write a contest's file as it was at `version` back as a new change,
+    as `write` does, `expected` being the token of the file as it is now.
+    `NotFound` when the file was not there at that version.
     """
-    require(organiser, scope_of_place(place), Role.MANAGER)
-    old = await ctx.forge.content.read_file(organiser.identity, place, check_path(path), at=version)
-    written = await write(
+    require(organiser, scope_of_place(contest), Role.MANAGER)
+    check_written_path(path)
+    old = await ctx.forge.content.read_file(organiser.identity, contest, path, at=version)
+    written = await _write_contest(
         ctx,
         organiser,
-        place,
+        contest,
         path,
         old.content,
         expected,
-        message=message or f"Roll back {path} to {version}",
-        confirm=confirm,
-        asked=asked,
-        keep_as_draft=keep_as_draft,
+        message or f"Roll back {path} to {version}",
+        confirm,
+        asked,
     )
-    log.info("files.rolled_back", place=place, path=path, to=version, user_id=organiser.user.id)
+    log.info("files.rolled_back", place=contest, path=path, to=version, user_id=organiser.user.id)
     return written
 
 
@@ -417,7 +441,7 @@ async def write_upload(
     nothing it holds is large enough to need the store.
     """
     require(organiser, task_scope(task), Role.MANAGER)
-    check_path(path)
+    check_written_path(path)
     return await task_save.save(
         ctx,
         organiser,

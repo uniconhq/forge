@@ -1,8 +1,7 @@
-"""A contest's or a task's settings as their form reads and saves them: the
-settings file's data as plain values, and a contest's values written into
-`contest.yaml` as it is, through the same write as the file's own save. A
-task's values are saved with the task (`task_save.save` with `Values`), and
-the runs a draft's `repeat` makes are answered for its cards.
+"""A contest's settings as their form reads and saves them: the settings
+file's data as plain values, written into `contest.yaml` as it is, through
+the same write as the file's own save; and the runs a task draft's `repeat`
+makes, answered for its cards.
 """
 
 import asyncio
@@ -10,10 +9,10 @@ from dataclasses import dataclass
 from typing import Any
 
 from forge.domain.content import ConflictToken
-from forge.domain.definitions import CONTEST_FILE, TASK_FILE
+from forge.domain.definitions import CONTEST_FILE
 from forge.domain.errors import Conflict, NotFound
 from forge.domain.ids import ContestId, TaskId, VersionId
-from forge.domain.roles import Role, ScopeKind, contest_scope, scope_of_place, task_scope
+from forge.domain.roles import Role, contest_scope, task_scope
 from forge.domain.run_task.draft_runs import DraftRuns
 from forge.domain.run_task.draft_runs import draft_runs as runs_of
 from forge.domain.settings_values import NotValues, values_of, written_values
@@ -36,19 +35,16 @@ class FormValues:
 
 
 @action
-async def read(ctx: Context, organiser: Organiser, place: ContestId | TaskId) -> FormValues:
-    """The settings of a contest or a task. Needs the observer role there."""
-    scope = scope_of_place(place)
-    require(organiser, scope, Role.OBSERVER)
-    task = scope.kind is ScopeKind.TASK
-    path = TASK_FILE if task else CONTEST_FILE
+async def read(ctx: Context, organiser: Organiser, contest: ContestId) -> FormValues:
+    """The settings of a contest. Needs the observer role there."""
+    require(organiser, contest_scope(contest), Role.OBSERVER)
     try:
-        found = await files.read(ctx, organiser, place, path)
+        found = await files.read(ctx, organiser, contest, CONTEST_FILE)
     except NotFound:
         return FormValues({}, None, None, None)
     try:
         data = load_yaml(found.content)
-        values = values_of("task" if task else "contest", data)
+        values = values_of(data)
     except (YAMLError, NotValues) as error:
         return FormValues(None, str(error), found.token, found.version)
     return FormValues(values, None, found.token, found.version)
@@ -76,7 +72,7 @@ async def write_contest(
     if (current.token if current is not None else None) != expected:
         raise Conflict(f"{CONTEST_FILE} has changed since it was read.")
     old = current.content if current is not None else b""
-    content = await asyncio.to_thread(written_values, "contest", old, values)
+    content = await asyncio.to_thread(written_values, old, values)
     written = await files.write(
         ctx, organiser, contest, CONTEST_FILE, content, expected, confirm=confirm, asked=asked
     )

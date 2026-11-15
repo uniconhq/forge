@@ -1,11 +1,19 @@
-"""The plan a task's save writes, and what a later save compares.
+"""The plan a task's save works out, and what a later save compares.
 
-`planner` places each step and builds plan schema version 6, `plan` reads
-one back, and `changes` says what a save changed. See SIMPLER-CORE.md 11.1
+`planner` places each step, `plan` builds the plan, and `changes` says what
+a save changed. See SIMPLER-CORE.md 11.1
 to 11.4, 15.4 and 15.5.
 """
 
-from forge.domain.run_plan.changes import pin_moved, run_plan_changes, steps_run_again
+from forge.domain.run_plan.changes import (
+    Compared,
+    Snapshot,
+    compared_of,
+    pin_moved,
+    run_plan_changes,
+    scores_only,
+    steps_run_again,
+)
 from forge.domain.run_plan.models import (
     FileFact,
     FilesNamed,
@@ -50,6 +58,7 @@ __all__ = [
     "RETIRED",
     "RUN_ENTRY_KB",
     "SCHEMA_VERSION",
+    "Compared",
     "FileFact",
     "FilesNamed",
     "FilesRead",
@@ -62,8 +71,10 @@ __all__ = [
     "RunPlan",
     "RunPlanCheck",
     "RunStep",
+    "Snapshot",
     "StepClass",
     "ValueStep",
+    "compared_of",
     "files_named",
     "once_steps",
     "order_problems",
@@ -71,6 +82,7 @@ __all__ = [
     "plan_runs",
     "retired",
     "run_plan_changes",
+    "scores_only",
     "slot_of",
     "steps_run_again",
 ]

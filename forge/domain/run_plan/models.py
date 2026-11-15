@@ -3,7 +3,6 @@ from typing import Annotated, Any, Literal
 
 from pydantic import ConfigDict, Field
 
-from forge.domain import exact_json
 from forge.domain.content import named_by
 from forge.domain.definitions import VALUE_NAME
 from forge.domain.plan_basics import PRIMITIVE, Image, ReportEntry, StepLimits
@@ -138,7 +137,6 @@ class RunStep(Model):
     tainted: Taint | None = None
     value: ValueStep | None = None
     check: CheckStep | None = None
-    woodpecker: Annotated[str, Field(pattern=r"^s[0-9]+$")] | None = None
     inputs: Inputs | None = None
     items: dict[RunId, Item] | None = None
 
@@ -157,7 +155,6 @@ class PipelineStep(Model):
     """One step of a pipeline: its name inside the plan, the workflow step it
     runs, the runs it holds, none for a step done once, and its container's
     limits. A pipeline's steps run one after another in its order (#630).
-    The Woodpecker file names it by `RunPlan.woodpecker_name`.
     """
 
     name: Annotated[str, Field(pattern=PIPELINE_STEP)]
@@ -189,7 +186,7 @@ class Confirmation(Model):
 
 @dataclass(frozen=True, slots=True)
 class FilesRead:
-    """What one Woodpecker step reads: task files and workflow files by path,
+    """What one pipeline step reads: task files and workflow files by path,
     a folder's files each by itself, entrant inputs with their part, and
     earlier steps' outputs.
     """
@@ -201,9 +198,9 @@ class FilesRead:
 
 
 class RunPlan(Model):
-    """A task's plan, in the shape of the runner's plan schema
-    version 6.
-    """
+    """A task's plan, worked out at its save. A publication's, read back
+    from its `task.yaml`, holds no step's inputs: `main.yml` and the task's
+    calls say them."""
 
     schema_version: Literal[6] = SCHEMA_VERSION
     workflow: PinnedWorkflow
@@ -218,26 +215,6 @@ class RunPlan(Model):
     confirmations: tuple[Confirmation, ...] = ()
     released: ReleasedSplit | None = None
 
-    def to_bytes(self) -> bytes:
-        """The plan as the file it is committed as: JSON with sorted keys,
-        two spaces of indent and a final newline, the same bytes every time.
-        """
-        document = self.model_dump(by_alias=True, exclude_none=True)
-        if not document.get("inner_workflows"):
-            document.pop("inner_workflows", None)
-        return (exact_json.dumps(document, sort_keys=True, indent=2) + "\n").encode()
-
-    @classmethod
-    def from_bytes(cls, data: bytes) -> RunPlan:
-        """The plan in a `plans/plan.json`, its numbers read exactly; pydantic's
-        `ValidationError` for one that does not read as a version 6 plan.
-        """
-        try:
-            document = exact_json.loads(data)
-        except ValueError:
-            return cls.model_validate_json(data)
-        return cls.model_validate(document)
-
     def pinned(self, pin: int) -> PinnedWorkflow:
         """The workflow of pin `pin`: the task's own for 0, and inner pin k
         at index k - 1."""
@@ -248,19 +225,6 @@ class RunPlan(Model):
     def pipeline(self, kind: PipelineKind) -> tuple[PipelineStep, ...]:
         """The steps of one pipeline, none when it is left out."""
         return self.pipelines.get(kind, ())
-
-    def woodpecker_name(self, name: str) -> str:
-        """The Woodpecker name of a plan name: the step's `woodpecker`, then
-        `.<run>` when `name` is one run of it. A step with no `woodpecker`,
-        and a name that is not a step's, such as the report step, is `name`
-        itself, so a plan written before steps carried one runs as it did.
-        """
-        base, dot, run = name.rpartition(".")
-        key = base if dot and base in self.steps else name
-        if key not in self.steps:
-            return name
-        named = self.steps[key].woodpecker or key
-        return f"{named}.{run}" if key == base else named
 
     def for_split(self, released: bool) -> RunPlan:
         """The plan as a grading made `released` or not reads it: made
@@ -283,7 +247,7 @@ class RunPlan(Model):
         )
 
     def items_of(self, held: PipelineStep) -> list[tuple[str | None, Inputs]]:
-        """The inputs of each run a Woodpecker step holds, in its order, or of
+        """The inputs of each run a pipeline step holds, in its order, or of
         the one run of a step done once, with no run.
         """
         step = self.steps[held.step]
@@ -292,8 +256,17 @@ class RunPlan(Model):
         items = step.items or {}
         return [(run, items[run].inputs) for run in held.runs]
 
+    def held_runs(self) -> dict[StepId, frozenset[RunId]]:
+        """The runs each step done per run is done for, as its pipelines
+        hold them."""
+        found: dict[StepId, set[RunId]] = {}
+        for kind in PIPELINES:
+            for held in self.pipeline(kind):
+                found.setdefault(held.step, set()).update(held.runs or ())
+        return {step: frozenset(runs) for step, runs in found.items()}
+
     def files_read(self, held: PipelineStep) -> FilesRead:
-        """Every file, entrant input and output a Woodpecker step reads."""
+        """Every file, entrant input and output a pipeline step reads."""
         task: set[str] = set()
         workflow: set[str] = set()
         entrant: set[tuple[str, int | None]] = set()

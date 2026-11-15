@@ -21,9 +21,6 @@ def store() -> S3Objects:
             secret_key="test",
             results_bucket="results",
             machine_url="http://machine.test",
-            lfs_access_key="test",
-            lfs_secret_key="test",
-            lfs_bucket="lfs",
             public_url="http://browser.test",
         )
     )

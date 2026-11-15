@@ -8,7 +8,6 @@ self-reported; what is shown when, and what was shown, is read from
 can get, a file only a check names never shown.
 """
 
-import json
 from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
@@ -41,10 +40,11 @@ from forge.domain.run_task import (
     shown_under,
     unreleased,
 )
+from forge.domain.run_task.show_rules import run_id_of
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.types import Type
-from forge.domain.workflow_definition import parse_run_workflow
-from forge.domain.yaml_models import InvalidDefinition, path_text
+from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
+from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.services.entrant_view import shown_now
 from forge.testing import PLACEHOLDER_DIGEST, RUN_WORKFLOWS
 from tests.conftest import sibling
@@ -63,8 +63,8 @@ def primitives() -> dict[str, PrimitiveDeclaration]:
 
 
 def deployed(ref: str) -> tuple[str, dict[str, bytes]]:
-    """A built-in run workflow's `workflow.yaml` and its files, from deploy's
-    checkout.
+    """A run workflow's `request.yaml` and its files, from deploy's dev
+    seed.
     """
     top = sibling("deploy", RUN_WORKFLOWS[ref])
     held = {
@@ -72,7 +72,7 @@ def deployed(ref: str) -> tuple[str, dict[str, bytes]]:
         for path in top.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
-    return held["workflow.yaml"].decode(), held
+    return held["request.yaml"].decode(), held
 
 
 CARTPOLE = """\
@@ -89,7 +89,7 @@ steps:
       language: python
       manifest: ${{ workflow.runner/program.yaml }}
       loads: {weights: "${{ inputs.weights }}"}
-      args: "--env ${{ inputs.env }} --seed ${{ inputs.seed }} --episodes ${{ inputs.episodes }}"
+      args: ${{ inputs.env }}
       time_limit: 60
       memory_limit: 1024
 outputs:
@@ -99,7 +99,7 @@ outputs:
 weights and reports the reward, so the reward, the verdict and `passed` are
 the entrant's to set."""
 CARTPOLE_FILES = {
-    "workflow.yaml": CARTPOLE.encode(),
+    "request.yaml": CARTPOLE.encode(),
     "runner/run.py": b"print('reward')\n",
     "runner/program.yaml": b"reports:\n  reward: {better: higher, at_least: 0}\n",
 }
@@ -127,7 +127,7 @@ outputs:
 """An output-only task's run workflow: a checker reads the entrant's route
 for one input."""
 TOUR_FILES = {
-    "workflow.yaml": TOUR.encode(),
+    "request.yaml": TOUR.encode(),
     "checker/check.py": b"print(1)\n",
     "checker/program.yaml": (
         b"reports:\n  length: {better: lower, at_least: 0}\n"
@@ -290,6 +290,10 @@ scoring:
 TOUR_PATHS = frozenset({"task.yaml", "parts/1.in", "parts/2.in"})
 
 
+def workflow_of(text: str) -> RunWorkflow:
+    return run_workflow_of(load_mapping("the workflow", text))
+
+
 def check(
     primitives: Mapping[str, PrimitiveDeclaration],
     task: str,
@@ -304,7 +308,7 @@ def check(
     machine: Machine = PLATFORM_MACHINE,
 ) -> RunTaskCheck:
     definition = parse_task(task)
-    parsed = parse_run_workflow(workflow)
+    parsed = workflow_of(workflow)
     checked = check_run_workflow(parsed, primitives, WorkflowFiles(frozenset(files), files))
     assert checked.problems == []
     return check_run_task(
@@ -352,8 +356,13 @@ def at(found: RunTaskCheck, path: str) -> list[str]:
     return [problem["message"] for problem in found.problems if path_text(problem["path"]) == path]
 
 
-def keys(task: RunTask) -> list[tuple[str, dict[str, object]]]:
-    return [(run.id, dict(run.key)) for run in task.runs]
+def keys(task: RunTask) -> list[dict[str, object]]:
+    return [dict(run.key) for run in task.runs]
+
+
+def ids(task: RunTask, *numbers: int) -> tuple[str, ...]:
+    """The ids of the task's runs at these places, counted from 1."""
+    return tuple(task.runs[n - 1].id for n in numbers)
 
 
 # The three tasks
@@ -365,15 +374,15 @@ def test_islands_runs_each_tuple_once_and_shows_the_samples_early(
     task = ok(islands(primitives))
 
     assert keys(task) == [
-        ("r1", {"input": "samples/1.in", "answer": "samples/1.ans"}),
-        ("r2", {"input": "samples/2.in", "answer": "samples/2.ans"}),
-        ("r3", {"input": "tests/3.in", "answer": "tests/3.ans"}),
-        ("r4", {"input": "tests/4.in", "answer": "tests/4.ans"}),
+        {"input": "samples/1.in", "answer": "samples/1.ans"},
+        {"input": "samples/2.in", "answer": "samples/2.ans"},
+        {"input": "tests/3.in", "answer": "tests/3.ans"},
+        {"input": "tests/4.in", "answer": "tests/4.ans"},
     ]
-    assert task.early() == {"r1", "r2"}
-    assert [run.id for run in task.runs if run.early] == ["r1", "r2"]
-    assert task.groups["st2_tests"] == ("r3", "r4")
-    assert task.groups["all"] == ("r1", "r2", "r3", "r4")
+    assert task.early() == set(ids(task, 1, 2))
+    assert [run.early for run in task.runs] == [True, True, False, False]
+    assert task.groups["st2_tests"] == ids(task, 3, 4)
+    assert task.groups["all"] == ids(task, 1, 2, 3, 4)
     assert task.self_reported == {}
     assert set(task.entrant) == {"code", "language"}
     assert task.entrant["code"].form.label == "Your solution"
@@ -395,9 +404,8 @@ def test_cartpole_crosses_two_axes_and_its_shown_reward_makes_every_run_early(
         ("cartpole-wind", 2),
         ("cartpole-wind", 3),
     ]
-    assert [run.id for run in task.runs] == ["r1", "r2", "r3", "r4", "r5", "r6"]
     assert task.early() == {run.id for run in task.runs}
-    assert task.groups["windy_runs"] == ("r4", "r5", "r6")
+    assert task.groups["windy_runs"] == ids(task, 4, 5, 6)
 
 
 def test_cartpole_marks_what_the_entrants_weights_could_set(
@@ -413,8 +421,7 @@ def test_cartpole_marks_what_the_entrants_weights_could_set(
     assert task.self_reported_values() == {"reward", "windy"}
     assert task.runs_file().self_reported == task.self_reported
     # The save keeps the values it checked, which a result marks.
-    read = RunsFile.from_bytes(task.runs_file().to_bytes())
-    assert read.self_reported_values == {"reward", "windy"}
+    assert task.runs_file().self_reported_values == {"reward", "windy"}
 
 
 TITLED = """\
@@ -513,13 +520,13 @@ def test_tour_asks_for_one_route_per_part(primitives: dict[str, PrimitiveDeclara
     task = ok(tour(primitives))
 
     assert keys(task) == [
-        ("r1", {"input": "parts/1.in", "route": Part(1)}),
-        ("r2", {"input": "parts/2.in", "route": Part(2)}),
+        {"input": "parts/1.in", "route": Part(1)},
+        {"input": "parts/2.in", "route": Part(2)},
     ]
     assert task.entrant["route"].parts == 2
     assert task.entrant["route"].type is Type.FILE
     assert task.runs[1].label == "input parts/2.in, route Part 2"
-    assert task.early() == {"r1", "r2"}
+    assert task.early() == set(ids(task, 1, 2))
     assert task.settings == {"best": 1200}
 
 
@@ -568,7 +575,7 @@ def test_an_axis_the_entrant_fills_crosses_with_another(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     workflow = TOUR.replace("  best: number\n", "  best: number\n  best_known: number\n")
-    files = {**TOUR_FILES, "workflow.yaml": workflow.encode()}
+    files = {**TOUR_FILES, "request.yaml": workflow.encode()}
     task = ok(check(primitives, CROSSED_ENTRANT, workflow, files, TOUR_PATHS))
 
     assert [(run.key["route"], run.key["best_known"]) for run in task.runs] == [
@@ -611,69 +618,15 @@ def test_a_tuple_must_give_each_input_of_its_axis(row: str, path: str, words: st
     )
 
 
-def test_a_run_keeps_its_id_and_a_new_key_takes_the_next(
+def test_a_run_id_is_its_keys_hash_so_a_run_keeps_it_in_every_version(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    first = ok(islands(primitives)).runs_file()
+    first = ok(islands(primitives))
     without_two = ISLANDS.replace("      - [samples/2.in, samples/2.ans]\n", "")
-    second = ok(islands(primitives, without_two, previous=first)).runs_file()
-    added = ISLANDS.replace(
-        "      - [tests/3.in, tests/3.ans]\n",
-        "      - [tests/3.in, tests/3.ans]\n      - [tests/5.in, tests/5.ans]\n",
-    )
-    third = ok(
-        islands(
-            primitives,
-            added,
-            previous=RunsFile.from_bytes(second.to_bytes()),
-            paths=ISLANDS_PATHS | {"tests/5.in", "tests/5.ans"},
-        )
-    )
+    second = ok(islands(primitives, without_two))
 
-    assert [run.id for run in second.runs] == ["r1", "r3", "r4"]
-    assert [run.id for run in third.runs] == ["r1", "r2", "r3", "r5", "r4"]
-    assert third.runs[3].key["input"] == "tests/5.in"
-
-
-def test_the_runs_file_reads_back_as_written(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    written = ok(tour(primitives)).runs_file()
-
-    read = RunsFile.from_bytes(written.to_bytes())
-
-    assert read == written
-    assert read.entrant == {"route": (Type.FILE, 2)}
-    assert [run.early for run in read.runs] == [True, True]
-
-
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        (("ids",), {"a": "r1", "b": "r1"}),
-        (("ids",), {"a": "../r1"}),
-        (("ids",), {"a": 1}),
-        (("runs", 0, "id"), "r 1"),
-        (("runs",), "twice"),
-        (("runs", 0, "early"), "yes"),
-        (("entrant", "route", "type"), "photo"),
-        (("entrant", "route", "parts"), 0),
-        (("entrant", "route", "parts"), True),
-        (("self_reported",), {"score": [1]}),
-    ],
-)
-def test_a_runs_file_that_no_save_writes_does_not_read(
-    primitives: dict[str, PrimitiveDeclaration], path: tuple[str | int, ...], value: object
-) -> None:
-    document = json.loads(ok(tour(primitives)).runs_file().to_bytes())
-    if value == "twice":
-        document["runs"].append(document["runs"][0])
-    else:
-        held = document
-        for part in path[:-1]:
-            held = held[part]
-        held[path[-1]] = value
-
-    with pytest.raises(ValueError, match="does not read"):
-        RunsFile.from_bytes(json.dumps(document).encode())
+    assert [run.id for run in first.runs] == [run_id_of(run.canonical) for run in first.runs]
+    assert ids(second, 1, 2, 3) == ids(first, 1, 3, 4)
 
 
 def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclaration]) -> None:
@@ -793,8 +746,8 @@ def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
 
     assert "Secrets come with org secrets" in at(held, "inputs.env")[0]
     assert at(given, "inputs.env") == [
-        "env is a secret, and the workflow writes it into text at steps[0].with.args. Give a "
-        "secret whole, to a port of its own."
+        "env is a secret, and the workflow gives it at steps[0].with.args, to a port that "
+        "could pass it on to the entrant's program."
     ]
 
 
@@ -830,7 +783,7 @@ def test_the_entrants_inputs_stay_theirs_once_anyone_has_submitted(
 def test_an_entrant_inputs_type_stays_once_anyone_has_submitted(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    before = RunsFile({}, (), {"code": (Type.FILE, None), "language": (Type.ENUM, None)}, {})
+    before = RunsFile((), {"code": (Type.FILE, None), "language": (Type.ENUM, None)}, {})
 
     found = islands(primitives, previous=before, submitted=True)
 
@@ -869,7 +822,7 @@ def judged(
     manifest: bytes = JUDGE_MANIFEST,
     **kw: Any,
 ) -> RunTaskCheck:
-    files = {"workflow.yaml": JUDGED.encode()}
+    files = {"request.yaml": JUDGED.encode()}
     return check(
         primitives,
         task,
@@ -884,8 +837,8 @@ def judged(
 def test_a_manifest_the_task_gives_is_read_and_its_reports_checked(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    workflow = parse_run_workflow(JUDGED)
-    checked = check_run_workflow(workflow, primitives, WorkflowFiles(frozenset({"workflow.yaml"})))
+    workflow = workflow_of(JUDGED)
+    checked = check_run_workflow(workflow, primitives, WorkflowFiles(frozenset({"request.yaml"})))
 
     assert manifest_files(parse_task(JUDGED_TASK), checked) == {"judge/program.yaml"}
     assert ok(judged(primitives)).values.reads["moves"].columns == {("all", "moves")}
@@ -909,7 +862,7 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
         "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
         "      - [judge/program.yaml]\n      - [judge/text.yaml]\nscoring:",
     )
-    files = {"workflow.yaml": JUDGED.encode()}
+    files = {"request.yaml": JUDGED.encode()}
     found = check(
         primitives,
         task,
@@ -949,7 +902,7 @@ def test_manifest_bounds_agree_for_every_file(
         primitives,
         task,
         JUDGED,
-        {"workflow.yaml": JUDGED.encode()},
+        {"request.yaml": JUDGED.encode()},
         JUDGED_PATHS | {"judge/other.yaml"},
         manifests={
             "judge/program.yaml": f"reports:\n  moves: {{{first}}}\n".encode(),
@@ -977,7 +930,7 @@ def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refu
         primitives,
         task,
         JUDGED,
-        {"workflow.yaml": JUDGED.encode()},
+        {"request.yaml": JUDGED.encode()},
         JUDGED_PATHS | {"judge/text.yaml"},
         manifests={
             "judge/program.yaml": JUDGE_MANIFEST + b"  note: {}\n",
@@ -1343,34 +1296,6 @@ def test_a_number_is_one_key_however_it_is_written(
     assert [run.id for run in plain.runs] == [run.id for run in pointed.runs]
 
 
-def test_an_input_given_from_the_plans_folder_is_refused(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
-    """What Unicon writes there, the runs file's ids and keys among it, is
-    never a run's to read nor `show`'s to serve."""
-    filed = islands(
-        primitives,
-        ISLANDS.replace(
-            "{answer: tests/4.ans, input: tests/4.in}",
-            "{answer: tests/4.ans, input: plans/runs.json}",
-        ),
-        paths=ISLANDS_PATHS | {"plans/runs.json"},
-    )
-    folder = judged(
-        primitives,
-        JUDGED_TASK.replace("judge: judge/", "judge: plans/"),
-    )
-
-    assert at(filed, "repeat[0].tuples[3].input") == [
-        "Unicon writes the files in plans/ itself, so an input cannot be given from there. "
-        "Give another file."
-    ]
-    assert at(folder, "inputs.judge") == [
-        "Unicon writes the files in plans/ itself, so an input cannot be given from there. "
-        "Give another folder."
-    ]
-
-
 def test_a_task_file_called_all_is_no_trouble_since_show_names_no_files(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
@@ -1467,8 +1392,8 @@ def test_after_release_is_late_until_a_release(primitives: dict[str, PrimitiveDe
 
     task = ok(islands(primitives, text))
 
-    assert task.early() == {"r1", "r2"}
-    assert task.early(released=True) == {"r1", "r2", "r3"}
+    assert task.early() == set(ids(task, 1, 2))
+    assert task.early(released=True) == set(ids(task, 1, 2, 3))
 
 
 def test_a_run_entry_showing_only_the_runs_inputs_makes_no_run_early(
@@ -1494,7 +1419,8 @@ def test_first_not_passed_during_the_contest_makes_every_run_early(
         "      runs: [{of: first_not_passed, fields: [verdict]}]\n",
     )
 
-    assert ok(islands(primitives, during)).early() == {"r1", "r2", "r3", "r4"}
+    task = ok(islands(primitives, during))
+    assert task.early() == {run.id for run in task.runs}
     assert ok(islands(primitives, later)).early() == frozenset()
 
 
@@ -1508,7 +1434,7 @@ def test_first_not_passed_showing_only_the_runs_input_still_shows_a_result(
 
     # Which run it picks tells which failed first, so every run is early
     # and the submission is not told as waiting for the contest's end.
-    assert task.early() == {"r1", "r2", "r3", "r4"}
+    assert task.early() == {run.id for run in task.runs}
     assert run_showing.later(_scoring(text), task.columns, released=False) is False
 
 
@@ -1704,8 +1630,8 @@ def test_a_release_makes_what_after_release_reads_early(
 ) -> None:
     task = ok(islands(primitives, RELEASING))
 
-    assert task.early() == {"r1", "r2"}
-    assert task.early(released=True) == {"r1", "r2", "r3", "r4"}
+    assert task.early() == set(ids(task, 1, 2))
+    assert task.early(released=True) == {run.id for run in task.runs}
     assert [run.early for run in task.runs_file().runs] == [True, True, False, False]
 
 
@@ -1715,16 +1641,11 @@ def test_the_runs_file_keeps_the_runs_each_value_shown_during_the_contest_reads(
     task = ok(islands(primitives, RELEASING))
 
     assert task.runs_read() == {
-        "sample_score": {"r1", "r2"},
-        "sample_time": {"r1", "r2"},
-        "st2": {"r3", "r4"},
+        "sample_score": set(ids(task, 1, 2)),
+        "sample_time": set(ids(task, 1, 2)),
+        "st2": set(ids(task, 3, 4)),
     }
-    assert task.runs_of("total") == frozenset({"r3", "r4"})
-    written = task.runs_file()
-    assert RunsFile.from_bytes(written.to_bytes()) == written
-    document = json.loads(written.to_bytes())
-    del document["reads"]
-    assert RunsFile.from_bytes(json.dumps(document).encode()).reads == {}
+    assert task.runs_of("total") == frozenset(ids(task, 3, 4))
 
 
 def test_a_value_listed_sooner_than_what_it_reads_is_refused(
@@ -1807,10 +1728,11 @@ def test_a_value_shown_during_the_contest_may_not_read_fewer_of_the_runs_left(
             ("values", "st1"): frozenset({AFTER_DEADLINE}),
         }
     )
+    full = ok(islands(primitives, RELEASING))
     reads = {
-        "sample_score": frozenset({"r1", "r2"}),
-        "st2": frozenset({"r3", "r4", "r9"}),
-        "st1": frozenset({"r1"}),
+        "sample_score": frozenset(ids(full, 1, 2)),
+        "st2": frozenset({*ids(full, 3, 4), "gone"}),
+        "st1": frozenset(ids(full, 1)),
     }
 
     assert fewer_runs([(shown, reads)], fewer) == [
@@ -1823,7 +1745,7 @@ def test_a_value_shown_during_the_contest_may_not_read_fewer_of_the_runs_left(
     ]
     # A run the task no longer has is not counted, nor what was shown
     # after the deadline, nor a release taken back.
-    assert fewer_runs([(unreleased(shown), reads)], ok(islands(primitives, RELEASING))) == []
+    assert fewer_runs([(unreleased(shown), reads)], full) == []
 
 
 # exec: a value a program of the task works out
@@ -1852,7 +1774,7 @@ def test_an_exec_value_names_its_program_its_manifest_and_its_limits(
 ) -> None:
     workflow, files = deployed("unicon/classic@v6")
     checked = check_run_workflow(
-        parse_run_workflow(workflow), primitives, WorkflowFiles(frozenset(files), files)
+        workflow_of(workflow), primitives, WorkflowFiles(frozenset(files), files)
     )
     assert manifest_files(parse_task(MEAN), checked) == {"programs/mean/program.yaml"}
 
@@ -2139,9 +2061,3 @@ def test_a_self_reported_value_newly_shown_asks_again(
     asked = self_reported_question(shown, hidden.runs_file())
     assert asked is not None and asked.startswith("claimed reads best,")
     assert "new or newly shown" in asked
-    # A runs file written before what is shown was kept reads as showing
-    # none, so its next save asks once.
-    document = json.loads(shown.runs_file().to_bytes())
-    del document["self_reported_shown"]
-    older = RunsFile.from_bytes(json.dumps(document).encode())
-    assert self_reported_question(shown, older) is not None

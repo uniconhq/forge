@@ -3,7 +3,7 @@ from typing import Any
 
 from forge.domain.primitives import PrimitiveDeclaration
 from forge.domain.run_plan.records import _READS, ONCE, PAGE_KB, StepClass
-from forge.domain.workflow_definition import BadReference, Reference, RunStep, references
+from forge.domain.workflow_definition import BadReference, Reference, RunStep, whole_reference
 from forge.domain.yaml_models import is_number
 
 
@@ -22,9 +22,11 @@ def _references_in(values: Iterable[object]) -> list[Reference]:
     for value in values:
         if isinstance(value, str):
             try:
-                found.extend(reference for _, reference in references(value, flat=True))
+                whole = whole_reference(value, flat=True)
             except BadReference:
                 continue
+            if whole is not None:
+                found.append(whole)
         elif isinstance(value, dict):
             found.extend(_references_in(value.values()))
         elif isinstance(value, list):
@@ -64,8 +66,8 @@ def once_steps(steps: Iterable[RunStep], repeated: Collection[str]) -> set[str]:
 
 
 def _leaves(values: Iterable[object]) -> Iterable[dict[str, Any]]:
-    """Every plain value among `values`: inside named files, programs and
-    templates too.
+    """Every plain value among `values`: inside named files and programs
+    too.
     """
     for value in values:
         if not isinstance(value, dict):
@@ -75,8 +77,6 @@ def _leaves(values: Iterable[object]) -> Iterable[dict[str, Any]]:
         elif "programs" in value:
             for inputs in value["programs"].values():
                 yield from _leaves(inputs.values())
-        elif "template" in value:
-            yield from _leaves(value["parts"])
         else:
             yield value
 

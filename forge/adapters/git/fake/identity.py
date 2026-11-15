@@ -10,7 +10,7 @@ from urllib.parse import parse_qs, urlencode, urlsplit
 from forge.adapters.git.fake.state import State
 from forge.domain.errors import Conflict, Forbidden, Rejected
 from forge.domain.identity import PLATFORM, Credential, User
-from forge.port.identity import AccountVisibility, SignedIn
+from forge.port.identity import SignedIn
 
 
 class FakeIdentity:
@@ -103,7 +103,6 @@ class FakeIdentity:
         password: str,
         *,
         must_change_password: bool,
-        visibility: AccountVisibility = "public",
     ) -> User:
         self._state.record(
             "create_user",
@@ -111,7 +110,6 @@ class FakeIdentity:
             username=username,
             email=email,
             must_change_password=must_change_password,
-            visibility=visibility,
         )
         self._state.check_up()
         if any(user.username.lower() == username.lower() for user in self._state.users.values()):

@@ -25,19 +25,20 @@ from forge.domain.identity import PLATFORM, User
 from forge.domain.ids import TaskId
 from forge.domain.regrades import ChangeKind, RegradeCause
 from forge.domain.roles import Role, RoleGrant, Scope
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submissions import SubmittedInput
+from forge.domain.yaml_models import load_mapping
 from forge.runtime.setup import Setup
 from forge.services import gradings, regrades, submissions, task_save
 from forge.services.access import Organiser
 from forge.services.task_save import Published
-from forge.testing import FakeClock
+from forge.testing import FakeClock, head_request, request_text, save_task
 from tests.services.conftest import SPRING, Acme, Entered, checked, organiser, upload
 
 SOURCE = b"print(sum(map(int, input().split())))\n"
 SUM = Scope("acme", "spring", "sum")
-ONE_RUN = b"      - [1.in, 1.ans]\n"
-SECOND_RUN = b"      - [tests/2.in, tests/2.ans]\n"
-TOTAL = b"  values:\n    total: {block: count, over: {runs: all}}\n"
+SUM_RUN = run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
+"""The id of sum's one run."""
 
 
 def _result(verdict: str) -> dict[str, Any]:
@@ -45,7 +46,7 @@ def _result(verdict: str) -> dict[str, Any]:
         "schema_version": 6,
         "runs": [
             {
-                "id": "r1",
+                "id": SUM_RUN,
                 "key": {"input": "1.in", "answer": "1.ans"},
                 "verdict": verdict,
                 "passed": 1 if verdict == "accepted" else 0,
@@ -222,15 +223,15 @@ async def test_a_saves_regrade_is_one_too_and_replaces_the_one_before(
     await gradings.rejudge(setup, manager, entered.task)
     await _stands(setup, 1, **ACCEPTED)
 
-    task_file = await acme.fake.content.read_file(PLATFORM, entered.task, "task.yaml")
-    saved = await task_save.save(
+    head = await acme.fake.content.list_files(PLATFORM, entered.task)
+    request = await _request(setup, entered.task)
+    request["repeat"][0]["tuples"].append(["tests/2.in", "tests/2.ans"])
+    saved = await save_task(
         setup,
         acme.ada,
         entered.task,
         {
-            "task.yaml": Edit(
-                task_file.content.replace(ONE_RUN, ONE_RUN + SECOND_RUN), task_file.token
-            ),
+            "task.yaml": Edit(request_text(request), head.tokens["task.yaml"]),
             "tests/2.in": Edit(b"2 2\n", None),
             "tests/2.ans": Edit(b"4\n", None),
         },
@@ -248,10 +249,14 @@ async def test_a_saves_regrade_is_one_too_and_replaces_the_one_before(
     assert _counts(summary) == {ChangeKind.RUNNING: 1}
 
 
+async def _request(setup: Setup, task: TaskId) -> dict[str, Any]:
+    return load_mapping("task.yaml", await head_request(setup, task))
+
+
 async def _save(setup: Setup, acme: Acme, task: TaskId, files: dict[str, bytes]) -> Published:
     """ada's save of the task's `files` over what they hold, confirmed."""
     head = await acme.fake.content.list_files(PLATFORM, task)
-    saved = await task_save.save(
+    saved = await save_task(
         setup,
         acme.ada,
         task,
@@ -285,7 +290,7 @@ async def test_each_side_of_a_saves_regrade_is_an_attempt_and_its_verdicts_are_c
     await _stands(setup, 1, **WRONG)
     (changed,) = (await regrades.run_summary(setup, manager, entered.task, summary.id)).changed
     assert [(each.run, each.before, each.after) for each in changed.verdicts] == [
-        ("r1", "accepted", "wrong_answer")
+        (SUM_RUN, "accepted", "wrong_answer")
     ]
 
 
@@ -301,14 +306,10 @@ async def test_a_finished_regrade_reads_the_same_after_a_later_save(
     rejudged = await gradings.rejudge(setup, manager, entered.task)
     assert rejudged.regrade is not None
     await _stands(setup, 1, **ACCEPTED)
-    task_file = await acme.fake.content.read_file(PLATFORM, entered.task, "task.yaml")
+    request = await _request(setup, entered.task)
+    request["scoring"]["values"]["total"] = {"block": "count", "over": {"runs": "all"}}
 
-    raised = await _save(
-        setup,
-        acme,
-        entered.task,
-        {"task.yaml": task_file.content.replace(b"  values:\n", TOTAL)},
-    )
+    raised = await _save(setup, acme, entered.task, {"task.yaml": request_text(request)})
     await checked(setup, entered.task)
 
     assert not raised.grading_changed

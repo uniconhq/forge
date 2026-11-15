@@ -14,6 +14,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from forge.domain.ci_files.task_file import GRADE_PATH, LOCK_FILE, SAVE_PATH
 from forge.domain.clock import FakeClock
 from forge.domain.content import ConflictToken, Edit, start_of
 from forge.domain.definitions import parse_contest
@@ -31,10 +32,19 @@ from forge.domain.roles import Role, Scope
 from forge.domain.submissions import SubmittedInput
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
-from forge.services import files, submissions, taking_out, task_save, tasks, timelines, uploads
+from forge.services import (
+    files,
+    submissions,
+    taking_out,
+    task_files,
+    task_save,
+    tasks,
+    timelines,
+    uploads,
+)
 from forge.services.access import Organiser
-from forge.services.task_save import Published
-from forge.testing import prepared
+from forge.services.task_save import Published, RequestEdit
+from forge.testing import prepared, save_task
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -124,8 +134,14 @@ async def test_an_observer_reads_the_file_the_tree_and_the_history_as_themself(
     listed = await files.tree(setup, bob, sum_task)
     changes = await files.history(setup, bob, sum_task, "statement.md")
 
-    assert found.content.startswith(b"# The task's settings")
-    assert [entry.path for entry in listed] == ["1.ans", "1.in", "statement.md", "task.yaml"]
+    assert found.content.startswith(b"request:\n  name: Sum of Two\n")
+    assert [(entry.path, entry.forge) for entry in listed] == [
+        (".forgejo", True),
+        ("1.ans", False),
+        ("1.in", False),
+        ("statement.md", False),
+        ("task.yaml", True),
+    ]
     assert [change.message for change in changes] == ["Create"]
     assert {
         call.identity
@@ -245,31 +261,20 @@ async def test_a_rollback_writes_the_old_content_as_a_new_change(
         await files.rollback(setup, acme.ada, spring, "nothing.md", created.version, current.token)
 
 
-async def test_a_tasks_write_is_a_save_and_its_rollback_a_save_too(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
+async def test_a_tasks_write_is_a_save(setup: Setup, acme: Acme, sum_task: TaskId) -> None:
     statement = await files.read(setup, acme.ada, sum_task, "statement.md")
-    (created,) = await files.history(setup, acme.ada, sum_task, "statement.md")
 
     first = await files.write(setup, acme.ada, sum_task, "statement.md", b"Add.\n", statement.token)
     assert not isinstance(first, files.Written)
     first = await prepared(setup, acme.ada, sum_task, first)
-    current = await files.read(setup, acme.ada, sum_task, "statement.md")
-    second = await files.rollback(
-        setup, acme.ada, sum_task, "statement.md", VersionId(created.version), current.token
-    )
 
-    assert isinstance(first, Published) and isinstance(second, Published)
-    assert (first.number, second.number) == (1, 2)
-    assert (await files.read(setup, acme.ada, sum_task, "statement.md")).content == (
-        statement.content
-    )
+    assert isinstance(first, Published)
+    assert first.number == 1
+    assert (await files.read(setup, acme.ada, sum_task, "statement.md")).content == b"Add.\n"
     assert len(acme.fake.calls_to("write_file")) == 0
     assert [call.arguments["paths"] for call in acme.fake.calls_to("save_files")] == [
-        ["statement.md"],
-        ["environment.lock"],
-        ["plans/plan.json", "plans/runs.json"],
-        ["statement.md"],
+        [GRADE_PATH, SAVE_PATH, "statement.md", "task.yaml"],
+        [GRADE_PATH, SAVE_PATH, LOCK_FILE, "task.yaml"],
     ]
 
 
@@ -369,16 +374,7 @@ async def _submitted(setup: Setup, acme: Acme, entered: Entered) -> None:
 async def test_a_task_that_gives_no_points_may_have_a_due(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:
-    current = await acme.fake.content.read_file(PLATFORM, entered.task, "task.yaml")
-    head = await acme.fake.content.list_files(PLATFORM, entered.task)
-    pointless = current.content.replace(b"main: {each: 100}", b"main: {}")
-    saved = await task_save.save(
-        setup,
-        acme.ada,
-        entered.task,
-        {"task.yaml": Edit(pointless, head.tokens["task.yaml"])},
-        confirm=True,
-    )
+    saved = await save_task(setup, acme.ada, entered.task, {}, confirm=True)
     saved = await prepared(setup, acme.ada, entered.task, saved)
     assert isinstance(saved, Published), saved
 
@@ -766,7 +762,7 @@ async def test_a_contest_that_was_never_published_moves_its_passed_dates_freely(
 async def test_a_listing_gives_each_small_text_files_start_in_one_read_of_them_all(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    saved = await task_save.save(
+    saved = await save_task(
         setup,
         acme.ada,
         sum_task,
@@ -804,7 +800,6 @@ async def test_a_listing_gives_each_small_text_files_start_in_one_read_of_them_a
 WRITES = (
     "save",
     "task write",
-    "task rollback",
     "task upload",
     "task upload slot",
     "contest write",
@@ -820,11 +815,9 @@ async def _write(
     setup: Setup, write: str, who: Organiser, task: TaskId, token: ConflictToken
 ) -> object:
     if write == "save":
-        return await task_save.save(setup, who, task, {"statement.md": Edit(MINE, token)})
+        return await save_task(setup, who, task, {"statement.md": Edit(MINE, token)})
     if write == "task write":
         return await files.write(setup, who, task, "statement.md", MINE, token)
-    if write == "task rollback":
-        return await files.rollback(setup, who, task, "statement.md", VersionId("v"), token)
     if write == "task upload":
         return await files.write_upload(setup, who, task, "data/big.bin", uuid.uuid4(), None)
     if write == "task upload slot":
@@ -872,18 +865,17 @@ async def test_every_write_refuses_an_observer_and_someone_with_no_role_writing_
 async def test_a_manager_is_refused_an_admin_only_key_of_a_task_and_of_a_contest(
     setup: Setup, acme: Acme, sum_task: TaskId, manager: Organiser
 ) -> None:
-    task_yaml = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
+    task = await task_files.read(setup, manager, sum_task)
     contest_yaml = await acme.fake.content.read_file(PLATFORM, SPRING, "contest.yaml")
     acme.fake.reset_calls()
 
     with pytest.raises(AdminOnly):
-        await files.write(
+        await task_save.save(
             setup,
             manager,
             sum_task,
-            "task.yaml",
-            task_yaml.content.replace(b"scoring:", b"submissions: {max: 3}\nscoring:"),
-            task_yaml.token,
+            {},
+            request=RequestEdit({**task.request, "submissions": {"max": 3}}, task.token),
         )
     with pytest.raises(AdminOnly):
         await files.write(
@@ -949,7 +941,7 @@ async def test_a_scheduled_task_cannot_publish_an_unwritten_statement(
 ) -> None:
     current = await files.read(setup, acme.ada, sum_task, "statement.md")
     await write_contest(acme.fake, _running(SUM_ENTRY).decode())
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         sum_task,
@@ -970,7 +962,7 @@ async def test_an_unscheduled_task_can_publish_an_unwritten_statement(
         acme.fake,
         _running("  - {id: sum, release_at: 2026-09-26T15:00:00Z}\n").decode(),
     )
-    result = await task_save.save(setup, acme.ada, sum_task, {}, confirm=True)
+    result = await save_task(setup, acme.ada, sum_task, {}, confirm=True)
     result = await prepared(setup, acme.ada, sum_task, result)
     assert isinstance(result, Published)
 

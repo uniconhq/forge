@@ -14,9 +14,7 @@ the check a save of the contest's settings runs over them.
   entrant is shown. Its results for a task are its submissions to it,
   oldest first, each by the attempt of it that counts (`scores.usable`):
   one cancelled or ended over the limit with no result is left out, and
-  one still grading has its values and `compiled` waiting. Only staff's
-  read starts the retry of a failure it finds (`gradings.notice`, stage 5
-  section 6, item 100). Each value is
+  one still grading has its values and `compiled` waiting. Each value is
   worked out by the shared scoring (`scores.run_scored`): staff read
   every value (`whole`); anyone else reads what the row's own entrant
   is shown now (`run_showing.shown`), so a leaderboard never shows more than the
@@ -71,7 +69,7 @@ from forge.domain.blocks.catalogue import ALL, ENTERED
 from forge.domain.blocks.evaluate import RunResult, using
 from forge.domain.blocks.leaderboard_evaluate import Submitted, work_out_row
 from forge.domain.blocks.leaderboard_shape_check import LeaderboardsCheck
-from forge.domain.definitions import TASK_FILE, ContestDefinition, parse_task
+from forge.domain.definitions import ContestDefinition
 from forge.domain.definitions import State as ContestState
 from forge.domain.errors import NotFound
 from forge.domain.identity import PLATFORM
@@ -110,20 +108,20 @@ from forge.domain.roles import Role, contest_scope, holds
 from forge.domain.run_results import facts_of
 from forge.domain.run_task import holds as run_holds
 from forge.domain.sessions import Session
-from forge.domain.yaml_models import InvalidDefinition, Path, Problem
+from forge.domain.yaml_models import Path, Problem
 from forge.runtime.actions import action
 from forge.runtime.context import Context
 from forge.services import (
     entrant_view,
     entrants,
     entries,
-    gradings,
     hold,
     marks,
     names,
     pipelines,
     release,
     scores,
+    task_files,
     timelines,
 )
 from forge.services.entrant_view import PublishedTask
@@ -145,14 +143,20 @@ class Chosen:
     shown: frozenset[int] = frozenset()
 
 
+Pick = Callable[[Sequence[Grading]], Sequence[Grading]]
+"""Which of one submission's rows, its attempts or a grading's score rows,
+a side reads."""
+
+
 @dataclass(frozen=True, slots=True)
 class Side:
     """How a regrade's leaderboard diff reads its task on one side: the task as
-    it scores there, and the attempts of one submission it reads."""
+    it scores there, and the rows of one submission it reads, its attempts
+    and their score rows alike."""
 
     task: TaskId
     current: PublishedTask
-    attempts: Callable[[Sequence[Grading]], Sequence[Grading]]
+    attempts: Pick
 
 
 @action
@@ -171,7 +175,7 @@ async def seen(
         for key, each in settings.leaderboards.items()
         if (leaderboard is None or key == leaderboard) and sees(each, viewer)
     ]
-    return await read(ctx, contest, settings, keys, viewer, notice=viewer.staff)
+    return await read(ctx, contest, settings, keys, viewer)
 
 
 async def own_rows(
@@ -220,9 +224,9 @@ async def worked_out(
     side: Side | None = None,
 ) -> tuple[LeaderboardView, ...]:
     """The leaderboards `keys` of those the check reads, in the file's order, as
-    staff read them: every row, every value, no hold, a failure found seen
-    to; with `side`, its task read as it says."""
-    return await read(ctx, contest, settings, keys, STAFF, side, notice=True)
+    staff read them: every row, every value, no hold; with `side`, its task
+    read as it says."""
+    return await read(ctx, contest, settings, keys, STAFF, side)
 
 
 async def read(
@@ -233,14 +237,11 @@ async def read(
     viewer: Viewer,
     side: Side | None = None,
     only: WorkspaceOwner | None = None,
-    *,
-    notice: bool = False,
 ) -> tuple[LeaderboardView, ...]:
     """The leaderboards `keys` of those the check reads, in the file's order, as
     `viewer` reads them now; with `side`, staff's, its task read as it
     says; with `only`, that row alone, its cells as they read on every
-    leaderboard; with `notice`, a failure found seen to, which only staff's
-    leaderboard read does (item 100)."""
+    leaderboard."""
     checked = leaderboards_of(settings)
     wanted = [key for key in settings.leaderboards if key in keys and key in checked.readable]
     if not wanted:
@@ -304,7 +305,6 @@ async def read(
             attempts,
             revealed=revealed,
             released=results_released,
-            notice=notice,
         )
         for owner, listed in found.items():
             results[owner][task.name] = listed
@@ -359,21 +359,20 @@ async def _results(
     extensions: Mapping[WorkspaceOwner, Extension],
     marked: Mapping[tuple[WorkspaceId, TaskId], set[int]],
     viewer: Viewer,
-    pick: Callable[[Sequence[Grading]], Sequence[Grading]] | None = None,
+    pick: Pick | None = None,
     *,
     revealed: bool,
     released: bool,
-    notice: bool = False,
 ) -> dict[WorkspaceOwner, list[Loaded]]:
     """Each row's submissions to a task, oldest first, each with when
     it was made: as staff read them, every value, or for anyone else as
     the row's own entrant is shown them now, a value reading a mark by
     `show` alone, since a cell reading one counted its submission (stage 5
-    section 6, item 117); `pick` the attempts of each submission read, all
-    when none, a submission it leaves none of left out; `revealed` whether
+    section 6, item 117); `pick` the attempts of each submission read, and
+    the score rows of the one that counts, all when none, a submission it
+    leaves no attempt of left out; `revealed` whether
     the task has revealed, and `released` whether its results are
-    released, for anyone but staff; with `notice`, a failure found is seen
-    to.
+    released, for anyone but staff.
     """
     workspaces = {ctx.forge.workspaces.workspace_of(contest, owner): owner for owner in owners}
     rows = (
@@ -388,24 +387,19 @@ async def _results(
     grouped: dict[tuple[str, int], list[Grading]] = {}
     for row in rows:
         grouped.setdefault((row.workspace_id, row.submission_number), []).append(row)
-    latest = [max(each, key=lambda row: row.attempt) for each in grouped.values()]
-    lost = await gradings.lost(ctx, latest)
-    if notice:
-        # Only staff's read sees to a failure, so a read with no session
-        # writes nothing; an entrant's own submission page sees to theirs.
-        await gradings.notice(ctx, latest, lost)
     read: list[tuple[str, int, Grading, Grading | None]] = []
     for (workspace, number), attempts in sorted(grouped.items()):
         chosen = pick(attempts) if pick is not None else attempts
         if not chosen:
             continue
-        usable = scores.usable(ctx, chosen, lost)
+        usable = scores.usable(chosen)
         if usable.state is State.VOID:
             continue
         first = min(chosen, key=lambda row: row.attempt)
         read.append((workspace, number, first, usable.row))
     good = [row for _, _, _, row in read if row is not None]
     entered = await entries.entered_for(ctx, task.id, [row.submission_id for row in good])
+    score_rows = await scores.score_rows(ctx, good)
     entry = task.entry
     assert entry is not None
     scoring = task.definition.scoring
@@ -434,12 +428,14 @@ async def _results(
                 )
             listed_of.append(Loaded(first.submitted_at, results))
             continue
+        own_scores = score_rows.get(counted.id, [])
         scored = await scores.run_scored(
             ctx,
             task,
             settings,
             extension,
             counted,
+            pick(own_scores) if pick is not None else own_scores,
             entered[counted.submission_id],
         )
         if viewer.staff:
@@ -554,12 +550,10 @@ async def _checking(
         live = {each.id for each in await entrant_view.live(ctx, task, made)}
         if not made or made[-1].id in live or not await pipelines.checking(ctx, made[-1].id):
             continue
-        newest = await ctx.forge.content.read_file(PLATFORM, task, TASK_FILE, at=made[-1].version)
-        try:
-            scoring = parse_task(newest.content).scoring
-        except InvalidDefinition:
+        newest = await task_files.definition_at(ctx, task, made[-1].version)
+        if newest is None:
             continue
-        found[name] = Scored(scoring.values)
+        found[name] = Scored(newest.scoring.values)
     return found
 
 
@@ -630,6 +624,21 @@ async def _names(ctx: Context, owners: Sequence[WorkspaceOwner]) -> dict[Workspa
     return {EntrantOwner(entrant): name for entrant, name in shown.items()}
 
 
+def regrade_picks(regrade: uuid.UUID, started_at: datetime) -> tuple[Pick, Pick]:
+    """How a regrade's sides read one submission's rows (stage 5 section 6,
+    item 71): before, those queued by the time the regrade began, but its
+    own; after, those and the regrade's own. A score row a grading of the
+    regrade made, or one it scored again, is the regrade's own."""
+
+    def before(rows: Sequence[Grading]) -> Sequence[Grading]:
+        return [row for row in rows if row.regrade_id != regrade and row.queued_at <= started_at]
+
+    def after(rows: Sequence[Grading]) -> Sequence[Grading]:
+        return [row for row in rows if row.regrade_id == regrade or row.queued_at <= started_at]
+
+    return before, after
+
+
 def regrade_sides(
     regrade: uuid.UUID,
     started_at: datetime,
@@ -637,25 +646,16 @@ def regrade_sides(
     then: PublishedTask,
     now: PublishedTask,
 ) -> tuple[Side, Side]:
-    """How a regrade's leaderboard diff reads its task before and after (stage
-    5 section 6, item 71): before, each submission by the attempts queued
-    by the time the regrade began, but its own, under the publication then
-    the task's latest; after, by those and the regrade's own, under the one
-    it grades against. Each side counts the attempt every leaderboard does
-    (`scores.usable`), so while a regrade's attempt of a submission is
-    still to finish, or once it was cancelled or ended over the limit, the
-    after side reads the attempt before it, as the live leaderboard does. A
-    submission made after the regrade began has neither, and is on
-    neither side."""
-
-    def before(attempts: Sequence[Grading]) -> Sequence[Grading]:
-        return [
-            row for row in attempts if row.regrade_id != regrade and row.queued_at <= started_at
-        ]
-
-    def after(attempts: Sequence[Grading]) -> Sequence[Grading]:
-        return [row for row in attempts if row.regrade_id == regrade or row.queued_at <= started_at]
-
+    """How a regrade's leaderboard diff reads its task before and after
+    (`regrade_picks`): before under the publication then the task's latest,
+    after under the one it grades against. Each side counts the attempt
+    every leaderboard does (`scores.usable`), so while a regrade's attempt
+    of a submission is still to finish, or once it was cancelled or ended
+    over the limit, the after side reads the attempt before it, as the live
+    leaderboard does, and a score still to end reads the one before it. A
+    submission made after the regrade began has neither, and is on neither
+    side."""
+    before, after = regrade_picks(regrade, started_at)
     return Side(task, then, before), Side(task, now, after)
 
 
@@ -667,6 +667,7 @@ __all__ = [
     "chosen",
     "own_rows",
     "read",
+    "regrade_picks",
     "regrade_sides",
     "seen",
     "worked_out",

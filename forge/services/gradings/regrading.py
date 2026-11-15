@@ -3,29 +3,30 @@ from sqlalchemy import select
 from forge.db.tables import Grading, Regrade
 from forge.db.tables.gradings import FRONT
 from forge.domain.grading import UNFINISHED, GradingStatus
-from forge.domain.ids import PublicationId, RunId, TaskId, new_id
+from forge.domain.ids import PublicationId, TaskId, new_id
 from forge.domain.regrades import RegradeCause
 from forge.log import get_logger
 from forge.runtime.context import Context
 from forge.services import entrant_view
 from forge.services.gradings import attempt_history
-from forge.services.gradings.following import stop
-from forge.services.gradings.lookups import finish
+from forge.services.gradings.following import stop, stop_scores
 from forge.services.gradings.records import Rejudged
 from forge.services.gradings.room import _without_room, task_limit
-from forge.services.gradings.row_state import lost, overdue_of, status_of
-from forge.services.gradings.row_steps import _cancel_after_commit, _regraded
+from forge.services.gradings.row_steps import _regraded
 
 log = get_logger(__name__)
 
 
-async def to_regrade(ctx: Context, task: TaskId, *, limit: int | None = None) -> int:
+async def to_regrade(
+    ctx: Context, task: TaskId, *, limit: int | None = None, scores: bool = False
+) -> tuple[int, int]:
     """How many submissions `regrade` would grade again against a publication
-    not made yet, chosen as it chooses them: each submission's latest
-    attempt, but one staff cancelled, and but a delayed or over-the-limit
-    one whose entrant has no room left under a `submissions.max` of `limit`,
-    the task's latest publication's when none is given. What a save's
-    confirmation says it will cost.
+    not made yet, and how many it would score again instead with `scores`,
+    chosen as it chooses them: each submission's latest attempt, but one
+    staff cancelled, and but a delayed or over-the-limit one whose entrant
+    has no room left under a `submissions.max` of `limit`, the task's latest
+    publication's when none is given. What a save's confirmation says it
+    will cost.
     """
     rows = (
         (
@@ -39,15 +40,15 @@ async def to_regrade(ctx: Context, task: TaskId, *, limit: int | None = None) ->
         .all()
     )
     regraded = _regraded(rows)
+    scored = sum(1 for row in regraded.values() if scores and row.status == GradingStatus.DONE)
     if limit is None:
         limit = await task_limit(ctx, task)
     if limit is None:
-        return len(regraded)
+        return len(regraded) - scored, scored
     attempts: dict[str, list[Grading]] = {}
     for row in rows:
         attempts.setdefault(row.submission_id, []).append(row)
-    gone = await lost(ctx, rows)
-    return len(regraded) - len(_without_room(ctx, regraded, attempts, gone, limit))
+    return len(regraded) - len(_without_room(regraded, attempts, limit)) - scored, scored
 
 
 async def regrade(
@@ -58,15 +59,14 @@ async def regrade(
     cause: RegradeCause,
     by: int | None,
     limit: int,
+    scores: bool = False,
 ) -> Rejudged:
     """A new attempt of every submission's latest attempt to the task,
     against `publication`, for a rejudge and for a save that publishes a
     change to how the task grades, `cause` saying which and `by` naming the
     organiser who asked. A latest attempt still being graded
     against another publication is cancelled first, and one being graded
-    against `publication` is left to finish; one that reads as finished only
-    because it is overdue or lost is ended first, its old run cancelled at
-    the CI once this has committed. A submission staff cancelled, its latest
+    against `publication` is left to finish. A submission staff cancelled, its latest
     attempt `cancelled` with a sentence, is left as it is.
 
     A submission with no result, delayed or over the limit, is graded again
@@ -78,15 +78,10 @@ async def regrade(
 
     Each new attempt runs every step again (#625) and takes the split of
     the task's results as they stand now (`published.results_released`).
+    With `scores`, for a save that changed only the values' programs, a
+    latest attempt that is `done` is scored again instead: a new score row
+    at `publication`, its unfinished ones cancelled.
     """
-    # Which runs the CI has lost is asked before any row is locked, since
-    # asking takes the CI's time; the task itself is held by the caller.
-    gone = await lost(
-        ctx,
-        (await ctx.db.execute(select(Grading).where(Grading.task_id == task, FRONT)))
-        .scalars()
-        .all(),
-    )
     rows = (
         (
             await ctx.db.execute(
@@ -105,11 +100,11 @@ async def regrade(
         attempts.setdefault(row.submission_id, []).append(row)
     released = await entrant_view.results_released(ctx, task)
     regraded = _regraded(rows)
-    refused = _without_room(ctx, regraded, attempts, gone, limit)
+    refused = _without_room(regraded, attempts, limit)
     made: list[tuple[str, Grading]] = []
     left_running = 0
     for submission, row in regraded.items():
-        status = status_of(ctx, row, gone)
+        status = GradingStatus(row.status)
         if status in UNFINISHED and row.publication_id == publication:
             left_running += 1
         elif not (submission in refused and status is GradingStatus.OVER_LIMIT):
@@ -126,17 +121,18 @@ async def regrade(
         started_at=ctx.now,
     )
     ctx.db.add(recorded)
-    queued = cancelled = over_limit = 0
+    queued = rescored = cancelled = over_limit = 0
     for submission, row in made:
-        if status_of(ctx, row, gone) in UNFINISHED:
-            stop(ctx, row)
+        if scores and row.status == GradingStatus.DONE:
+            await stop_scores(ctx, row)
+            await attempt_history.queue_score(ctx, row, publication, regrade=recorded.id)
+            rescored += 1
+            continue
+        if GradingStatus(row.status) in UNFINISHED:
+            await stop(ctx, row)
             cancelled += 1
-        elif GradingStatus(row.status) in UNFINISHED:
-            finish(ctx, row, GradingStatus.SYSTEM_ERROR, error=overdue_of(ctx, row, gone))
-            if row.run_id is not None:
-                _cancel_after_commit(ctx, RunId(row.run_id))
         over = limit if submission in refused else None
-        attempt_history._next_attempt(
+        await attempt_history._next_attempt(
             ctx,
             row,
             publication,
@@ -157,10 +153,18 @@ async def regrade(
         regrade=str(recorded.id),
         cause=cause.value,
         queued=queued,
+        rescored=rescored,
         cancelled=cancelled,
         left_running=left_running,
         over_limit=over_limit,
     )
     return Rejudged(
-        task, publication, queued, cancelled, left_running, over_limit, regrade=recorded.id
+        task,
+        publication,
+        queued,
+        cancelled,
+        left_running,
+        over_limit,
+        rescored=rescored,
+        regrade=recorded.id,
     )

@@ -1,21 +1,22 @@
 import uuid
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Iterable, Sequence
 
 from sqlalchemy import func, select
 
 from forge.db.tables import Grading
+from forge.db.tables.gradings import SCORE
 from forge.domain.grading import GradingStatus
 from forge.domain.ids import PublicationId, TaskId, WorkspaceId
 from forge.runtime.context import Context
+from forge.services.gradings.following import stop_scores
 from forge.services.gradings.records import GradingRecord
-from forge.services.gradings.row_state import HAS_RESULT, has_result, overdue_of
+from forge.services.gradings.row_state import HAS_RESULT, has_result
 from forge.services.gradings.starting import new_row
 
 
 def record(
     ctx: Context,
     row: Grading,
-    lost: Collection[uuid.UUID] = (),
     *,
     latest: bool,
     last_good: int | None = None,
@@ -27,8 +28,7 @@ def record(
     finished with one itself, since that is when it counts; and
     `retry_limit` the `submissions.max` a retry of it now would end over.
     """
-    late = overdue_of(ctx, row, lost)
-    status = GradingStatus.SYSTEM_ERROR if late is not None else GradingStatus(row.status)
+    status = GradingStatus(row.status)
     return GradingRecord(
         id=row.id,
         task=TaskId(row.task_id),
@@ -40,13 +40,12 @@ def record(
         latest=latest,
         submitted_by=row.submitted_by,
         status=status,
-        error=late or row.error,
+        error=row.error,
         result=row.result,
         queued_at=row.queued_at,
         dispatched_at=row.dispatched_at,
         started_at=row.started_at,
         finished_at=row.finished_at,
-        deadline_at=row.deadline_at,
         cancel_reason=row.cancel_reason,
         automatic=row.automatic,
         last_good=last_good if latest and not has_result(row) else None,
@@ -101,7 +100,7 @@ async def last_goods(ctx: Context, rows: Iterable[Grading]) -> dict[uuid.UUID, i
     return goods
 
 
-def _next_attempt(
+async def _next_attempt(
     ctx: Context,
     row: Grading,
     publication: PublicationId,
@@ -116,8 +115,10 @@ def _next_attempt(
     regrade `regrade` when given and otherwise in the one `row` belongs to,
     ended at once over the limit with `over_limit`, taking the split
     `released_split` says, and with none, the one `row` took, as a retry
-    does.
+    does. What `row` scores no longer counts, so its unfinished score rows
+    are cancelled.
     """
+    await stop_scores(ctx, row)
     return new_row(
         ctx,
         task=TaskId(row.task_id),
@@ -135,5 +136,49 @@ def _next_attempt(
         over_limit=over_limit,
         pipeline=row.pipeline,
         released_split=row.released_split if released_split is None else released_split,
-        restarts=row.run_id,
+        scored=row.scored_id,
+        scored_check=row.scored_check,
+    )
+
+
+async def queue_score(
+    ctx: Context,
+    row: Grading,
+    publication: PublicationId,
+    *,
+    check: int | None = None,
+    regrade: uuid.UUID | None = None,
+) -> Grading:
+    """A score row for `row`, or for its check `check`, at `publication`, in
+    the regrade `regrade`: the first on its line, or the next attempt."""
+    line = list(
+        await ctx.db.scalars(
+            select(Grading)
+            .where(
+                Grading.pipeline == SCORE,
+                Grading.scored_id == row.id,
+                Grading.scored_check.is_not_distinct_from(check),
+            )
+            .order_by(Grading.attempt)
+        )
+    )
+    if line:
+        return await _next_attempt(ctx, line[-1], publication, line, regrade=regrade)
+    return new_row(
+        ctx,
+        task=TaskId(row.task_id),
+        workspace=None,
+        submission=None,
+        number=None,
+        version=None,
+        submitted_at=None,
+        publication=publication,
+        attempt=1,
+        key=None,
+        submitted_by=row.submitted_by,
+        regrade=regrade,
+        pipeline=SCORE,
+        released_split=row.released_split,
+        scored=row.id,
+        scored_check=check,
     )

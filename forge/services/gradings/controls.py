@@ -1,18 +1,14 @@
 import uuid
 
-from sqlalchemy import select
-
-from forge.db.tables import Grading
 from forge.domain.errors import Conflict, NotFound, WrongStatus
 from forge.domain.grading import (
-    AT_THE_CI,
     FINISHED,
     STATUS_WORDS,
     UNFINISHED,
     GradingStatus,
     cancel_reason,
 )
-from forge.domain.ids import PublicationId, RunId, TaskId
+from forge.domain.ids import PublicationId, TaskId
 from forge.domain.regrades import RegradeCause
 from forge.domain.roles import Role, task_scope
 from forge.log import get_logger
@@ -25,14 +21,8 @@ from forge.services.gradings.attempt_history import record
 from forge.services.gradings.lookups import finish, staff_cancelled
 from forge.services.gradings.records import GradingRecord, Rejudged
 from forge.services.gradings.room import _over_limit
-from forge.services.gradings.row_state import (
-    latest_with_result,
-    lost,
-    overdue_of,
-    previous_with_result,
-    status_of,
-)
-from forge.services.gradings.row_steps import _cancel_after_commit, _line, _managed, _settle
+from forge.services.gradings.row_state import latest_with_result, previous_with_result
+from forge.services.gradings.row_steps import _line, _managed
 
 log = get_logger(__name__)
 
@@ -43,10 +33,7 @@ async def cancel(
 ) -> GradingRecord:
     """End a submission whose latest grading reads as a system error by
     cancelling that grading, with `reason`, a sentence its contestant reads.
-    One that reads so only because it is overdue or lost has that written
-    on its row as its error, and its run at the CI is stopped once the
-    cancel has committed, holding nothing while the CI is called. A
-    submission an earlier attempt of which finished with a result keeps
+    A submission an earlier attempt of which finished with a result keeps
     counting as that result; one with no such attempt is void.
     `InvalidReason` for an empty sentence or one over `CANCEL_REASON_MAX`
     characters, `WrongStatus` for a grading that is not a system error, and
@@ -57,10 +44,9 @@ async def cancel(
     sentence = cancel_reason(reason)
     found = await _managed(ctx, organiser, grading, lock=False)
     await timelines.hold_task(ctx, TaskId(found.task_id))
-    gone = await lost(ctx, [found])
     attempts = await _line(ctx, found)
     row = next(attempt for attempt in attempts if attempt.id == grading)
-    status = status_of(ctx, row, gone)
+    status = GradingStatus(row.status)
     if status is not GradingStatus.SYSTEM_ERROR:
         raise WrongStatus(
             "Only a grading that failed with a system error can be cancelled, and this one "
@@ -69,15 +55,12 @@ async def cancel(
         )
     if any(other.attempt > row.attempt for other in attempts):
         raise Conflict("This submission has a later attempt. Cancel that one instead.")
-    stored = GradingStatus(row.status)
-    if stored in AT_THE_CI and row.run_id is not None:
-        _cancel_after_commit(ctx, RunId(row.run_id))
-    finish(ctx, row, GradingStatus.CANCELLED, error=overdue_of(ctx, row, gone) or row.error)
+    finish(ctx, row, GradingStatus.CANCELLED, error=row.error)
     row.cancel_reason = sentence
     await ctx.db.flush()
     log.info("gradings.cancelled", grading=str(row.id), user_id=organiser.user.id)
     good = previous_with_result(attempts, row)
-    return record(ctx, row, gone, latest=True, last_good=good.attempt if good else None)
+    return record(ctx, row, latest=True, last_good=good.attempt if good else None)
 
 
 @action
@@ -97,10 +80,9 @@ async def retry(ctx: Context, organiser: Organiser, grading: uuid.UUID) -> Gradi
     """
     found = await _managed(ctx, organiser, grading, lock=False)
     await timelines.hold_task(ctx, TaskId(found.task_id))
-    gone = await lost(ctx, [found])
     attempts = await _line(ctx, found)
     row = next(attempt for attempt in attempts if attempt.id == grading)
-    status = status_of(ctx, row, gone)
+    status = GradingStatus(row.status)
     if status not in FINISHED:
         raise WrongStatus(
             f"This grading {STATUS_WORDS[status]} and has not finished, so it cannot be "
@@ -114,13 +96,12 @@ async def retry(ctx: Context, organiser: Organiser, grading: uuid.UUID) -> Gradi
         )
     if any(other.attempt > row.attempt for other in attempts):
         raise Conflict("This submission has a later attempt. Retry that one instead.")
-    if any(status_of(ctx, other, gone) in UNFINISHED for other in attempts):
+    if any(GradingStatus(other.status) in UNFINISHED for other in attempts):
         raise Conflict(
             "Another attempt of this submission is still being graded. Wait for it to finish."
         )
-    over = await _over_limit(ctx, row, attempts, gone)
-    _settle(ctx, row, gone)
-    made = attempt_history._next_attempt(
+    over = await _over_limit(ctx, row, attempts)
+    made = await attempt_history._next_attempt(
         ctx,
         row,
         PublicationId(row.publication_id),
@@ -133,32 +114,6 @@ async def retry(ctx: Context, organiser: Organiser, grading: uuid.UUID) -> Gradi
     )
     good = latest_with_result(attempts)
     return record(ctx, made, latest=True, last_good=good.attempt if good else None)
-
-
-async def free_user(ctx: Context, user: int) -> bool:
-    """Free `user`, a row's (`pipelines`), from the row not
-    finished that holds it when that row is past what its state may take
-    (`overdue_of`): it is written as a system error, with why, and its run
-    stopped once the unit of work commits, as a retry or a cancel settles
-    it. Without this, a row nobody reads again, such as an automatic retry
-    whose run the CI lost, or the save row of a task since removed, would
-    hold its user for good. A row another unit of work holds is left to it.
-    Whether the user is free now.
-    """
-    holder = await ctx.db.scalar(
-        select(Grading)
-        .where(Grading.run_user == user, Grading.status.in_([each.value for each in UNFINISHED]))
-        .with_for_update(skip_locked=True)
-        .execution_options(populate_existing=True)
-    )
-    if holder is None:
-        return True
-    if overdue_of(ctx, holder) is None:
-        return False
-    _settle(ctx, holder, ())
-    await ctx.db.flush()
-    log.info("gradings.user_freed", grading=str(holder.id), user=user)
-    return True
 
 
 @action

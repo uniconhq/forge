@@ -8,7 +8,9 @@ the task used was, by the forge's own id for it, so a later save can tell
 when the same name has come to mean another workflow; and, for a
 publication whose plan holds steps done at the save, `checked_first`, so it
 is held back until a save row checks it, whether or not that row was ever
-written (`forge.services.entrant_view.live`).
+written (`forge.services.entrant_view.live`); and `scores_only` when all it
+changed is the values' programs, so it scores submissions again instead of
+grading them again.
 
     grading_changed: true
     changes:
@@ -115,6 +117,7 @@ class Publication:
     workflows: Mapping[str, str] = field(default_factory=dict)
     check: Check | None = None
     checked_first: bool = False
+    scores_only: bool = False
     failed_checks: tuple[FailedCheck, ...] = ()
 
 
@@ -124,6 +127,7 @@ class Note:
     changes: tuple[str, ...]
     workflows: Mapping[str, str] = field(default_factory=dict)
     checked_first: bool = False
+    scores_only: bool = False
 
 
 def write_note(
@@ -132,6 +136,7 @@ def write_note(
     workflows: Mapping[str, str] | None = None,
     *,
     checked_first: bool = False,
+    scores_only: bool = False,
 ) -> str:
     """The note a publication is made with."""
     document: dict[str, object] = {"grading_changed": grading_changed, "changes": list(changes)}
@@ -139,6 +144,8 @@ def write_note(
         document["workflows"] = dict(sorted(workflows.items()))
     if checked_first:
         document["checked_first"] = True
+    if scores_only:
+        document["scores_only"] = True
     return yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
 
 
@@ -165,4 +172,5 @@ def read_note(text: str | None) -> Note:
         listed,
         pinned,
         document.get("checked_first") is True,
+        document.get("scores_only") is True,
     )

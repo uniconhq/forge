@@ -2,10 +2,13 @@
 org, made bare and then secured, read through the contents API as the
 calling identity and written through it as the platform, with the organiser
 who saved as the commit's author and committer. Securing a repository
-attaches the role teams of its contest and, for a task, of the task itself,
-protects its default branch so only the platform's account may push or merge
-to it and nobody may force-push, and for a task reserves the `published/`
-tags for the platform account; each is checked first and only what is
+protects its branches so only the platform's account may push or merge to
+them and nobody may force-push: a contest's default branch, and a task's and
+a workflow's every branch, with one `**` rule, and every tag of theirs
+reserved for the platform account. A contest and a task also get the role
+teams of the contest and, for a task, of the task itself. A task's Actions
+are turned on; a workflow's stay off as the host makes a repository, since
+a called workflow runs without them. Each is checked first and only what is
 missing is made or put back.
 Deleting one removes its own role teams and then the repository, and makes
 the teams again when the repository stays.
@@ -18,23 +21,26 @@ from forge.adapters.git.forgejo.teams import Teams
 from forge.adapters.git.forgejo.users import Users
 from forge.adapters.ids import (
     CONTEST,
-    DISPATCH_FILES,
-    DISPATCH_REPO,
-    PUBLISHED_PREFIX,
+    EVERY_TAG,
     TASK,
     ContestRef,
     TaskRef,
     location,
     parse_contest,
     parse_task,
+    parse_workflow,
 )
 from forge.domain.content import Change, ConflictToken, File, Files, FileSet, TreeEntry
-from forge.domain.errors import Conflict, Forbidden, PortError
+from forge.domain.errors import Forbidden, PortError
 from forge.domain.identity import PLATFORM, Identity, User
 from forge.domain.ids import ContestId, OrgId, TaskId, VersionId
 from forge.domain.roles import Scope
 from forge.domain.uploads import Door
 from forge.port.content import ContentPlace
+from forge.port.uploads import WorkflowPlace
+
+EVERY_BRANCH = "**"
+"""Forgejo globs branch rules with `/` as separator, so `*` misses `x/y` (P30)."""
 
 
 class ForgejoContent:
@@ -54,20 +60,22 @@ class ForgejoContent:
         await self._repos.create(PLATFORM, parent.org, ref.repo, files, private=True)
         return ref.id
 
-    async def create_dispatch(self, org: OrgId) -> None:
-        try:
-            await self._repos.create(PLATFORM, org, DISPATCH_REPO, DISPATCH_FILES, private=True)
-        except Conflict:
-            return
-
-    async def secure(self, place: ContentPlace) -> int:
+    async def secure(self, place: ContentPlace | WorkflowPlace) -> int:
+        if isinstance(place, WorkflowPlace):
+            ref = parse_workflow(place.workflow)
+            return await self._lock(ref.owner, ref.repo)
         owner, name = location(place)
         scope = _scope(place)
         put_back = await self._teams.attach_scope(scope, name)
-        put_back += await self._repos.protect_branch(owner, name, platform_only=True)
-        if scope.task is not None:
-            put_back += await self._repos.reserve_versions(owner, name, PUBLISHED_PREFIX)
-        return put_back
+        if scope.task is None:
+            return put_back + await self._repos.protect_branch(owner, name, platform_only=True)
+        return put_back + await self._lock(owner, name) + await self._repos.actions_on(owner, name)
+
+    async def _lock(self, owner: str, name: str) -> int:
+        """Every branch and every tag the platform's alone."""
+        return await self._repos.protect_branch(
+            owner, name, platform_only=True, rule=EVERY_BRANCH
+        ) + await self._repos.reserve_versions(owner, name, EVERY_TAG)
 
     async def delete_place(self, place: ContentPlace) -> None:
         """The place's own role teams first, the reverse of the order they

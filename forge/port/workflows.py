@@ -1,23 +1,23 @@
 """Workflows: arrangements of grading steps owned by an org or a user, marked
-at the host so they can be searched, shared, versioned, starred and copied.
+at the host so they can be searched, versioned, starred and copied. Every
+workflow is public.
 
 A host lets only the platform create a place, so a workflow is made as the
 platform in its owner's name: a person's own, which they then own, or an
 org's, which the organisers whose role at the org covers it reach, admin and
-manager to write and observer to read. The person a call is made for writes
-its first change, names its versions and reads it, with the host's own check
-underneath. Who may read it is changed as the platform, once the host has
-said the person may write it.
+manager to write and observer to read. Its files and versions are written
+by the platform alone, once the host says the person a call is made for may
+write it, with that person named as each change's author.
 """
 
 from collections.abc import Mapping
 from typing import Protocol
 
 from forge.domain.content import ConflictToken, File, Files, FileSet, WrittenEdit
-from forge.domain.identity import Identity, User
+from forge.domain.identity import Identity
 from forge.domain.ids import VersionId, WorkflowId
 from forge.domain.uploads import Door
-from forge.domain.workflows import Visibility, Workflow
+from forge.domain.workflows import Workflow
 
 
 class WorkflowPort(Protocol):
@@ -41,7 +41,7 @@ class WorkflowPort(Protocol):
     ) -> tuple[tuple[Workflow, ...], int | None]:
         """One page of workflows visible at the forge, with the next page if present.
 
-        `scope` is mine, orgs or public. An org filter must be one of the
+        `scope` is mine or orgs, or none for every one. An org filter must be one of the
         caller's own orgs. Filtering a word-search page may leave it short.
         """
         ...
@@ -51,40 +51,13 @@ class WorkflowPort(Protocol):
         ...
 
     async def create_workflow(
-        self, as_: Identity, owner: str, name: str, files: Files, visibility: Visibility
+        self, as_: Identity, owner: str, name: str, files: Files
     ) -> WorkflowId:
-        """Make a workflow under `owner`, an org or a user, as the platform,
-        with its files written as `as_`, who must be able to write under that
-        owner: the user themself, or at an org a manager or admin there.
-        Whether `as_` may create under `owner` at all is the caller's rule,
-        which `forge.services.workflows` keeps; the host checks only the
-        write. `Conflict` when the name is taken.
-        """
-        ...
-
-    async def set_workflow_visibility(
-        self, as_: Identity, workflow: WorkflowId, visibility: Visibility
-    ) -> None:
-        """Make the workflow public or private, as the platform once the host
-        says `as_` may write it; `Forbidden` otherwise.
-        """
-        ...
-
-    async def share_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        """Let the user read the workflow, as the platform once the host says
-        `as_` may write it; `Forbidden` otherwise.
-        """
-        ...
-
-    async def unshare_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        """Take the user's read of the workflow away, as `share_workflow`
-        gives it.
-        """
-        ...
-
-    async def workflow_readers(self, as_: Identity, workflow: WorkflowId) -> tuple[User, ...]:
-        """The users the workflow is shared with, read as the platform once
-        the host says `as_` may write it; `Forbidden` otherwise.
+        """Make a public workflow under `owner`, an org or a user, as the
+        platform, with its files written as the platform and `as_` named as
+        their author. Whether `as_` may create under `owner` is the caller's
+        rule, which `forge.services.workflows` keeps. Nothing locks it yet:
+        `ContentPort.secure` does. `Conflict` when the name is taken.
         """
         ...
 
@@ -92,9 +65,10 @@ class WorkflowPort(Protocol):
         self, as_: Identity, workflow: WorkflowId, version: str, at: VersionId | None = None
     ) -> None:
         """Name the state `at`, a commit of the workflow, or its head when
-        none is given, as a version, as `as_`. `Conflict` when the name is
-        taken; `Forbidden` for a name reserved for protected versions or for
-        an identity that may not write the workflow.
+        none is given, as a version, as the platform once the host says `as_`
+        may write the workflow. `Conflict` when the name is taken;
+        `Forbidden` for a name reserved for protected versions or for an
+        identity that may not write the workflow.
         """
         ...
 
@@ -160,11 +134,11 @@ class WorkflowPort(Protocol):
         expected: ConflictToken | None,
         message: str,
     ) -> File:
-        """Write one file on the main line as `as_` and return it as written,
-        with its new token. `expected` is the token it was read with, or
-        none to create it; `Conflict` when it has changed since, or is there
-        when none was expected; `Forbidden` when the identity
-        may not write the workflow.
+        """Write one file on the main line as the platform, `as_` named as its
+        author, and return it as written, with its new token. `expected` is
+        the token it was read with, or none to create it; `Conflict` when it
+        has changed since, or is there when none was expected; `Forbidden`
+        when the identity may not write the workflow.
         """
         ...
 
@@ -176,8 +150,10 @@ class WorkflowPort(Protocol):
         *,
         message: str,
     ) -> VersionId:
-        """Write every change in one commit, checking every token before writing anything.
-        A missing token creates a file; a removal must name the token read.
+        """Write every change in one commit as the platform, `as_` named as
+        its author, checking every token before writing anything. A missing
+        token creates a file; a removal must name the token read. `Forbidden`
+        when the identity may not write the workflow.
         """
         ...
 
@@ -213,27 +189,25 @@ class WorkflowPort(Protocol):
     async def copy_workflow(
         self, as_: Identity, source: WorkflowId, version: str, owner: str, name: str
     ) -> WorkflowId:
-        """A new private workflow owned by `owner`, made from the source at
+        """A new workflow owned by `owner`, made from the source at
         `version`, which `as_` reads, and made the way `create_workflow`
         makes one.
         """
         ...
 
     async def workflows_owned_by(self, user_id: int) -> tuple[Workflow, ...]:
-        """Every workflow the user owns, with its visibility."""
+        """Every workflow the user owns."""
         ...
 
     async def describe_workflow(self, as_: Identity, workflow: WorkflowId) -> Workflow:
-        """The workflow with its visibility, stars and versions, for an
-        identity that may read it. `NotFound` when there is none it may read,
-        whether there is none or it is not shared with them.
+        """The workflow with its stars and versions, for an
+        identity that may read it. `NotFound` when there is none.
         """
         ...
 
     async def workflows_readable_by(self, as_: Identity) -> tuple[Workflow, ...]:
-        """Every workflow the identity reaches: its own, its orgs', those
-        shared with it, and the platform's public built-ins. Other people's
-        public workflows are the marketplace's to find.
+        """Every workflow of the identity and of its orgs. Other people's
+        workflows are the marketplace's to find.
         """
         ...
 

@@ -1,22 +1,39 @@
 from sqlalchemy import select
 
 from forge.db.tables import Grading, Regrade
-from forge.db.tables.gradings import FRONT
-from forge.domain.grading import AT_THE_CI, GradingStatus
-from forge.domain.ids import PublicationId, RunId, TaskId
+from forge.db.tables.gradings import FRONT, SCORE
+from forge.domain.grading import UNFINISHED, GradingStatus
+from forge.domain.ids import PublicationId, TaskId
 from forge.runtime.context import Context
 from forge.services.gradings.lookups import finish
-from forge.services.gradings.row_steps import _cancel_after_commit, _regraded
+from forge.services.gradings.row_steps import _regraded
 
 
-def stop(ctx: Context, row: Grading) -> None:
+async def stop(ctx: Context, row: Grading) -> None:
     """Cancel an unfinished grading a rejudge or a later save replaces, and
-    its run at the CI once that has committed; a run the CI does not stop is
-    refused its reports, since the grading is cancelled.
+    its unfinished score rows. A run at the CI goes on, and is never read.
     """
-    if GradingStatus(row.status) in AT_THE_CI and row.run_id is not None:
-        _cancel_after_commit(ctx, RunId(row.run_id))
     finish(ctx, row, GradingStatus.CANCELLED)
+    await stop_scores(ctx, row)
+
+
+async def stop_scores(ctx: Context, row: Grading) -> None:
+    """Cancel `row`'s unfinished score rows that no one else holds. One
+    held is left to end: what it scores no longer takes it."""
+    unfinished = [status.value for status in UNFINISHED]
+    for each in (
+        await ctx.db.scalars(
+            select(Grading)
+            .where(
+                Grading.pipeline == SCORE,
+                Grading.scored_id == row.id,
+                Grading.status.in_(unfinished),
+            )
+            .with_for_update(skip_locked=True)
+            .execution_options(populate_existing=True)
+        )
+    ).all():
+        finish(ctx, each, GradingStatus.CANCELLED)
 
 
 async def behind(ctx: Context, task: TaskId, publication: PublicationId) -> bool:

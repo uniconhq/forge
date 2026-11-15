@@ -18,12 +18,11 @@ from forge.domain.ids import OrgId, TaskId
 from forge.domain.names import Named, ScopeNames
 from forge.domain.roles import Role, Scope, contest_id_of, task_id_of
 from forge.domain.workflow_definition import parse_workflow_ref
-from forge.domain.workflows import Visibility
-from forge.domain.yaml_models import path_text
+from forge.domain.yaml_models import load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import contests, identity, names, orgs, roles, task_save, tasks
+from forge.services import contests, identity, names, orgs, roles, tasks
 from forge.services.task_save import Draft, Published
-from forge.testing import CLASSIC, prepared
+from forge.testing import CLASSIC, head_request, prepared, request_text, save_task
 from tests.services.conftest import Acme, checked, organiser, signed_in
 
 KEY_LENGTH = 26
@@ -144,19 +143,19 @@ async def _bob_workflow(fake: FakeForge) -> None:
         "bob",
         "sorting",
         CLASSIC,
-        Visibility.PUBLIC,
     )
     await fake.workflows.create_workflow_version(bob, made, "v1")
 
 
-async def _save_with(setup: Setup, acme: Acme, task: TaskId, workflow: bytes) -> object:
-    current = await acme.fake.content.read_file(PLATFORM, task, "task.yaml")
+async def _save_with(
+    setup: Setup, acme: Acme, task: TaskId, workflow: str, time_limit: int = 2
+) -> object:
     head = await acme.fake.content.list_files(PLATFORM, task)
-    content = current.content.replace(b"workflow: unicon/classic@v6", b"workflow: " + workflow)
-    if content == current.content:
-        content += b"\n"
-    saved = await task_save.save(
-        setup, acme.ada, task, {"task.yaml": Edit(content, head.tokens["task.yaml"])}
+    request = load_mapping("task.yaml", await head_request(setup, task))
+    request["workflow"] = workflow
+    request["inputs"]["time_limit"] = time_limit
+    saved = await save_task(
+        setup, acme.ada, task, {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])}
     )
     saved = await prepared(setup, acme.ada, task, saved)
     if isinstance(saved, Published):
@@ -168,14 +167,14 @@ async def test_a_workflow_name_that_comes_to_mean_another_workflow_is_refused_at
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _bob_workflow(acme.fake)
-    first = await _save_with(setup, acme, sum_task, b"bob/sorting@v1")
+    first = await _save_with(setup, acme, sum_task, "bob/sorting@v1")
     assert isinstance(first, Published)
     (publication,) = await acme.fake.workspaces.list_publications(sum_task)
     assert set(publication.workflows) == {"bob/sorting"}
 
     del acme.fake.state.repos[("bob", "sorting.workflow")]
     await _bob_workflow(acme.fake)
-    again = await _save_with(setup, acme, sum_task, b"bob/sorting@v1")
+    again = await _save_with(setup, acme, sum_task, "bob/sorting@v1")
 
     assert isinstance(again, Draft)
     (error,) = again.errors
@@ -187,9 +186,9 @@ async def test_the_same_workflow_saved_again_publishes(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _bob_workflow(acme.fake)
-    assert isinstance(await _save_with(setup, acme, sum_task, b"bob/sorting@v1"), Published)
+    assert isinstance(await _save_with(setup, acme, sum_task, "bob/sorting@v1"), Published)
 
-    again = await _save_with(setup, acme, sum_task, b"bob/sorting@v1")
+    again = await _save_with(setup, acme, sum_task, "bob/sorting@v1", time_limit=3)
 
     assert isinstance(again, Published)
     assert again.number == 2
@@ -200,9 +199,7 @@ async def test_a_workflow_named_by_its_org_is_read_from_the_org_key(
 ) -> None:
     setup = setup_with_random_keys
     org = await _org(setup, fake)
-    made = await fake.workflows.create_workflow(
-        PLATFORM, org.org, "sorting", CLASSIC, Visibility.PUBLIC
-    )
+    made = await fake.workflows.create_workflow(PLATFORM, org.org, "sorting", CLASSIC)
 
     async with setup.unit_of_work() as ctx:
         found = await names.workflow_id(ctx, parse_workflow_ref("acme/sorting@v1"))

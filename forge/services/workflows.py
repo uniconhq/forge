@@ -1,18 +1,17 @@
 """Workflows as things at the forge: making one, reading it, editing its
-`workflow.yaml`, freezing it under a version, who reads it, checking a
-definition on its own, and copying one.
+request, which forge builds into its `main.yml`, freezing it under a
+version, checking a request on its own, and copying one.
 
 Who may change a workflow. Anyone signed in may make one under their own
 name, or under an org where they hold the manager role or above; an
 observer of the org may not, and neither may anyone for another person. The
-same rule says who may edit one, version it and change who reads it: the
-person it is named for, or a manager or admin of its org. The forge keeps
-its own check underneath, since every change is made as that person, or,
-for who reads it, as the platform once the forge has said the person may
-write it.
+same rule says who may edit one and version it: the person it is named
+for, or a manager or admin of its org. The forge keeps its own check
+underneath: every change is made as the platform once the forge has said
+the person may write it, with them named as its author.
 
 The owner is given by the name people call it. An org's name is looked up
-first, the way a `workflow.yaml` reference reads an owner
+first, the way a request's reference reads an owner
 (`names.workflow_id`), so `acme/tuned` names the same workflow in both. An
 owner that is neither the caller nor an org where they are a manager is
 refused with `Forbidden`, the same words whether there is such an org or
@@ -20,30 +19,20 @@ not, so nobody learns which orgs exist. A person's own workflows sit under
 their username, which has to follow the name rules once in lower case for
 the workflow to be named by it.
 
-Who may read a workflow is the forge's to say, asked as the person: its
-owner, the people it is shared with, and anyone when it is public. A
-workflow someone may not read is answered as one that is not there, in the
-same words, so its name tells them nothing.
-
-A workflow has one of three visibilities. Private is its owner alone, and
-public everyone. Shared is private with a list of named readers, so it
-reads back as shared once the list holds someone; making it private or
-public empties the list, and the list is edited only while it is not
-public.
-
-The forge makes the place and the person writes its first commit,
-an empty `workflow.yaml` draft
-(`forge.domain.workflow_definition.empty_workflow`). A new workflow and a
-copy are private. A copy is the source's files at a version, with nothing
-written about where they came from. A draft with problems saves, so work can
-stop half done; a version is made only of a draft that passes every check a
-version must (TASK-FORMAT.md section 1.3), and a version never changes.
+Every workflow is public: any task may pin one, so nobody may hide it or
+move its versions. The forge makes the place, writes its first commit, the
+`main.yml` of an empty request, in the person's name, and locks it
+(`content.secure`). A copy is the source's files at a version, its
+`main.yml` built again for its own repo, with nothing written about where
+they came from. A draft with problems
+saves, so work can stop half done; a version is made only of a draft that
+passes every check a version must (TASK-FORMAT.md section 1.3), and a
+version never changes.
 """
 
-import asyncio
 import codecs
 import uuid
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from typing import Any, Literal
@@ -52,19 +41,28 @@ from sqlalchemy import delete, select
 from sqlalchemy.dialects.postgresql import insert
 
 from forge.db.tables import WorkflowYank
+from forge.domain.ci_files.main_file import (
+    MAIN_FILE,
+    MainFacts,
+    WorkflowUse,
+    build_main,
+    identifier_problems,
+    version_problems,
+    workflow_files,
+)
 from forge.domain.content import (
     UNTOKENED_FILE,
     UNTOKENED_REMOVAL,
-    VALUES_ONLY,
     ConflictToken,
     Edit,
     EntryKind,
     File,
     TreeEntry,
     Uploaded,
-    Values,
     WrittenEdit,
     check_path,
+    check_written_path,
+    joint_token,
 )
 from forge.domain.errors import (
     Conflict,
@@ -76,7 +74,7 @@ from forge.domain.errors import (
     Rejected,
     UploadNotReady,
 )
-from forge.domain.identity import PLATFORM, AsUser, Identity, User
+from forge.domain.identity import PLATFORM, AsUser, Identity
 from forge.domain.ids import OrgId, VersionId, WorkflowId
 from forge.domain.names import validate_name
 from forge.domain.port_values import accepted_types, natural, stray_units
@@ -85,7 +83,6 @@ from forge.domain.roles import Role, RoleGrant, Scope, holds
 from forge.domain.run_plan import once_steps
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.sessions import Session
-from forge.domain.settings_values import MAX_FILE, NotValues, values_of, written_values
 from forge.domain.types import Type
 from forge.domain.uploads import (
     Door,
@@ -99,20 +96,21 @@ from forge.domain.uploads import (
 )
 from forge.domain.workflow_boxes import placed, port_of
 from forge.domain.workflow_definition import (
-    WORKFLOW_FILE,
+    VALUES_FILE,
+    WORKFLOW_WHAT,
     RunInput,
     RunOutput,
     RunWorkflow,
     WorkflowRef,
-    empty_workflow,
-    parse_run_workflow,
+    forge_writes,
     parse_workflow_ref,
+    run_workflow_of,
     validate_version,
     version_number,
 )
 from forge.domain.workflow_description import description_of
-from forge.domain.workflows import Visibility, Workflow, Yanked
-from forge.domain.yaml_models import InvalidDefinition, Problem, YAMLError, load_yaml
+from forge.domain.workflows import Workflow, Yanked
+from forge.domain.yaml_models import InvalidDefinition, Problem, unknown_keys
 from forge.log import get_logger
 from forge.port.uploads import WorkflowPlace
 from forge.runtime.actions import action
@@ -127,7 +125,9 @@ README_PREFIX = 64 * 1024
 description is at most 2,048 characters of its first paragraph, so a
 README of any length gets one from its start."""
 
-EDIT_MESSAGE = "Edit workflow.yaml"
+EDIT_MESSAGE = "Edit workflow"
+EMPTY: dict[str, Any] = {"steps": []}
+"""The request a new workflow starts with; steps are added before versioning."""
 
 WRITER = Role.MANAGER
 """The role at an org that makes and changes the workflows it owns."""
@@ -166,13 +166,11 @@ class NewWorkflow:
 @dataclass(frozen=True, slots=True)
 class WorkflowSummary:
     """A workflow a person may read: by the owner and name they call it,
-    its visibility, its versions in natural order, and whether they may
-    edit it.
+    its versions in natural order, and whether they may edit it.
     """
 
     owner: str
     name: str
-    visibility: Visibility
     versions: tuple[str, ...]
     editable: bool
     description: str = ""
@@ -187,36 +185,21 @@ class SearchPage:
 
 @dataclass(frozen=True, slots=True)
 class Draft:
-    """`workflow.yaml` as the workflow holds it now: its text, its data as
-    values, or none and why when it does not read, and the token a save of
-    it carries; no token when there is no such file to replace.
+    """The workflow's request as its files hold it now, read back,
+    and the token a save of it carries; no token when there is no such
+    file to replace.
     """
 
-    text: str
-    values: dict[str, Any] | None
-    unreadable: str | None
+    request: dict[str, Any]
     token: ConflictToken | None
     revision: VersionId | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class VersionDefinition:
-    """`workflow.yaml` at a version: its text, and its data as values, or
-    none and why when it does not read."""
+    """The workflow's request at a version, read back from its files."""
 
-    text: str
-    values: dict[str, Any] | None
-    unreadable: str | None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkflowView:
-    """A workflow as its page shows it. For someone who may edit it, the
-    people it is shared with; for anyone else, none.
-    """
-
-    summary: WorkflowSummary
-    readers: tuple[User, ...] = ()
+    request: dict[str, Any]
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,7 +270,7 @@ class _Writer:
 @action
 async def create(ctx: Context, session: Session, owner: str, name: str) -> NewWorkflow:
     """Make the workflow `name` under `owner`, the caller's own username or
-    an org's name, private, with its first commit written as the caller.
+    an org's name, with its first commit in the caller's name.
     `Forbidden` unless the owner is the caller or an org where they hold the
     manager role or above; `InvalidName` for a name that breaks the rules,
     or a username that cannot name a workflow; `Conflict` when the owner
@@ -295,7 +278,7 @@ async def create(ctx: Context, session: Session, owner: str, name: str) -> NewWo
     """
     writer = await _writer(ctx, session, owner)
     validate_name(name)
-    files = empty_workflow(writer.label, name)
+    files = workflow_files(EMPTY, MainFacts(""))
     workflow = await _make(ctx, writer, name, files)
     log.info("workflows.created", workflow=workflow, user_id=session.user_id)
     return NewWorkflow(workflow, writer.label, name)
@@ -303,9 +286,8 @@ async def create(ctx: Context, session: Session, owner: str, name: str) -> NewWo
 
 @action
 async def listing(ctx: Context, session: Session) -> tuple[WorkflowSummary, ...]:
-    """Every workflow the person may read, by owner and then name: their
-    own, their orgs', those shared with them and the public ones, each
-    saying whether they may edit it.
+    """The person's own workflows and their orgs', by owner and then name,
+    each saying whether they may edit it.
     """
     as_ = await _as_user(ctx, session)
     found = await ctx.forge.workflows.workflows_readable_by(as_)
@@ -336,7 +318,6 @@ async def _summaries(
         WorkflowSummary(
             owner=labels.get(workflow.owner, workflow.owner.lower()),
             name=workflow.name,
-            visibility=workflow.visibility,
             versions=tuple(sorted(workflow.versions, key=natural)),
             editable=(
                 holds(grants, Scope(OrgId(workflow.owner)), WRITER)
@@ -356,11 +337,11 @@ async def search(
     ctx: Context,
     session: Session,
     q: str = "",
-    scope: Literal["mine", "orgs", "public"] | None = None,
+    scope: Literal["mine", "orgs"] | None = None,
     page: int = 1,
     org: str | None = None,
 ) -> SearchPage:
-    if page < 1 or len(q) > 256 or scope not in {None, "mine", "orgs", "public"}:
+    if page < 1 or len(q) > 256 or scope not in {None, "mine", "orgs"}:
         raise Rejected("Give a search of at most 256 characters and a page from 1.")
     as_ = await _as_user(ctx, session)
     org_key = await names.org_id(ctx, org) if org is not None else None
@@ -378,7 +359,7 @@ async def search(
 
 
 @action
-async def view(ctx: Context, session: Session, owner: str, name: str) -> WorkflowView:
+async def view(ctx: Context, session: Session, owner: str, name: str) -> WorkflowSummary:
     """The workflow `<owner>/<name>` as its page shows it to the person.
     `NotFound` when there is none they may read.
     """
@@ -389,45 +370,35 @@ async def view(ctx: Context, session: Session, owner: str, name: str) -> Workflo
     except NotFound, Forbidden:
         raise _not_readable(owner, name) from None
     writer = await _writer_or_none(ctx, session, owner)
-    summary = WorkflowSummary(
+    return WorkflowSummary(
         owner=writer.label if writer is not None else owner,
         name=name,
-        visibility=described.visibility,
         versions=tuple(sorted(described.versions, key=natural)),
         editable=writer is not None,
         description=described.description,
         yanked=(await yanks_of(ctx, [described.key])).get(described.key, {}),
     )
-    if writer is None:
-        return WorkflowView(summary)
-    readers = await ctx.forge.workflows.workflow_readers(writer.identity, workflow)
-    return WorkflowView(summary, readers)
 
 
 @action
 async def read_draft(ctx: Context, session: Session, owner: str, name: str) -> Draft:
-    """The draft of `<owner>/<name>` as values with the token a save carries,
-    for the person it is named for or a manager of its org; `Forbidden` for
-    anyone else.
+    """The draft of `<owner>/<name>`, its request read back from its
+    files, with the token a save carries, for the person it is named
+    for or a manager of its org; `Forbidden` for anyone else.
     """
     writer = await _writer(ctx, session, owner)
     workflow = await _place(ctx, owner, name)
     current = await _current_draft(ctx, writer, workflow)
-    return current if current is not None else _draft(b"", None, None)
+    return current if current is not None else Draft(dict(EMPTY), None, None)
 
 
 @action
 async def read_version(ctx: Context, session: Session, ref: str) -> VersionDefinition:
-    """The `workflow.yaml` of `<owner>/<name>@<version>` as text and values,
-    read as the person signed in, so the forge says whether they may: the
-    owner, someone it is shared with, or anyone when it is public.
-    `NotFound`, in the same words, when there is no such version or they
-    may not read it.
+    """The request of `<owner>/<name>@<version>`, read as the person signed
+    in. `NotFound` when there is no such version.
     """
     found = parse_workflow_ref(ref)
-    text = await _read_at(ctx, await _as_user(ctx, session), found)
-    values, unreadable = _values(text)
-    return VersionDefinition(text, values, unreadable)
+    return VersionDefinition(await _read_at(ctx, await _as_user(ctx, session), found))
 
 
 @action
@@ -436,103 +407,106 @@ async def save(
     session: Session,
     owner: str,
     name: str,
-    text: str,
+    request: Mapping[str, Any],
     token: ConflictToken | None,
     *,
     changes: Mapping[str, Edit] | None = None,
 ) -> Draft:
-    """Write `text` as the workflow's `workflow.yaml`, as the caller, with
-    the token it was read with. Whatever it holds saves, problems and all,
-    since a draft may stop half done. `Conflict` when the file has changed
-    since it was read; `Rejected` for one over `MAX_FILE`.
+    """Build the workflow's `main.yml` and values file from `request` and
+    write them, with `changes` to its other files, in the caller's name,
+    with the token it was read with. Whatever it holds saves, problems and
+    all, since a draft may stop half done (Open question 31), but for a
+    name `main.yml` can't hold (`identifier_problems`). `Conflict` when the
+    draft has changed since it was read.
     """
     writer = await _writer(ctx, session, owner)
     workflow = await _place(ctx, owner, name)
-    return await _save(ctx, session, writer, workflow, name, _sized(text), token, changes)
-
-
-@action
-async def save_values(
-    ctx: Context,
-    session: Session,
-    owner: str,
-    name: str,
-    values: Mapping[str, Any],
-    token: ConflictToken | None,
-    *,
-    changes: Mapping[str, Edit] | None = None,
-) -> Draft:
-    """Write `values` into the draft's `workflow.yaml` as it is, keeping its
-    comments, as `save` writes text. `Conflict` when the draft has changed
-    since `token` was read; `InvalidDefinition` when the values cannot be
-    written into it.
-    """
-    writer = await _writer(ctx, session, owner)
-    workflow = await _place(ctx, owner, name)
-    current = await _current_draft(ctx, writer, workflow)
-    if (current.token if current is not None else None) != token:
-        raise _moved(writer, name)
-    old = current.text.encode() if current is not None else b""
-    written = await asyncio.to_thread(written_values, "workflow", old, values)
-    content = _sized(written.decode())
-    return await _save(ctx, session, writer, workflow, name, content, token, changes)
+    resolved = await _file_edits(ctx, writer.identity, workflow, changes or {})
+    saved = await _save(
+        ctx, writer.identity, f"{writer.label}/{name}", workflow, request, token, resolved
+    )
+    log.info("workflows.saved", workflow=workflow, user_id=session.user_id)
+    return saved
 
 
 async def _save(
     ctx: Context,
-    session: Session,
-    writer: _Writer,
+    as_: Identity,
+    label: str,
     workflow: WorkflowId,
-    name: str,
-    content: bytes,
+    request: Mapping[str, Any],
     token: ConflictToken | None,
-    changes: Mapping[str, Edit] | None,
+    changes: dict[str, WrittenEdit],
 ) -> Draft:
+    """`save` as `as_`, with its other files' edits already resolved."""
+    unknown = unknown_keys(request, RunWorkflow)
+    if unknown:
+        raise InvalidDefinition(WORKFLOW_WHAT, unknown)
+    named = identifier_problems(request)
+    if named:
+        raise InvalidDefinition(WORKFLOW_WHAT, named)
+    facts = await workflow_boxes.main_facts(ctx, as_, workflow, request)
     try:
-        resolved = await _file_edits(ctx, writer.identity, workflow, changes or {})
-        resolved[WORKFLOW_FILE] = WrittenEdit(content, token)
+        held = await _draft(ctx, as_, workflow)
+        if token != held.token:
+            raise Conflict(EDIT_MESSAGE)
+        written = dict(changes)
+        for path, content in workflow_files(request, facts).items():
+            written[path] = WrittenEdit(content, held.tokens[path])
         revision = await ctx.forge.workflows.write_workflow_files(
-            writer.identity,
-            workflow,
-            resolved,
-            message="Edit workflow files" if changes else EDIT_MESSAGE,
+            as_, workflow, written, message="Edit workflow files" if changes else EDIT_MESSAGE
         )
-        file = await ctx.forge.workflows.read_workflow_at(
-            writer.identity, workflow, revision, WORKFLOW_FILE
-        )
+        saved = await _draft(ctx, as_, workflow, revision)
     except Conflict:
-        raise _moved(writer, name) from None
-    log.info("workflows.saved", workflow=workflow, user_id=session.user_id)
-    return _draft(content, file.token, revision)
+        raise _moved(label) from None
+    return Draft(saved.request, saved.token, revision)
+
+
+@dataclass(frozen=True, slots=True)
+class _Held:
+    """A workflow's two files as read at `head`, the request they hold, and
+    one token for both, so a save over a change to either is a conflict."""
+
+    head: VersionId
+    request: dict[str, Any]
+    main: bytes
+    values: bytes
+    tokens: dict[str, ConflictToken]
+
+    @property
+    def token(self) -> ConflictToken:
+        return joint_token(self.tokens)
+
+
+async def _draft(
+    ctx: Context, as_: Identity, workflow: WorkflowId, at: VersionId | None = None
+) -> _Held:
+    """The workflow's files at `at`, or at the head of its draft."""
+    if at is None:
+        at, main = await ctx.forge.workflows.read_workflow_draft(as_, workflow, MAIN_FILE)
+    else:
+        main = await ctx.forge.workflows.read_workflow_at(as_, workflow, at, MAIN_FILE)
+    values = await ctx.forge.workflows.read_workflow_at(as_, workflow, at, VALUES_FILE)
+    return _Held(
+        at,
+        await workflow_boxes.read_files(ctx, as_, main.content, values.content),
+        main.content,
+        values.content,
+        {MAIN_FILE: main.token, VALUES_FILE: values.token},
+    )
 
 
 async def _current_draft(ctx: Context, writer: _Writer, workflow: WorkflowId) -> Draft | None:
     try:
-        head, file = await ctx.forge.workflows.read_workflow_draft(
-            writer.identity, workflow, WORKFLOW_FILE
-        )
+        held = await _draft(ctx, writer.identity, workflow)
     except NotFound:
         return None
-    return _draft(file.content, file.token, head)
+    return Draft(held.request, held.token, held.head)
 
 
-def _draft(content: bytes, token: ConflictToken | None, revision: VersionId | None) -> Draft:
-    text = content.decode("utf-8", errors="replace")
-    values, unreadable = _values(text)
-    return Draft(text, values, unreadable, token, revision)
-
-
-def _values(text: str) -> tuple[dict[str, Any] | None, str | None]:
-    """A `workflow.yaml` as values, or none and why it does not read."""
-    try:
-        return values_of("workflow", load_yaml(text)), None
-    except (YAMLError, NotValues) as error:
-        return None, str(error)
-
-
-def _moved(writer: _Writer, name: str) -> Conflict:
+def _moved(label: str) -> Conflict:
     return Conflict(
-        f"The workflow {writer.label}/{name} has changed since you opened it. Reload it, "
+        f"The workflow {label} has changed since you opened it. Reload it, "
         "then make your changes again."
     )
 
@@ -548,41 +522,72 @@ async def create_version(
     *,
     revision: VersionId | None = None,
 ) -> str:
-    """Freeze the workflow's saved `workflow.yaml` under `version`, once it
-    passes every check a version must, against the primitives its steps use
-    read as the caller. Given the `token` the caller saved it with, the
+    """Freeze the workflow's saved request under `version`, once it passes
+    every check a version must, against the primitives its steps use read
+    as the caller, its `main.yml` built again first with what each `use:`
+    names now. Given the `token` the caller saved it with, the
     version is of that save or not made: `Conflict` when someone has saved
     since. `InvalidDefinition` with every problem at its YAML path, and no
     version made, when it does not check; `Conflict` when the version is
     there already; `InvalidName` for a name a version cannot have.
     """
     writer = await _writer(ctx, session, owner)
-    validate_version(version)
     workflow = await _place(ctx, owner, name)
-    head, file = await ctx.forge.workflows.read_workflow_draft(
-        writer.identity, workflow, WORKFLOW_FILE
+    await _create_version(
+        ctx, writer.identity, f"{writer.label}/{name}", workflow, version, token, revision
     )
-    if (token is not None and file.token != token) or (revision is not None and head != revision):
-        raise Conflict(
-            f"The workflow {writer.label}/{name} has been saved again since your save. Reload "
-            "it before making a version of it."
-        )
-    definition = parse_run_workflow(file.content)
-    files = await workflow_boxes.files_at(ctx, writer.identity, workflow, head, definition)
-    problems = await _problems(ctx, writer.identity, definition, files, own=workflow)
-    if problems:
-        raise InvalidDefinition(WORKFLOW_FILE, problems)
-    try:
-        await ctx.forge.workflows.create_workflow_version(
-            writer.identity, workflow, version, at=head
-        )
-    except Conflict:
-        raise Conflict(
-            f"{writer.label}/{name} already has a version {version}. Choose another version."
-        ) from None
-    await _describe_at(ctx, writer.identity, workflow, head)
     log.info("workflows.versioned", workflow=workflow, version=version, user_id=session.user_id)
     return version
+
+
+async def _create_version(
+    ctx: Context,
+    as_: Identity,
+    label: str,
+    workflow: WorkflowId,
+    version: str,
+    token: ConflictToken | None,
+    revision: VersionId | None,
+) -> None:
+    """`create_version` as `as_`."""
+    validate_version(version)
+    held = await _draft(ctx, as_, workflow)
+    head = held.head
+    if (token is not None and held.token != token) or (revision is not None and head != revision):
+        raise Conflict(
+            f"The workflow {label} has been saved again since your save. Reload "
+            "it before making a version of it."
+        )
+    request = held.request
+    definition = run_workflow_of(request)
+    files = await workflow_boxes.files_at(ctx, as_, workflow, head, definition)
+    facts = await workflow_boxes.main_facts(ctx, as_, workflow, request)
+    problems = [
+        *await _problems(ctx, as_, definition, files, own=workflow),
+        *version_problems(request, _boxes(facts)),
+    ]
+    if problems:
+        raise InvalidDefinition(WORKFLOW_WHAT, problems)
+    built = workflow_files(request, facts)
+    changed = {
+        path: WrittenEdit(content, held.tokens[path])
+        for path, content in built.items()
+        if content != (held.main if path == MAIN_FILE else held.values)
+    }
+    if changed:
+        try:
+            head = await ctx.forge.workflows.write_workflow_files(
+                as_, workflow, changed, message=EDIT_MESSAGE
+            )
+        except Conflict:
+            raise _moved(label) from None
+    try:
+        await ctx.forge.workflows.create_workflow_version(as_, workflow, version, at=head)
+    except Conflict:
+        raise Conflict(
+            f"{label} already has a version {version}. Choose another version."
+        ) from None
+    await _describe_at(ctx, as_, workflow, head)
 
 
 async def _describe_at(ctx: Context, as_: Identity, workflow: WorkflowId, at: VersionId) -> bool:
@@ -663,19 +668,23 @@ async def unyank(ctx: Context, session: Session, owner: str, name: str, version:
     )
 
 
+def _boxes(facts: MainFacts) -> frozenset[str]:
+    return frozenset(use for use, found in facts.uses.items() if isinstance(found, WorkflowUse))
+
+
 @action
 async def check(
     ctx: Context,
     session: Session,
-    text: str,
+    request: Mapping[str, Any],
     *,
     workflow: str | None = None,
     owner: str | None = None,
     name: str | None = None,
     paths: Sequence[str] | None = None,
 ) -> tuple[Problem, ...]:
-    """Every problem a version of `text` would be refused for, each at its
-    YAML path, checked against the primitives its steps use as the person
+    """Every problem a version of `request` would be refused for, each at
+    its path, checked against the primitives its steps use as the person
     reads them. Nothing is written, no version is made and no plan is
     produced; none means it would make a version. A workflow's own files
     are the version's, so here a `${{ workflow.<path> }}` is checked
@@ -685,101 +694,45 @@ async def check(
     is a draft of, is put first on the path a box is refused for holding.
     `owner` and `name` name that workflow when the id is not given.
     """
-    definition_text = _sized(text)
     try:
-        definition = parse_run_workflow(definition_text)
+        definition = run_workflow_of(request)
     except InvalidDefinition as invalid:
         return tuple(invalid.errors)
+    # As a draft save, which refuses with these alone.
+    named = identifier_problems(request)
+    if named:
+        return tuple(named)
     own = WorkflowId(workflow) if workflow is not None else None
     if own is None and owner is not None and name is not None:
         own = await names.workflow_place(ctx, owner, name)
     files = WorkflowFiles(frozenset(paths)) if paths is not None else None
-    return tuple(await _problems(ctx, await _as_user(ctx, session), definition, files, own=own))
-
-
-@action
-async def check_values(
-    ctx: Context,
-    session: Session,
-    values: Mapping[str, Any],
-    *,
-    owner: str | None = None,
-    name: str | None = None,
-    paths: Sequence[str] | None = None,
-) -> tuple[Problem, ...]:
-    """`check` of the definition `values` give, as a save writes them."""
-    try:
-        text = (await asyncio.to_thread(written_values, "workflow", b"", values)).decode()
-    except InvalidDefinition as invalid:
-        return tuple(invalid.errors)
-    return await check(ctx, session, text, owner=owner, name=name, paths=paths)
-
-
-@action
-async def set_visibility(
-    ctx: Context, session: Session, owner: str, name: str, visibility: Visibility
-) -> None:
-    """Make the workflow private, shared or public. Private and public empty
-    its list of readers; shared keeps it, and the workflow reads back as
-    shared once the list holds someone.
-    """
-    writer = await _writer(ctx, session, owner)
-    workflow = await _place(ctx, owner, name)
-    if visibility is not Visibility.SHARED:
-        for reader in await ctx.forge.workflows.workflow_readers(writer.identity, workflow):
-            await ctx.forge.workflows.unshare_workflow(writer.identity, workflow, reader.id)
-    await ctx.forge.workflows.set_workflow_visibility(writer.identity, workflow, visibility)
-    log.info(
-        "workflows.visibility",
-        workflow=workflow,
-        visibility=visibility.value,
-        user_id=session.user_id,
+    as_ = await _as_user(ctx, session)
+    facts = await workflow_boxes.main_facts(ctx, as_, own or WorkflowId(""), request)
+    return (
+        *await _problems(ctx, as_, definition, files, own=own),
+        *version_problems(request, _boxes(facts)),
     )
 
 
 @action
-async def share(ctx: Context, session: Session, owner: str, name: str, username: str) -> User:
-    """Let the user named `username` read the workflow. `Conflict` while it
-    is public, which everyone reads; `NotFound` when there is no such user.
-    """
-    writer = await _writer(ctx, session, owner)
-    workflow = await _place(ctx, owner, name)
-    described = await ctx.forge.workflows.describe_workflow(writer.identity, workflow)
-    if described.visibility is Visibility.PUBLIC:
-        raise Conflict(
-            f"{writer.label}/{name} is public, so everyone can read it. Make it shared to "
-            "choose who can."
-        )
-    user = await _user(ctx, username)
-    await ctx.forge.workflows.share_workflow(writer.identity, workflow, user.id)
-    log.info("workflows.shared", workflow=workflow, reader=user.id, user_id=session.user_id)
-    return user
-
-
-@action
-async def unshare(ctx: Context, session: Session, owner: str, name: str, username: str) -> None:
-    """Take the read of the workflow from the user named `username`."""
-    writer = await _writer(ctx, session, owner)
-    workflow = await _place(ctx, owner, name)
-    user = await _user(ctx, username)
-    await ctx.forge.workflows.unshare_workflow(writer.identity, workflow, user.id)
-    log.info("workflows.unshared", workflow=workflow, reader=user.id, user_id=session.user_id)
-
-
-@action
 async def copy(ctx: Context, session: Session, source: str, owner: str, name: str) -> NewWorkflow:
-    """A new private workflow `name` under `owner` holding the files of
-    `source`, `<owner>/<name>@<version>`, read as the caller, with nothing
-    written about where they came from. `NotFound` when the caller may not
-    read the source at that version; otherwise refused as `create` refuses.
+    """A new workflow `name` under `owner` holding the files of `source`,
+    `<owner>/<name>@<version>`, read as the caller, with nothing written
+    about where they came from, locked as `create` locks one. `NotFound`
+    when there is no such version; otherwise refused as `create` refuses.
     """
     ref = parse_workflow_ref(source)
     writer = await _writer(ctx, session, owner)
     validate_name(name)
     origin = await names.workflow_id(ctx, ref)
     try:
-        workflow = await ctx.forge.workflows.copy_workflow(
-            writer.identity, origin, ref.version, writer.at_forge, name
+        workflow = await _locked(
+            ctx,
+            writer,
+            name,
+            ctx.forge.workflows.copy_workflow(
+                writer.identity, origin, ref.version, writer.at_forge, name
+            ),
         )
     except Conflict:
         raise Conflict(
@@ -791,6 +744,14 @@ async def copy(ctx: Context, session: Session, source: str, owner: str, name: st
         raise making.failure(
             exc, "workflows.step_failed", owner=writer.at_forge, name=name
         ) from None
+    held = await _draft(ctx, writer.identity, workflow)
+    facts = await workflow_boxes.main_facts(ctx, writer.identity, workflow, held.request)
+    await ctx.forge.workflows.write_workflow_files(
+        writer.identity,
+        workflow,
+        {MAIN_FILE: WrittenEdit(build_main(held.request, facts), held.tokens[MAIN_FILE])},
+        message=EDIT_MESSAGE,
+    )
     log.info("workflows.copied", workflow=workflow, source=str(ref), user_id=session.user_id)
     return NewWorkflow(workflow, writer.label, name)
 
@@ -838,7 +799,7 @@ async def box(
     """
     found = parse_workflow_ref(ref)
     as_ = await _as_user(ctx, session)
-    definition = parse_run_workflow(await _read_at(ctx, as_, found))
+    definition = run_workflow_of(await _read_at(ctx, as_, found))
     newer = await newer_version(ctx, as_, found)
     workflow = await names.workflow_id(ctx, found)
     expanded = await workflow_boxes.expand(ctx, as_, definition, own=workflow)
@@ -964,8 +925,11 @@ async def _problems(
 
 async def _make(ctx: Context, writer: _Writer, name: str, files: dict[str, bytes]) -> WorkflowId:
     try:
-        return await ctx.forge.workflows.create_workflow(
-            writer.identity, writer.at_forge, name, files, Visibility.PRIVATE
+        workflow = await _locked(
+            ctx,
+            writer,
+            name,
+            ctx.forge.workflows.create_workflow(writer.identity, writer.at_forge, name, files),
         )
     except Conflict:
         raise Conflict(
@@ -975,16 +939,33 @@ async def _make(ctx: Context, writer: _Writer, name: str, files: dict[str, bytes
         raise making.failure(
             exc, "workflows.step_failed", owner=writer.at_forge, name=name
         ) from None
+    return workflow
 
 
-async def _read_at(ctx: Context, as_: Identity, ref: WorkflowRef) -> str:
+async def _locked(
+    ctx: Context, writer: _Writer, name: str, made: Awaitable[WorkflowId]
+) -> WorkflowId:
+    """The workflow `made` makes, locked (`content.secure`). On `Conflict`
+    the one of that name is locked too: one an earlier make left half done
+    opens as a workflow now.
+    """
     try:
-        file = await ctx.forge.workflows.read_workflow_file(
-            as_, await names.workflow_id(ctx, ref), ref.version, WORKFLOW_FILE
-        )
+        workflow = await made
+    except Conflict:
+        taken = await names.workflow_place(ctx, writer.label, name)
+        await ctx.forge.content.secure(WorkflowPlace(taken))
+        raise
+    await ctx.forge.content.secure(WorkflowPlace(workflow))
+    return workflow
+
+
+async def _read_at(ctx: Context, as_: Identity, ref: WorkflowRef) -> dict[str, Any]:
+    try:
+        workflow = await names.workflow_id(ctx, ref)
+        at = await ctx.forge.workflows.workflow_version(as_, workflow, ref.version)
+        return await workflow_boxes.request_at(ctx, as_, workflow, at)
     except NotFound, Forbidden:
         raise _not_readable(ref.owner, f"{ref.name}@{ref.version}") from None
-    return file.content.decode("utf-8", errors="replace")
 
 
 def _not_readable(owner: str, name: str) -> NotFound:
@@ -995,20 +976,6 @@ async def _place(ctx: Context, owner: str, name: str) -> WorkflowId:
     validate_name(owner)
     validate_name(name)
     return await names.workflow_place(ctx, owner, name)
-
-
-def _sized(text: str) -> bytes:
-    content = text.encode()
-    if len(content) > MAX_FILE:
-        raise Rejected(f"A workflow can be at most {MAX_FILE // 1024} KB. Make it smaller.")
-    return content
-
-
-async def _user(ctx: Context, username: str) -> User:
-    try:
-        return await ctx.forge.identity.find_user_by_username(username)
-    except NotFound:
-        raise NotFound(f"There is no user called {username}.") from None
 
 
 async def _as_user(ctx: Context, session: Session) -> AsUser:
@@ -1137,9 +1104,7 @@ async def _files_head(
     except NotFound, Forbidden:
         raise _not_readable(owner, name) from None
     writer = await _writer(ctx, session, owner)
-    head, _ = await ctx.forge.workflows.read_workflow_draft(
-        writer.identity, workflow, WORKFLOW_FILE
-    )
+    head, _ = await ctx.forge.workflows.read_workflow_draft(writer.identity, workflow, MAIN_FILE)
     return writer.identity, workflow, head
 
 
@@ -1226,7 +1191,9 @@ async def _listing(
         rest = held[len(folder) :]
         if "/" in rest:
             directory = folder + rest.split("/", 1)[0]
-            entries[directory] = TreeEntry(directory, EntryKind.DIRECTORY)
+            entries[directory] = TreeEntry(
+                directory, EntryKind.DIRECTORY, forge=forge_writes(directory)
+            )
         else:
             info = None
             if may_be_pointer(listed.sizes.get(held)):
@@ -1239,14 +1206,16 @@ async def _listing(
                 token=str(token),
                 upload=info,
                 version=at,
+                forge=forge_writes(held),
             )
     return tuple(entries.values())
 
 
 def _file_path(path: str) -> None:
-    check_path(path)
-    if path == WORKFLOW_FILE:
-        raise InvalidInputs("Change workflow.yaml in the workflow editor.")
+    check_written_path(path)
+    if forge_writes(path):
+        kept = f"Unicon writes {path} from the workflow's steps, so it can't be edited."
+        raise InvalidInputs(kept, errors=[{"input": path, "message": kept}])
     for part in path.split("/"):
         if problem := filename_problem(part):
             raise InvalidInputs(problem, errors=[{"input": path, "message": problem}])
@@ -1287,8 +1256,6 @@ async def _file_edits(
                 )
             row.status = UploadStatus.CONSUMED
             content = pointer_text(row.digest, row.size)
-        elif isinstance(content, Values):
-            raise InvalidInputs(VALUES_ONLY, errors=[{"input": path, "message": VALUES_ONLY}])
         elif content is not None:
             refuse_pointer(path, content)
         resolved[path] = WrittenEdit(content, edit.token)

@@ -89,10 +89,12 @@ from forge.domain.definitions.parsing import (
     form_problems,
     parse_contest,
     parse_task,
+    request_shape_problems,
     stamp,
     starter_contest,
     starter_task,
     statement_written,
+    task_of,
     title_of,
 )
 from forge.domain.definitions.retired_keys import (
@@ -100,11 +102,9 @@ from forge.domain.definitions.retired_keys import (
     _OLD_LEADERBOARD_KEY,
     _OLD_LEADERBOARDS,
     CONTEST_RETIRED,
-    TASK_RETIRED,
     WAYS_REPLACED,
     _is_list,
     _is_public,
-    _is_text,
 )
 from forge.domain.definitions.task import (
     AFTER_DEADLINE,
@@ -156,7 +156,6 @@ __all__ = [
     "SUBMISSION_CEILING",
     "TASK_ADMIN_KEYS",
     "TASK_FILE",
-    "TASK_RETIRED",
     "UNDER",
     "VALUE_NAME",
     "WAYS_REPLACED",
@@ -206,7 +205,6 @@ __all__ = [
     "_hold_end",
     "_is_list",
     "_is_public",
-    "_is_text",
     "_pattern",
     "_row_value_problem",
     "_rows",
@@ -221,9 +219,11 @@ __all__ = [
     "letters",
     "parse_contest",
     "parse_task",
+    "request_shape_problems",
     "stamp",
     "starter_contest",
     "starter_task",
     "statement_written",
+    "task_of",
     "title_of",
 ]

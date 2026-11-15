@@ -1,19 +1,18 @@
 from dataclasses import dataclass, replace
 
 from forge.domain.blocks.check import text_values_of
-from forge.domain.definitions import DEFAULT_RATE, DEFAULT_SUBMISSIONS, TASK_FILE
-from forge.domain.errors import InvalidName, NotFound
+from forge.domain.definitions import DEFAULT_RATE, DEFAULT_SUBMISSIONS
+from forge.domain.errors import InvalidName
 from forge.domain.ids import TaskId
 from forge.domain.roles import Role, task_scope
 from forge.domain.workflow_definition import parse_workflow_ref
 from forge.domain.workflows import Yanked
-from forge.domain.yaml_models import InvalidDefinition, load_mapping
 from forge.runtime.actions import action
 from forge.runtime.context import Context
-from forge.services import workflows
+from forge.services import task_files, workflows
 from forge.services.access import Organiser, require
+from forge.services.planning import _workflow
 from forge.services.task_save import sources
-from forge.services.task_save.sources import _workflow
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,13 +50,12 @@ class WorkflowForm:
     """What the task form is built from: the workflow the task's `task.yaml`
     names, as written, and the inputs it declares, in the order the
     workflow gives them, or `problem`, the reason there are none: no
-    `task.yaml` or one that does not read as YAML, no workflow named, or one
-    that cannot be read or is in an old form; `graded`, whether the task has
+    workflow named, or one that cannot be read or is in an old form;
+    `graded`, whether the task has
     a graded submission; and `newer`, the workflow's latest version when it
     comes after the one the task names, which the task keeps until someone
     saves it naming another (Task 10.6.5). `text_values` names the values
-    that give text, in the file's order, none when the settings cannot be
-    read; a workflow output stays a number. `limits` are what a task
+    that give text, in the file's order; a workflow output stays a number. `limits` are what a task
     allows when its `task.yaml` sets none, for the form to show.
     """
 
@@ -66,7 +64,7 @@ class WorkflowForm:
     problem: str | None = None
     graded: bool = False
     newer: str | None = None
-    text_values: tuple[str, ...] | None = None
+    text_values: tuple[str, ...] = ()
     yanked: Yanked | None = None
     limits: DefaultLimits = DefaultLimits()
 
@@ -86,16 +84,8 @@ async def workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> Wor
 
 
 async def _workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> WorkflowForm:
-    try:
-        found = await ctx.forge.content.read_file(organiser.identity, task, TASK_FILE)
-    except NotFound:
-        return WorkflowForm(
-            None, problem="The task's settings are missing. Add them and save again."
-        )
-    try:
-        document = load_mapping(TASK_FILE, found.content)
-    except InvalidDefinition as invalid:
-        return WorkflowForm(None, problem=invalid.errors[0]["message"])
+    head = await ctx.forge.content.list_files(organiser.identity, task)
+    document = (await task_files.read_at(ctx, task, head.version)).request
     named = document.get("workflow")
     plain = text_values_of(document, {})
     if not isinstance(named, str):

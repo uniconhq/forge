@@ -25,7 +25,6 @@ ThreadId = NewType("ThreadId", str)
 WorkflowId = NewType("WorkflowId", str)
 PrimitiveId = NewType("PrimitiveId", str)
 RunId = NewType("RunId", str)
-AgentId = NewType("AgentId", str)
 
 COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")
 """A commit's id, as a file read gives its version: SHA-1's or SHA-256's."""

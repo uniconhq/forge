@@ -5,7 +5,7 @@ from collections.abc import Sequence
 from forge.adapters.git.forgejo.oauth import OAuth
 from forge.adapters.git.forgejo.users import Users
 from forge.domain.identity import Credential, User
-from forge.port.identity import AccountVisibility, SignedIn
+from forge.port.identity import SignedIn
 
 SIGN_UP_PATH = "/user/sign_up"
 
@@ -51,14 +51,12 @@ class ForgejoIdentity:
         password: str,
         *,
         must_change_password: bool,
-        visibility: AccountVisibility = "public",
     ) -> User:
         return await self._users.create(
             username,
             email,
             password,
             must_change_password=must_change_password,
-            visibility=visibility,
         )
 
     async def mint_token(

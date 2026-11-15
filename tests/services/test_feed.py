@@ -3,10 +3,11 @@ The feed lists every grading of the contest's tasks the organiser observes,
 newest first, each attempt a row of its own with whose it is, the entrant
 by the name it is shown under and the member who submitted it by username,
 and narrows by task, by the member who submitted, by entrant, by status and
-to each submission's latest attempt, an overdue or lost grading reading as a
-system error there as everywhere. The queue depth counts the waiting ones by
-status in one read, and the failed ones that wait for staff, the ones the
-feed gives filtered to the latest attempts in system error. An organiser
+to each submission's latest attempt, each grading read as its row stands:
+one past its clock stays as it is until the sweep settles it. The queue
+depth counts the waiting ones by status in one read, and the failed ones
+that wait for staff, the ones the feed gives filtered to the latest
+attempts in system error. An organiser
 of one task sees that task's alone, and someone with no role in the contest
 is refused.
 """
@@ -21,7 +22,6 @@ from sqlalchemy import select, update
 from forge.db.tables import Grading
 from forge.domain.errors import Forbidden
 from forge.domain.grading import (
-    LOST_CHECK_AFTER,
     MACHINE_WAIT,
     NEVER_BEGAN,
     START_WAIT,
@@ -195,8 +195,14 @@ async def test_the_feed_narrows_by_task_by_who_submitted_and_by_status(
     ]
     assert await ids(status=GradingStatus.DONE) == []
 
-    # Overdue, they read as system errors and no longer as dispatched.
+    # Past their clock, they read as dispatched until the sweep settles them.
     clock.advance(MACHINE_WAIT)
+    assert await ids(status=GradingStatus.DISPATCHED) == [
+        busy["by_carol"],
+        busy["on_max"],
+        busy["retried"],
+    ]
+    await gradings.sweep(setup)
     late = await gradings.feed(setup, observer, SPRING, status=GradingStatus.SYSTEM_ERROR, limit=2)
     assert [(entry.grading.id, entry.grading.error) for entry in late] == [
         (busy["by_carol"], NEVER_BEGAN),
@@ -263,8 +269,9 @@ async def test_the_queue_depth_counts_the_waiting_gradings_by_status(
 
     assert await gradings.queue_depth(setup, observer, SPRING) == gradings.QueueDepth(1, 2, 0)
     clock.advance(START_WAIT)
-    # The one never started is overdue, and reads as a system error: it
-    # failed, and waits.
+    assert await gradings.queue_depth(setup, observer, SPRING) == gradings.QueueDepth(1, 2, 0)
+    # Settled by the sweep, the one never started failed, and waits.
+    await gradings.sweep(setup)
     assert await gradings.queue_depth(setup, observer, SPRING) == gradings.QueueDepth(0, 2, 1)
 
 
@@ -296,8 +303,11 @@ async def test_the_failed_count_and_the_feed_filtered_to_failed_agree(
     # Ended by staff, it waits no more.
     await gradings.cancel(setup, manager, busy["retried"], "It cannot be graded.")
     assert await failed() == (0, [])
-    # Overdue, the two still dispatched fail too, each where it is observed.
+    # Settled by the sweep, the two still dispatched fail too, each where it
+    # is observed.
     clock.advance(MACHINE_WAIT)
+    assert await failed() == (0, [])
+    await gradings.sweep(setup)
     assert await failed() == (2, [busy["by_carol"], busy["on_max"]])
     of_max = _held(acme, Scope("acme", "spring", "max"))
     assert (await gradings.queue_depth(setup, of_max, SPRING)).failed == 1
@@ -381,7 +391,7 @@ async def test_a_tasks_gradings_say_who_submitted_each_as_the_feed_does(
     assert (listed[0].by.entrant_name, listed[0].by.user_id) == ("carol", 20)
 
 
-async def test_a_filter_by_status_finds_each_grading_as_the_unfiltered_feed_reads_it(
+async def test_a_filter_by_status_finds_each_grading_as_its_row_stands(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     made = await _submit(setup, acme, entered.session, entered.task, "key-0001-aaaa")
@@ -389,7 +399,7 @@ async def test_a_filter_by_status_finds_each_grading_as_the_unfiltered_feed_read
     async with setup.unit_of_work() as ctx:
         base = (await ctx.db.execute(select(Grading).where(Grading.id == made))).scalar_one()
         run = base.run_id
-        # One row in each state the deadlines and the CI tell apart.
+        # One row in each state, two past their clocks, which a read leaves.
         states: dict[str, dict[str, Any]] = {
             "queued": {"status": GradingStatus.QUEUED},
             "queued too long": {
@@ -401,36 +411,12 @@ async def test_a_filter_by_status_finds_each_grading_as_the_unfiltered_feed_read
                 "run_id": run,
                 "dispatched_at": now - timedelta(minutes=1),
             },
-            "held by the CI": {
-                "status": GradingStatus.DISPATCHED,
-                "run_id": run,
-                "dispatched_at": now - LOST_CHECK_AFTER,
-            },
-            "lost by the CI": {
-                "status": GradingStatus.DISPATCHED,
-                "run_id": "9/999",
-                "dispatched_at": now - LOST_CHECK_AFTER,
-            },
-            "dispatched with no run": {
-                "status": GradingStatus.DISPATCHED,
-                "dispatched_at": now - LOST_CHECK_AFTER,
-            },
             "never began": {
                 "status": GradingStatus.DISPATCHED,
                 "run_id": run,
                 "dispatched_at": now - MACHINE_WAIT,
             },
-            "running": {
-                "status": GradingStatus.RUNNING,
-                "run_id": run,
-                "deadline_at": now + timedelta(minutes=1),
-            },
-            "running past its deadline": {
-                "status": GradingStatus.RUNNING,
-                "run_id": run,
-                "deadline_at": now,
-            },
-            "running with no deadline": {"status": GradingStatus.RUNNING, "run_id": run},
+            "running": {"status": GradingStatus.RUNNING, "run_id": run},
             "done": {"status": GradingStatus.DONE},
             "cancelled": {"status": GradingStatus.CANCELLED},
             "system error": {"status": GradingStatus.SYSTEM_ERROR},
@@ -457,19 +443,7 @@ async def test_a_filter_by_status_finds_each_grading_as_the_unfiltered_feed_read
 
     read = {entry.grading.id: entry.grading.status for entry in every}
     assert {name: read[row.id] for name, row in rows.items()} == {
-        "queued": GradingStatus.QUEUED,
-        "queued too long": GradingStatus.SYSTEM_ERROR,
-        "dispatched": GradingStatus.DISPATCHED,
-        "held by the CI": GradingStatus.DISPATCHED,
-        "lost by the CI": GradingStatus.SYSTEM_ERROR,
-        "dispatched with no run": GradingStatus.DISPATCHED,
-        "never began": GradingStatus.SYSTEM_ERROR,
-        "running": GradingStatus.RUNNING,
-        "running past its deadline": GradingStatus.SYSTEM_ERROR,
-        "running with no deadline": GradingStatus.RUNNING,
-        "done": GradingStatus.DONE,
-        "cancelled": GradingStatus.CANCELLED,
-        "system error": GradingStatus.SYSTEM_ERROR,
+        name: values["status"] for name, values in states.items()
     }
     for status in GradingStatus:
         filtered = await gradings.feed(setup, observer, SPRING, status=status)

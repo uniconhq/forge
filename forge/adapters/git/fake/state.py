@@ -32,9 +32,12 @@ class Repo:
     every place in the org, a contest's or a task's only the places they are
     attached to. `snapshots` holds every file at every version, and
     `touched` the paths each version wrote or removed. `reserved` is the
-    protected versions' prefixes only the platform may create here,
-    `rewrites_refused` whether its history is kept from being rewritten, and
-    `platform_only` whether the platform alone writes its files (#443).
+    protected versions' prefixes only the platform may create here, the
+    empty one for all of them, `rewrites_refused` whether its history is kept
+    from being rewritten, `platform_only` whether the platform alone writes
+    its files (#443), `every_branch_platform_only` whether that holds for
+    every branch and not only the default one, and `actions` whether the CI
+    runs there, off for a new repository as deploy's forge has it.
     """
 
     owner: str
@@ -59,6 +62,8 @@ class Repo:
     reserved: set[str] = field(default_factory=set)
     rewrites_refused: bool = False
     platform_only: bool = False
+    every_branch_platform_only: bool = False
+    actions: bool = False
 
     @property
     def head(self) -> str:
@@ -273,7 +278,8 @@ class State:
     def require_write(self, as_: Identity, repo: Repo, *, code: bool = True) -> None:
         """Refuse a write the user may not make: to the repository's files
         (`code`), which a place the platform alone writes refuses to anyone
-        but the platform, or to its threads, which it does not.
+        but the platform, or to its threads or to what the platform writes
+        for them, which it does not.
         """
         user_id = self.author(as_)
         if user_id is None:

@@ -15,12 +15,14 @@ from typing import Any
 import pytest
 
 from forge.domain.clock import FakeClock
+from forge.domain.content import Edit
 from forge.domain.errors import AdminOnly, Forbidden, InvalidName, NotFound
 from forge.domain.identity import PLATFORM, User
 from forge.domain.ids import ContestId, TaskId
 from forge.domain.invites import Grant
 from forge.domain.names import ScopeNames
 from forge.domain.roles import Role, RoleGrant, Scope
+from forge.domain.yaml_models import load_mapping
 from forge.runtime.setup import Setup
 from forge.services import (
     clarifications,
@@ -37,6 +39,7 @@ from forge.services import (
     workflows,
 )
 from forge.services.access import Organiser
+from forge.testing import head_request, request_text, save_task
 from tests.services.conftest import (
     ACME,
     SPRING,
@@ -91,6 +94,14 @@ async def _allowed(call: Awaitable[Any]) -> bool:
     except Forbidden, AdminOnly:
         return False
     return True
+
+
+async def _limited(setup: Setup, acme: Acme) -> dict[str, Edit]:
+    """sum's request with at most 3 submissions, as a save writes it."""
+    head = await acme.fake.content.list_files(PLATFORM, SUM)
+    request = load_mapping("task.yaml", await head_request(setup, SUM))
+    request["submissions"] = {"max": 3}
+    return {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])}
 
 
 def _agree(seen: dict[str, tuple[bool, bool]]) -> None:
@@ -174,19 +185,16 @@ async def test_the_tasks_flags_agree_with_its_actions_held_at_the_contest(
 ) -> None:
     person = await _person(setup, acme, CONTEST, PEOPLE[who])
     told = may.at_place(person.grants, TASK)
-    task_yaml = await acme.fake.content.read_file(PLATFORM, SUM, "task.yaml")
     statement = await acme.fake.content.read_file(PLATFORM, SUM, "statement.md")
-    limited = task_yaml.content.replace(b"scoring:", b"submissions: {max: 3}\nscoring:")
-    assert limited != task_yaml.content
+    # A first save writes the task's plan into task.yaml, so the edit is read after it.
+    managed = await _allowed(files.write(setup, person, SUM, "notes.txt", b"new", None))
+    limited = await _limited(setup, acme)
 
     seen = {
-        "manage": (
-            told.manage,
-            await _allowed(files.write(setup, person, SUM, "notes.txt", b"new", None)),
-        ),
+        "manage": (told.manage, managed),
         "edit_admin_settings, task.yaml": (
             told.edit_admin_settings,
-            await _allowed(files.write(setup, person, SUM, "task.yaml", limited, task_yaml.token)),
+            await _allowed(save_task(setup, person, SUM, limited)),
         ),
     }
     statement_changed = await _allowed(
@@ -208,17 +216,15 @@ async def test_the_tasks_flags_agree_with_its_actions_held_at_the_task(
     acme.fake.add_user(51, "dave")
     person = await _person(setup, acme, TASK, PEOPLE[who])
     told = may.at_place(person.grants, TASK)
-    task_yaml = await acme.fake.content.read_file(PLATFORM, SUM, "task.yaml")
-    limited = task_yaml.content.replace(b"scoring:", b"submissions: {max: 3}\nscoring:")
+    # A first save writes the task's plan into task.yaml, so the edit is read after it.
+    managed = await _allowed(files.write(setup, person, SUM, "notes.txt", b"new", None))
+    limited = await _limited(setup, acme)
 
     seen = {
-        "manage": (
-            told.manage,
-            await _allowed(files.write(setup, person, SUM, "notes.txt", b"new", None)),
-        ),
+        "manage": (told.manage, managed),
         "edit_admin_settings": (
             told.edit_admin_settings,
-            await _allowed(files.write(setup, person, SUM, "task.yaml", limited, task_yaml.token)),
+            await _allowed(save_task(setup, person, SUM, limited)),
         ),
         "see_people": (told.see_people, await _allowed(roles.holders(setup, person, TASK))),
         "manage_people": (

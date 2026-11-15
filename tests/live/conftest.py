@@ -1,48 +1,46 @@
-"""What the live tests share: the running Forgejo and Woodpecker they are
-pointed at, the platform account's own client, a `ForgejoForge` over them,
-and the people a test makes and removes. `UNICON_LIVE_FORGE_URL` and
-`UNICON_LIVE_FORGE_ADMIN_TOKEN` name the forge; a test that needs the CI
-also needs `UNICON_LIVE_CI_URL`, `UNICON_LIVE_CI_PUBLIC_URL`,
-`UNICON_LIVE_CI_ADMIN_TOKEN` and `UNICON_LIVE_FORGE_PUBLIC_URL`. `ci` is the
-CI administrator's own client and `live_setup` a setup over both and the
-test Postgres. Every name a test makes carries a random suffix.
+"""What the live tests share: the running Forgejo they are pointed at, the
+platform account's own client, a `ForgejoForge` over it, and the people a
+test makes and removes. `UNICON_LIVE_FORGE_URL` and
+`UNICON_LIVE_FORGE_ADMIN_TOKEN` name the forge, and
+`UNICON_LIVE_FORGE_PUBLIC_URL` how a browser reaches it. `live_setup` is a
+setup over the forge, the fake CI and the test Postgres. Every name a test
+makes carries a random suffix.
 """
 
 import os
 import secrets
-from collections.abc import AsyncIterator, Iterator
+import subprocess
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
 import pytest
 
 from forge.adapters import JoinedForge
-from forge.adapters.ci.woodpecker import WoodpeckerCi, WoodpeckerConfig
+from forge.adapters.ci.fake import FakeCi
+from forge.adapters.fake_world import FakeWorld
 from forge.adapters.git.forgejo import ForgejoConfig, ForgejoForge
 from forge.adapters.mail.smtp import NoMail
 from forge.adapters.objects.s3 import NoStore
+from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.identity import AsUser, Credential
 from forge.domain.keys import key_from_name
 from forge.port import ObjectStore
 from forge.runtime.setup import Setup
 from forge.settings import Settings
-from forge.testing import APP_URL, CALLBACK_PATH
+from forge.testing import APP_URL, CALLBACK_PATH, classic_task
 
 URL = os.environ.get("UNICON_LIVE_FORGE_URL")
 ADMIN_TOKEN = os.environ.get("UNICON_LIVE_FORGE_ADMIN_TOKEN")
 FORGE_PUBLIC_URL = os.environ.get("UNICON_LIVE_FORGE_PUBLIC_URL")
-CI_URL = os.environ.get("UNICON_LIVE_CI_URL")
-CI_PUBLIC_URL = os.environ.get("UNICON_LIVE_CI_PUBLIC_URL")
-CI_ADMIN_TOKEN = os.environ.get("UNICON_LIVE_CI_ADMIN_TOKEN")
-HAS_CI = bool(FORGE_PUBLIC_URL and CI_URL and CI_PUBLIC_URL and CI_ADMIN_TOKEN)
 PASSWORD = "live-password-123"
 
 LIVE = [
     pytest.mark.live,
     pytest.mark.skipif(not URL or not ADMIN_TOKEN, reason="no live forge configured"),
 ]
-needs_ci = pytest.mark.skipif(not HAS_CI, reason="no live CI configured")
 
 
 @pytest.fixture(scope="module")
@@ -72,34 +70,14 @@ def forge_config(admin: httpx.Client) -> ForgejoConfig:
     )
 
 
-def woodpecker_config() -> WoodpeckerConfig:
-    return WoodpeckerConfig(
-        url=CI_URL or "http://unused",
-        public_url=CI_PUBLIC_URL or "http://unused",
-        admin_token=CI_ADMIN_TOKEN or "unused",
-    )
-
-
 def platform_account(admin: httpx.Client) -> str:
     return str(admin.get("/api/v1/user").json()["login"])
 
 
 @pytest.fixture
-def ci() -> Iterator[httpx.Client]:
-    """The CI's administrator's own client."""
-    assert CI_URL and CI_ADMIN_TOKEN
-    with httpx.Client(
-        base_url=CI_URL.rstrip("/"),
-        headers={"Authorization": f"Bearer {CI_ADMIN_TOKEN}"},
-        timeout=30,
-    ) as client:
-        yield client
-
-
-@pytest.fixture
 async def live_setup(migrated_database_url: str, admin: httpx.Client) -> AsyncIterator[Setup]:
-    """A setup over the live forge and CI and the test Postgres, with the
-    platform reached at the backend's name inside the deployment.
+    """A setup over the live forge, the fake CI and the test Postgres, with
+    the platform reached at the backend's name inside the deployment.
     """
     settings = Settings.for_tests(
         database_url=migrated_database_url,
@@ -120,13 +98,12 @@ async def live_setup(migrated_database_url: str, admin: httpx.Client) -> AsyncIt
 
 
 def live_forge(config: ForgejoConfig, objects: ObjectStore | None = None) -> JoinedForge:
-    """The live forge and CI joined as the runtime joins them, with no
-    object store or mail server unless `objects` is one.
+    """The live forge joined with the fake CI as the runtime joins its
+    parts, with no object store or mail server unless `objects` is one.
     """
-    git = ForgejoForge(config)
     return JoinedForge(
-        git=git,
-        ci=WoodpeckerCi(woodpecker_config(), git.ci_host),
+        git=ForgejoForge(config),
+        ci=FakeCi(FakeWorld()),
         objects=objects if objects is not None else NoStore(),
         mail=NoMail(),
     )
@@ -141,14 +118,24 @@ async def forge(admin: httpx.Client) -> AsyncIterator[ForgejoForge]:
         await built.aclose()
 
 
-@pytest.fixture
-async def woodpecker(forge: ForgejoForge) -> AsyncIterator[WoodpeckerCi]:
-    """The live CI, paired with the live forge."""
-    built = WoodpeckerCi(woodpecker_config(), forge.ci_host)
-    try:
-        yield built
-    finally:
-        await built.aclose()
+def starter_files(title: str) -> dict[str, bytes]:
+    """A starter task's files, forge's built from its request as a draft."""
+    request, files = classic_task(title)
+    built = build_task(request, TaskFacts())
+    return {**files, **{path: content for path, content in built.items() if content is not None}}
+
+
+def git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
+    """`git` with no stored credentials and no prompt for one."""
+    return subprocess.run(
+        ["git", "-c", "credential.helper=", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        check=False,
+    )
 
 
 def make_user(admin: httpx.Client, username: str) -> dict[str, Any]:

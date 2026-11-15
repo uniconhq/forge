@@ -1,29 +1,51 @@
 import uuid
 from collections.abc import Mapping
 
+from forge.domain.ci_files.task_file import TaskFacts
 from forge.domain.content import Edit
-from forge.domain.definitions import PUBLIC_FOLDER, STATEMENT_FILE
+from forge.domain.definitions import (
+    PUBLIC_FOLDER,
+    STATEMENT_FILE,
+    TASK_FILE,
+    TaskDefinition,
+    request_shape_problems,
+)
 from forge.domain.environment import Environment, EnvironmentLock
-from forge.domain.environment_plan import languages_of
 from forge.domain.errors import Conflict, Rejected
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId, VersionId
 from forge.domain.publication_record import Check, Publication, write_note
 from forge.domain.regrades import RegradeCause
 from forge.domain.roles import Role, contest_id_of, holds, task_scope
-from forge.domain.run_plan import RELEASE_MOVED, pin_moved, run_plan_changes, steps_run_again
+from forge.domain.run_plan import (
+    RELEASE_MOVED,
+    Snapshot,
+    pin_moved,
+    run_plan_changes,
+    scores_only,
+    steps_run_again,
+)
+from forge.domain.run_plan.environment_plan import languages_of
 from forge.domain.run_task import self_reported_question
 from forge.domain.save_effect import ReadChanges
-from forge.domain.yaml_models import Problem
+from forge.domain.workflow_definition import typed_code
+from forge.domain.yaml_models import InvalidDefinition, Problem, unknown_keys
 from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import Context
-from forge.services import entrant_view, entries, gradings, pipelines, places, timelines
+from forge.services import entrant_view, entries, gradings, pipelines, places, task_files, timelines
 from forge.services.access import Organiser, require
+from forge.services.planning import Checked
 from forge.services.task_save import preparing, sources
 from forge.services.task_save.checking import _ask, _checked_first, check
-from forge.services.task_save.effect import _differing, _programs_again, _report, _save_effect
-from forge.services.task_save.environments import anticipated, at, matching
+from forge.services.task_save.effect import (
+    _differing,
+    _programs_again,
+    _report,
+    _save_effect,
+    _scored_again,
+)
+from forge.services.task_save.environments import anticipated, at
 from forge.services.task_save.guards import (
     _refuse_admin_only,
     _refuse_reserved,
@@ -33,15 +55,16 @@ from forge.services.task_save.listing import _resolve
 from forge.services.task_save.records import (
     LANDED_UNDER,
     PIN_ANSWER,
+    REQUEST_MOVED,
     SAVE_MESSAGE,
-    Checked,
     Draft,
     Preparing,
     Published,
+    RequestEdit,
 )
 from forge.services.task_save.sources import _published_snapshot, _saved_snapshot
 from forge.services.task_save.stored_facts import _hiding_digest, _marks_digest
-from forge.services.task_save.writing import _draft, _landed_under, _plan_files, _write
+from forge.services.task_save.writing import _built, _draft, _landed_under, _write
 
 log = get_logger(__name__)
 
@@ -55,14 +78,17 @@ async def save(
     task: TaskId,
     changes: Mapping[str, Edit],
     *,
+    request: RequestEdit | None = None,
     confirm: bool = False,
     asked: str | None = None,
     keep_as_draft: bool = False,
     message: str | None = None,
 ) -> Published | Draft | Preparing:
     """Save the task's files, each path with its new content, or none to
-    remove it, and the token it was read with, and publish the result when
-    it is valid. Needs the manager role at the task. `keep_as_draft` writes
+    remove it, and the token it was read with, with the task `request` when
+    it changes, and publish the result when it is valid; forge's files,
+    built from the request, are written in the same change, a draft's too.
+    Needs the manager role at the task. `keep_as_draft` writes
     the files and publishes nothing, on any save; otherwise `confirm`
     publishes anything new while its contest runs (#449). `asked` is the
     question's own `asked`: a confirmation of a question asked about another
@@ -76,27 +102,42 @@ async def save(
     _refuse_untokened_removals(changes)
     await preparing.replace(ctx, task)
     as_ = organiser.identity
+    if request is not None:
+        unknown = unknown_keys(request.request, TaskDefinition)
+        if unknown:
+            raise InvalidDefinition(TASK_FILE, unknown)
+        typed = typed_code(request.request, references=False)
+        if typed:
+            raise InvalidDefinition(TASK_FILE, typed)
+        shaped = request_shape_problems(request.request)
+        if shaped:
+            raise InvalidDefinition(TASK_FILE, shaped)
     written = await _resolve(ctx, organiser, task, changes)
     head = await ctx.forge.content.list_files(as_, task)
+    at_head = await task_files.read_at(ctx, task, head.version)
+    held = at_head.request
+    if request is not None and request.token != task_files.request_token(head):
+        raise Conflict(REQUEST_MOVED)
+    settings = dict(request.request) if request is not None else held
     if not holds(organiser.grants, scope, Role.ADMIN):
-        await _refuse_admin_only(ctx, organiser, task, head, written)
+        await _refuse_admin_only(ctx, organiser, task, head, written, held, settings)
     said = message or SAVE_MESSAGE
 
     await timelines.hold_rules(ctx, contest_id_of(scope))
     await timelines.hold_task(ctx, task)
-    checked = await check(ctx, as_, task, head, written)
+    checked = await check(ctx, as_, task, head, written, settings)
+    # A draft keeps the lock its head was prepared with.
+    facts = checked.facts or TaskFacts(lock=at_head.lock)
+    written = {**written, **await _built(ctx, task, head, settings, facts)}
     if checked.errors:
-        version = await _write(ctx, organiser, task, head, written, {}, said)
+        version = await _write(ctx, organiser, task, head, written, said)
         return _draft(organiser, task, version, checked.errors, ())
-    assert checked.definition is not None
+    assert checked.definition is not None and checked.facts is not None
     assert checked.run_plan is not None and checked.run_task is not None
     environment = (checked.definition.environment or Environment()).covering(
         languages_of(checked.run_plan, checked.run_task.entrant)
     )
-    needs_preparation = (
-        bool(environment.requirements())
-        and await matching(ctx, as_, task, head, written, environment) is None
-    )
+    needs_preparation = bool(environment.requirements()) and checked.facts.lock is None
 
     # A publication still checked, or refused, is not the task's,
     # so a save says what it changes against the one entrants are graded on.
@@ -105,17 +146,17 @@ async def save(
     live = await entrant_view.live(ctx, task, made)
     latest = live[-1] if live else None
     newest = made[-1] if made else None
-    previous = await at(ctx, PLATFORM, task, latest.version) if latest is not None else None
+    previous = await at(ctx, task, latest.version) if latest is not None else None
     changed: tuple[str, ...] = ()
     rerun: tuple[str, ...] = ()
+    scores = False
     pinned = False
     read = ReadChanges()
     anew = True
     if latest is not None:
         before, published_files = await _published_snapshot(ctx, as_, task, latest)
         differ = await _differing(ctx, as_, task, head, written, published_files)
-        # What the plan changes is said from its plan and runs file, which
-        # say whether anything moved.
+        # What the plan changes is said from the two plans.
         after = await _saved_snapshot(ctx, as_, task, head, written, checked, published_files)
         if needs_preparation:
             assert environment is not None and checked.run_task is not None
@@ -127,16 +168,15 @@ async def save(
             # at a release takes it as it then stands, so nothing grades
             # again for it (stage 5 section 6 item 44).
             changed = tuple(each for each in changed if each != RELEASE_MOVED)
+        scores = await _scores_only(ctx, task, latest, before, after, changed)
         rerun = steps_run_again(before, after)
         read = ReadChanges(
             statement=STATEMENT_FILE in differ,
             public=any(path.startswith(PUBLIC_FOLDER) for path in differ),
         )
-        anew = bool(differ) or any(
-            before.plans.get(path) != content for path, content in checked.plan_files().items()
-        )
+        anew = bool(differ)
     if keep_as_draft:
-        version = await _write(ctx, organiser, task, head, written, {}, said)
+        version = await _write(ctx, organiser, task, head, written, said)
         return _draft(organiser, task, version, (), changed)
     basis = f"{head.version}:{latest.id if latest is not None else ''}"
     # What the organiser confirmed is the latest publication's, taken over
@@ -168,6 +208,7 @@ async def save(
             question,
             changed,
             rerun,
+            scores,
             read,
             expected,
             anew=anew,
@@ -176,7 +217,7 @@ async def save(
 
     if needs_preparation:
         assert environment is not None
-        version = await _write(ctx, organiser, task, head, written, {}, said)
+        version = await _write(ctx, organiser, task, head, written, said)
         if await _landed_under(ctx, as_, task, head, version, written):
             return _draft(organiser, task, version, (Problem(path=(), message=LANDED_UNDER),), ())
 
@@ -192,7 +233,7 @@ async def save(
             now_live = await entrant_view.live(later, task)
             if (now_live[-1].id if now_live else None) != (latest.id if latest else None):
                 raise Conflict(CHANGED_WHILE_PREPARING)
-            final = await check(later, PLATFORM, task, listing, {})
+            final = await check(later, PLATFORM, task, listing, {}, settings, lock=lock)
             if final.errors:
                 raise Rejected(
                     "The prepared task could not be published: "
@@ -205,21 +246,24 @@ async def save(
                 )
             final_changed: tuple[str, ...] = ()
             final_rerun: tuple[str, ...] = ()
+            final_scores = False
             if latest is not None:
                 actual = await _saved_snapshot(
                     later, PLATFORM, task, listing, {}, final, published_files
                 )
                 final_changed = run_plan_changes(before, actual)
-                final_rerun = steps_run_again(before, actual)
                 if RELEASE_MOVED in final_changed and not await entrant_view.results_released(
                     later, task
                 ):
                     final_changed = tuple(each for each in final_changed if each != RELEASE_MOVED)
-            plans = await _plan_files(later, PLATFORM, task, listing, final)
-            published_at = await _write(
-                later, organiser, task, listing, {}, plans, "Prepare task plan"
-            )
-            if await _landed_under(later, PLATFORM, task, listing, published_at, set(plans)):
+                final_scores = await _scores_only(
+                    later, task, latest, before, actual, final_changed
+                )
+                final_rerun = steps_run_again(before, actual)
+            assert final.facts is not None
+            built = await _built(later, task, listing, settings, final.facts)
+            published_at = await _write(later, organiser, task, listing, built, "Prepare task plan")
+            if await _landed_under(later, PLATFORM, task, listing, published_at, set(built)):
                 raise Rejected(CHANGED_WHILE_PREPARING)
             return await _publish(
                 later,
@@ -231,6 +275,7 @@ async def save(
                 newest,
                 final_changed,
                 final_rerun,
+                final_scores,
                 read,
             )
 
@@ -238,13 +283,11 @@ async def save(
             ctx, organiser, task, version, environment, publish, previous=previous
         )
 
-    plans = await _plan_files(ctx, as_, task, head, checked)
-    version = await _write(ctx, organiser, task, head, written, plans, said)
-    touched = {*written, *plans}
-    if version != head.version and await _landed_under(ctx, as_, task, head, version, touched):
+    version = await _write(ctx, organiser, task, head, written, said)
+    if version != head.version and await _landed_under(ctx, as_, task, head, version, written):
         return _draft(organiser, task, version, (Problem(path=(), message=LANDED_UNDER),), ())
     return await _publish(
-        ctx, organiser, task, checked, version, latest, newest, changed, rerun, read
+        ctx, organiser, task, checked, version, latest, newest, changed, rerun, scores, read
     )
 
 
@@ -258,6 +301,7 @@ async def _publish(
     newest: Publication | None,
     changed: tuple[str, ...],
     rerun: tuple[str, ...],
+    scores: bool,
     read: ReadChanges,
 ) -> Published:
     assert checked.definition is not None
@@ -267,7 +311,7 @@ async def _publish(
         # before its regrade left the publication live and its submissions
         # graded as before: a save of the same files grades them again.
         # A task checked first is graded again when its check passes.
-        regraded = 0
+        regraded = rescored = 0
         started: uuid.UUID | None = None
         if (
             newest.grading_changed
@@ -281,10 +325,12 @@ async def _publish(
                 cause=RegradeCause.SAVE,
                 by=organiser.user.id,
                 limit=checked.definition.submissions.max,
+                scores=newest.scores_only,
             )
-            regraded, started = regrading.queued, regrading.regrade
+            regraded, rescored = regrading.queued, regrading.rescored
+            started = regrading.regrade
         effect = await _save_effect(
-            ctx, task, checked.definition, latest, (), regraded, ReadChanges()
+            ctx, task, checked.definition, latest, (), regraded, ReadChanges(), rescores=rescored
         )
         again = (
             await pipelines.check_again(ctx, task, newest.id, checked.run_plan, organiser.user.id)
@@ -298,13 +344,18 @@ async def _publish(
             newest.changes,
             notes,
             regraded,
+            rescored,
             effect,
             again,
             started,
         )
     notes = (*notes, *await _report(ctx, task, checked.definition, checked))
     note = write_note(
-        bool(changed), changed, checked.workflows, checked_first=_checked_first(checked)
+        bool(changed),
+        changed,
+        checked.workflows,
+        checked_first=_checked_first(checked),
+        scores_only=scores,
     )
     # A publication checked first is held back by its note until a save row
     # passes, so a save that fails once it is made leaves it unchecked, never
@@ -325,7 +376,7 @@ async def _publish(
             ctx, task, publication, checked.run_plan, organiser.user.id
         )
         checking = "checking" if saving is not None else None
-    regraded = 0
+    regraded = rescored = 0
     started = None
     if _regrades(changed, checked):
         regrading = await gradings.regrade(
@@ -335,23 +386,28 @@ async def _publish(
             cause=RegradeCause.SAVE,
             by=organiser.user.id,
             limit=checked.definition.submissions.max,
+            scores=scores,
         )
-        regraded, started = regrading.queued, regrading.regrade
+        regraded, rescored = regrading.queued, regrading.rescored
+        started = regrading.regrade
+    counting = regraded, rescored
     if changed and _checked_first(checked):
         # Graded again once the save row passes: counted as the take-over
         # will choose them.
-        counting = await gradings.to_regrade(ctx, task, limit=checked.definition.submissions.max)
-    else:
-        counting = regraded
+        counting = await gradings.to_regrade(
+            ctx, task, limit=checked.definition.submissions.max, scores=scores
+        )
     effect = await _save_effect(
         ctx,
         task,
         checked.definition,
         latest,
         changed,
-        counting,
+        counting[0],
         read,
+        rescores=counting[1],
         steps=rerun,
+        scored_steps=_scored_again(checked) if scores else (),
         checked_first=_checked_first(checked),
         programs=_programs_again(checked, rerun),
     )
@@ -367,11 +423,38 @@ async def _publish(
         version=version,
         grading_changed=bool(changed),
         regraded=regraded,
+        rescored=rescored,
         user_id=organiser.user.id,
     )
     return Published(
-        publication, number, bool(changed), changed, notes, regraded, effect, checking, started
+        publication,
+        number,
+        bool(changed),
+        changed,
+        notes,
+        regraded,
+        rescored,
+        effect,
+        checking,
+        started,
     )
+
+
+async def _scores_only(
+    ctx: Context,
+    task: TaskId,
+    live: Publication,
+    before: Snapshot,
+    after: Snapshot,
+    changed: tuple[str, ...],
+) -> bool:
+    """Whether the save scores submissions again instead of grading them:
+    all it changes against the live publication is the values' programs,
+    and that publication's own regrade is not still owed, so every
+    submission it would score is graded as the live one grades."""
+    if not scores_only(before, after, changed):
+        return False
+    return not (live.grading_changed and await gradings.behind(ctx, task, live.id))
 
 
 def _regrades(changed: tuple[str, ...], checked: Checked) -> bool:

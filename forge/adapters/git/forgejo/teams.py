@@ -9,9 +9,9 @@ No organiser's team is a repository admin at the forge. A repository admin
 may edit and delete the repository's protected tags and branches (measured
 on Forgejo 15.0.8), which would let them make a publication or rewrite
 history, so the admin and manager roles are both `write` there and the
-platform holds the difference between them. Only the org account's team is
-an admin, because the CI accepts nothing less from whoever activates a
-repository. A team found with any other permission is put back.
+platform holds the difference between them. Only the org account's team,
+whose account dispatches the gradings, is an admin. A team found with any
+other permission is put back.
 
 `write` is not what lets an organiser change a contest's or a task's files:
 the platform alone writes those (#443). A team's one permission covers
@@ -19,15 +19,16 @@ every repository it reaches, a contest's and its tasks', and at the org
 every repository there, workflows included, so it cannot be `read` on a
 task alone; and the teams need `write` at a task for its uploads, which go
 straight to its large-file store as the organiser, and for its threads,
-which are issues. So the teams stay `write`, and a contest's and a task's
-default branch refuses every push and merge but the platform's account's,
-repository admins included (`Repos.protect_branch`, `platform_only`).
+which are issues. So the teams stay `write`, and a contest's default branch
+and a task's every branch and tag refuse every push and merge but the
+platform's account's, repository admins included (`ForgejoContent.secure`).
 """
 
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from forge.adapters.git.forgejo.http import Http, json_of, segment
+from forge.adapters.forgejo_http import Http
+from forge.adapters.http import json_of, segment
 from forge.domain.errors import NotFound
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.roles import Role, Scope, ScopeKind

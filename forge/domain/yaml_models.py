@@ -17,7 +17,7 @@ the field the path names.
 import io
 import math
 import re
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
@@ -32,7 +32,7 @@ from ruamel.yaml.error import YAMLError as YAMLError
 from ruamel.yaml.events import AliasEvent
 from ruamel.yaml.nodes import ScalarNode
 from ruamel.yaml.representer import SafeRepresenter
-from ruamel.yaml.resolver import BaseResolver
+from ruamel.yaml.resolver import BaseResolver, implicit_resolvers
 
 from forge.domain.errors import InvalidName, ServiceError
 from forge.domain.names import validate_name
@@ -88,7 +88,6 @@ class InvalidDefinition(ServiceError):
 _SETTINGS_WORDS = {
     "contest.yaml": "the contest's settings",
     "task.yaml": "the task's settings",
-    "workflow.yaml": "the workflow",
     "primitive.yaml": "the primitive's settings",
     "test.yaml": "the test's values",
 }
@@ -234,24 +233,27 @@ def load_yaml(text: bytes | str) -> object:
 
 
 class _ExactRepresenter(SafeRepresenter):
-    """The safe representer, writing a `Decimal` as the digits it holds,
-    and a part given twice out in full each time, since the reader
-    refuses an alias."""
+    """The safe representer, writing a `Decimal` as the digits it holds, a
+    text enum as its text, a tuple as a list, and a part given twice out in
+    full each time, since the reader refuses an alias."""
 
     def ignore_aliases(self, data: Any) -> bool:
         return True
 
     def represent_decimal(self, data: Decimal) -> ScalarNode:
-        """Its digits, under the int tag when they are a whole number with
-        no point, so they are written bare rather than tagged.
+        """Its digits with no exponent, which YAML 1.1 would read as text,
+        under the int tag when they are a whole number with no point, so
+        they are written bare rather than tagged.
         """
-        text = str(data)
+        text = format(data, "f")
         whole = re.fullmatch(r"-?[0-9]+", text) is not None
         node: ScalarNode = self.represent_scalar(TAG + ("int" if whole else "float"), text)
         return node
 
 
 _ExactRepresenter.add_representer(Decimal, _ExactRepresenter.represent_decimal)
+_ExactRepresenter.add_multi_representer(str, lambda self, data: self.represent_str(str(data)))
+_ExactRepresenter.add_representer(tuple, _ExactRepresenter.represent_list)
 
 
 def one_line(value: object, *, double_quoted: bool = False) -> str:
@@ -269,6 +271,37 @@ def one_line(value: object, *, double_quoted: bool = False) -> str:
     written = io.StringIO()
     writer.dump(value, written)
     return written.getvalue().removesuffix("\n").removesuffix("\n...").strip()
+
+
+class _QuotingResolver(CoreResolver):
+    """The core schema, then every other reading YAML 1.1 or 1.2 gives a
+    plain scalar, so the writer quotes a text any reader would take for
+    something else, such as `yes` or `2026-11-14`."""
+
+    yaml_implicit_resolvers: dict[Any, list[tuple[str, Any]]] = {  # noqa: RUF012
+        char: list(each) for char, each in CoreResolver.yaml_implicit_resolvers.items()
+    }
+
+
+for _versions, _tag, _regexp, _first in implicit_resolvers:
+    for _char in _first:
+        _QuotingResolver.yaml_implicit_resolvers.setdefault(_char, []).append((_tag, _regexp))
+
+
+def dump_yaml(document: Mapping[str, Any]) -> bytes:
+    """`document` as a YAML file in block style, read back by `load_yaml` as
+    the same values: a mapping keeps its order, a `Decimal` its digits, and
+    a text outside printable ASCII is written escaped and quoted."""
+    writer = YAML(typ="safe", pure=True)
+    writer.Resolver = _QuotingResolver
+    writer.Representer = _ExactRepresenter
+    writer.default_flow_style = False
+    writer.allow_unicode = False
+    writer.width = 1 << 30
+    writer.sort_base_mapping_type_on_output = False  # type: ignore[assignment]
+    written = io.StringIO()
+    writer.dump(dict(document), written)
+    return written.getvalue().encode()
 
 
 def load_mapping(what: str, text: bytes | str) -> dict[str, Any]:
@@ -336,6 +369,22 @@ class Retired:
     when: Callable[[object], bool] | None = None
 
 
+UNKNOWN_SETTING = "Unicon does not know this setting. Check its spelling, or remove it."
+
+
+def unknown_keys(
+    document: Mapping[str, Any], model: type[BaseModel], retired: Sequence[Retired] = ()
+) -> list[Problem]:
+    """A problem at each top-level key of `document` that `model` has not,
+    saying what replaced it when `retired` names it."""
+    said = dict(retired_problems(dict(document), retired))
+    return [
+        Problem(path=(key,), message=said.get((key,), UNKNOWN_SETTING))
+        for key in document
+        if key not in model.model_fields
+    ]
+
+
 def retired_problems(document: object, rules: Sequence[Retired]) -> list[tuple[Path, str]]:
     """Every place in `document` a rule of `rules` names, with its sentence."""
     found: list[tuple[Path, str]] = []
@@ -399,6 +448,43 @@ def _under(path: Path, top: Path) -> bool:
     return path[: len(top)] == top
 
 
+SHAPES = frozenset(
+    {
+        "extra_forbidden",
+        "string_type",
+        "int_type",
+        "float_type",
+        "bool_type",
+        "list_type",
+        "tuple_type",
+        "dict_type",
+        "model_type",
+        "model_attributes_type",
+    }
+)
+"""pydantic's errors for a key the format has not, or a value of another
+kind than its place takes: text, a number, true or false, a list or a
+mapping."""
+
+
+def shape_problems(document: object, model: type[BaseModel], at: Path = ()) -> list[Problem]:
+    """A problem at each place under `at` where `document` holds a key
+    `model` has not or a value of another kind than it takes there. A value
+    left out or written empty, or of the right kind but wrong, is not one."""
+    try:
+        model.model_validate(document)
+    except ValidationError as error:
+        return [
+            Problem(
+                path=(*at, *(part for part in detail["loc"] if part != "[key]")),
+                message=_message(detail),
+            )
+            for detail in error.errors()
+            if detail["type"] in SHAPES and detail.get("input") is not None
+        ]
+    return []
+
+
 def problems_of(error: ValidationError) -> list[Problem]:
     """Every problem pydantic found, each at its YAML path. A list that is
     too short only because some of its entries failed is not reported
@@ -435,7 +521,7 @@ def _message(detail: ErrorDetails) -> str:
         case "missing":
             return "This is required."
         case "extra_forbidden":
-            return "Unicon does not know this setting. Check its spelling, or remove it."
+            return UNKNOWN_SETTING
         case "string_type":
             return "This must be text."
         case "int_type" | "int_from_float" | "int_parsing":

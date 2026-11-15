@@ -35,6 +35,7 @@ DIGEST = "sha256:" + "a" * 64
 BASE = f"""\
 schema_version: 6
 image: ghcr.io/uniconhq/primitive-probe@{DIGEST}
+command: [run]
 limits: {{time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}}
 """
 OUTCOME = "outputs:\n  outcome: outcome\n"
@@ -74,7 +75,7 @@ def test_the_seeded_primitive_parses() -> None:
     assert one.limits is not None and one.limits.as_mapping() == {
         "time_ms": 2000,
         "cpu_ms": 2000,
-        "memory_mb": 1648,
+        "memory_mb": 1728,
         "pids": 160,
         "output_mb": 64,
         "gpus": 0,
@@ -427,6 +428,11 @@ def test_the_six_limits_are_all_given(limits: str, path: str) -> None:
     assert [path_text(problem["path"]) for problem in refused(text + OUTCOME)] == [path]
 
 
+def test_a_primitive_names_its_command() -> None:
+    problems = refused(BASE.replace("command: [run]\n", "") + OUTCOME)
+    assert [path_text(problem["path"]) for problem in problems] == ["command"]
+
+
 def test_an_image_is_named_by_its_digest() -> None:
     local = BASE.replace("ghcr.io/uniconhq", "localhost:5000")
     assert parse_primitive(local + OUTCOME).image.startswith("localhost:5000/")
@@ -547,10 +553,10 @@ def test_each_contract_6_primitive_keeps_the_contract(name: str) -> None:
 
 def test_every_primitive_deploy_pins_reads_as_it_did() -> None:
     """Each version `images.json` pins, from its release. One that says
-    `schema_version: 6` parses. An older declaration, with `name` and
-    `version` lines and no schema version, is refused as before. A retired
-    version is refused by name before its declaration is read, so it is
-    not read here.
+    `schema_version: 6` parses when it names its command, and is refused
+    without one. An older declaration, with `name` and `version` lines and
+    no schema version, is refused as before. A retired version is refused by
+    name before its declaration is read, so it is not read here.
     """
     for name, versions in pins().items():
         for version, pin in versions.items():
@@ -558,8 +564,11 @@ def test_every_primitive_deploy_pins_reads_as_it_did() -> None:
                 continue
             text = released(f"primitive-{name}", pin["source"]["tag"], "primitive.yaml")
             with_image = f"image: {pin['image']}\n" + text
-            if "schema_version:" in text:
+            if "command:" in text:
                 assert parse_primitive(with_image).schema_version == 6
+                continue
+            if "schema_version:" in text:
+                assert "command" in {path_text(problem["path"]) for problem in refused(with_image)}
                 continue
             assert version == "v1"
             assert {"name", "version"} <= {
@@ -925,6 +934,7 @@ _LIMITS = "{time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}
 FORMS = f"""\
 schema_version: 6
 image: ghcr.io/uniconhq/primitive-probe@{DIGEST}
+command: [run]
 forms:
   one:
     description: Runs one program.
@@ -1038,6 +1048,7 @@ def test_for_step_refuses_inputs_that_fit_no_form_or_more_than_one() -> None:
     both = PrimitiveDeclaration.model_construct(
         schema_version=6,
         image=declared.image,
+        command=declared.command,
         forms={
             "one": PrimitiveForm.model_construct(
                 limits=declared.forms["one"].limits,

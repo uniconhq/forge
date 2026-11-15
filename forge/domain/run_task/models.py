@@ -2,7 +2,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from forge.domain import exact_json
 from forge.domain.blocks.catalogue import ALL, EXEC, FIRST_NOT_PASSED
 from forge.domain.blocks.check import ValuesCheck
 from forge.domain.blocks.numbers import Better
@@ -10,16 +9,10 @@ from forge.domain.checks import TaskCheck
 from forge.domain.definitions import AFTER_RELEASE, ALWAYS, Form, ShowTimes
 from forge.domain.primitives import Port
 from forge.domain.program_manifest import PROGRAM_FILE
-from forge.domain.run_task.records import RUNS_PATH, Part
+from forge.domain.run_task.records import Part
 from forge.domain.run_task.show_rules import canonical, listed, picks, results, shown_when
 from forge.domain.run_task.task_helpers import (
-    _flag,
-    _key_read,
-    _parts,
-    _run_id,
-    _text,
     _value_words,
-    key_json,
 )
 from forge.domain.types import Type
 from forge.domain.yaml_models import Problem, joined
@@ -64,8 +57,8 @@ class EntrantInput:
 
 @dataclass(frozen=True, slots=True)
 class RunsFile:
-    """`plans/runs.json`: the id of every key the task has had, its runs as
-    the version saved them, its entrant inputs' types and parts, the
+    """What a version's check found of its runs, which the next save reads
+    back: its runs, its entrant inputs' types and parts, the
     columns self-reported with the entrant inputs that make them so, the
     values that read a self-reported column, directly or through others,
     as the save checked them (`RunTask.self_reported_values`), which a
@@ -74,75 +67,15 @@ class RunsFile:
     reads (`RunTask.runs_read`), which a later save may not shrink once
     shown (SIMPLER-CORE.md 16); and of those values, the ones `show`
     lists, which a save that shows another asks about
-    (`self_reported_question`). A file written before `reads` was kept
-    reads as none, and one written before `self_reported_shown` was as
-    showing none.
+    (`self_reported_question`).
     """
 
-    ids: Mapping[str, str]
     runs: tuple[Run, ...]
     entrant: Mapping[str, tuple[Type, int | None]]
     self_reported: Mapping[str, frozenset[str]]
     self_reported_values: frozenset[str] = frozenset()
     reads: Mapping[str, frozenset[str]] = field(default_factory=dict)
     self_reported_shown: frozenset[str] = frozenset()
-
-    def to_bytes(self) -> bytes:
-        document = {
-            "ids": dict(sorted(self.ids.items())),
-            "runs": [
-                {"id": run.id, "key": key_json(run.key), "early": run.early} for run in self.runs
-            ],
-            "entrant": {
-                name: {"type": kind.value, "parts": parts}
-                for name, (kind, parts) in sorted(self.entrant.items())
-            },
-            "self_reported": {
-                name: sorted(inputs) for name, inputs in sorted(self.self_reported.items())
-            },
-            "self_reported_values": sorted(self.self_reported_values),
-            "reads": {name: sorted(runs) for name, runs in sorted(self.reads.items())},
-            "self_reported_shown": sorted(self.self_reported_shown),
-        }
-        return (exact_json.dumps(document, indent=2, sort_keys=True) + "\n").encode()
-
-    @classmethod
-    def from_bytes(cls, content: bytes) -> RunsFile:
-        """The file in `content`; `ValueError` for one that does not read,
-        or whose ids are not each a run id (`RUN_ID`) given to one key, run
-        ids listed twice, or an entrant input's type or parts that no save
-        writes.
-        """
-        try:
-            document = exact_json.loads(content)
-            found = cls(
-                {str(key): _run_id(value) for key, value in document["ids"].items()},
-                tuple(
-                    Run(_run_id(run["id"]), _key_read(run["key"]), _flag(run["early"]))
-                    for run in document["runs"]
-                ),
-                {
-                    str(name): (Type(each["type"]), _parts(each["parts"]))
-                    for name, each in document["entrant"].items()
-                },
-                {
-                    str(name): frozenset(_text(each) for each in inputs)
-                    for name, inputs in document["self_reported"].items()
-                },
-                frozenset(_text(each) for each in document.get("self_reported_values", ())),
-                {
-                    str(name): frozenset(_run_id(each) for each in runs)
-                    for name, runs in document.get("reads", {}).items()
-                },
-                frozenset(_text(each) for each in document.get("self_reported_shown", ())),
-            )
-        except (KeyError, TypeError, AttributeError, ValueError) as error:
-            raise ValueError(f"{RUNS_PATH} does not read: {error}") from None
-        if len(set(found.ids.values())) != len(found.ids):
-            raise ValueError(f"{RUNS_PATH} does not read: two keys have one id")
-        if len({run.id for run in found.runs}) != len(found.runs):
-            raise ValueError(f"{RUNS_PATH} does not read: a run is listed twice")
-        return found
 
 
 @dataclass(frozen=True, slots=True)
@@ -290,7 +223,6 @@ class RunTask:
     def runs_file(self) -> RunsFile:
         early = self.early()
         return RunsFile(
-            self.ids,
             tuple(Run(run.id, run.key, run.id in early) for run in self.runs),
             {name: (each.type, each.parts) for name, each in self.entrant.items()},
             self.self_reported,

@@ -5,24 +5,16 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Literal
 
-from forge.domain.plan_basics import PLANS_FOLDER
 from forge.domain.primitives import Port
 from forge.domain.types import SCALARS, VALUE_TYPES, Type
 from forge.domain.workflow_definition import (
+    REFERENCE_ALONE,
     BadReference,
     Reference,
     RunWorkflow,
-    references,
     whole_reference,
 )
 from forge.domain.yaml_models import Problem, exact_number, is_number
-
-
-def is_reserved(path: str) -> bool:
-    """Whether a path is inside the plans folder, which only the compiler
-    writes.
-    """
-    return path == PLANS_FOLDER.rstrip("/") or path.startswith(PLANS_FOLDER)
 
 
 def natural(text: str) -> tuple[tuple[int, int, str], ...]:
@@ -53,10 +45,6 @@ def scalar_to_text(value: object) -> str:
     return str(value)
 
 
-def escaped(text: str) -> str:
-    return text.replace("{", "{{").replace("}", "}}")
-
-
 @dataclass(frozen=True, slots=True)
 class Kind:
     """What a value is, to check it against the port it is given to: its
@@ -65,7 +53,7 @@ class Kind:
 
     type: Type
     options: frozenset[str] | None = None
-    source: Literal["literal", "input", "step", "text", "workflow"] = "literal"
+    source: Literal["literal", "input", "step", "workflow"] = "literal"
     optional: bool = False
 
 
@@ -93,12 +81,11 @@ class Refused(Exception):
     """
 
 
-def literal_or_references(
-    raw: object, *, flat: bool = False
-) -> Kind | tuple[Reference | None, list[Reference]]:
+def literal_or_reference(raw: object, *, flat: bool = False) -> Kind | Reference | None:
     """The kind of `raw` when it is true or false or a number; for text,
-    the reference it is whole, or else those written into it. `Refused`
-    for anything else, and for a `${{ }}` that is no reference.
+    the reference it is whole, none for plain text. `Refused` for anything
+    else, for a `${{ }}` that is no reference, and for text holding `${{`
+    that is not one whole reference (Decision 22).
     """
     if isinstance(raw, bool):
         return Kind(Type.BOOLEAN)
@@ -113,26 +100,11 @@ def literal_or_references(
         raise Refused("Give text, a number, true or false, or a ${{ }} reference.")
     try:
         whole = whole_reference(raw, flat=flat)
-        written = [found for _, found in references(raw, flat=flat)] if whole is None else []
     except BadReference as bad:
         raise Refused(str(bad)) from None
-    return whole, written
-
-
-def check_written(found: Reference, kind: Kind) -> None:
-    """Refuse `found`, of `kind`, written into text: only text, a number,
-    true or false or an enum, always given, may be.
-    """
-    if kind.type not in SCALARS:
-        raise Refused(
-            f"{found} is {type_in_words(kind.type)}, and only text, a number, true or false or an "
-            "enum can be written into text."
-        )
-    if kind.optional:
-        raise Refused(
-            f"{found} is optional, so it can be given only whole, to an optional port, not "
-            "written into text."
-        )
+    if whole is None and "${{" in raw:
+        raise Refused(REFERENCE_ALONE)
+    return whole
 
 
 def check_value_fits_port(kind: Kind, port: Port, raw: object) -> None:

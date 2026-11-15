@@ -9,30 +9,30 @@ from forge.domain.regrades import Compared
 
 NO_SUCH_GRADING = "There is no such grading."
 LIST_LIMIT = 500
-RUN_STATE_KEPT = timedelta(seconds=15)
-"""How long this process keeps the CI's answer about where one run is, so a
-contestant's page polling every two seconds asks the CI a few times a
-minute at most."""
 START_RETRY_WAIT = timedelta(minutes=1)
-"""How long a grading whose run could not be started waits before a read
-may start its retry by itself, so the one retry is not spent against a CI
-that refused a moment ago; still nothing runs on a timer."""
+"""How long a grading whose run could not be started waits before the sweep
+starts its retry by itself, so the one retry is not spent against a CI that
+refused a moment ago."""
+RETRY_CATCH_UP = timedelta(hours=1)
+"""How long ago a failed grading may have ended for the sweep to start its
+retry by itself, when that never started; older ones are left to staff."""
 
 NOTICED_KEPT = timedelta(seconds=30)
 """How long this process remembers that it started the retry of a failed
-grading, so a crowd of readers finding the failure together starts it once;
-a retry that never ran is started by the next read after this."""
+grading, so two sweeps finding the failure together start it once; a
+retry that never ran is started by the next sweep after this."""
 
 ACCOUNT_NOT_READY = "The org's grading account is not ready."
-DISPATCH_UNKNOWN = "The org's grading place could not be found at the CI."
 REFUSED = "The grading service refused the org's grading account."
 NO_RUN = "The grading service answered without starting the grading."
 NO_ANSWER = "The grading service did not answer."
+UNREAD_RUN = "The grading service refused to give the grading's run."
 PUBLICATION_GONE = "The publication it grades against is gone."
-
-CI_CONFIG_PATH = "/api/v1/ci/config"
-"""Where a CI that asks what a pipeline is asks it, under the platform's
-internal URL."""
+NO_SLOT = "No grading machine is large enough for the task's steps."
+WITHDRAWN = (
+    "A step of this task runs {image}, an image the platform has withdrawn. Its "
+    "gradings run again once the task is saved with a version that has a fixed image."
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +76,6 @@ class GradingRecord:
     dispatched_at: datetime | None
     started_at: datetime | None
     finished_at: datetime | None
-    deadline_at: datetime | None
     cancel_reason: str | None = None
     automatic: bool = False
     last_good: int | None = None
@@ -137,8 +136,9 @@ class Rejudged:
     how many it queued, how many unfinished attempts against an older
     publication it cancelled first, how many it left to finish against
     the current one, how many delayed submissions it ended over the limit,
-    their entrants having no room left under `submissions.max`, and the
-    regrade it is recorded as, none when it made no attempt.
+    their entrants having no room left under `submissions.max`, how many
+    it scored again instead of grading, and the regrade it is recorded as,
+    none when it made no attempt.
     """
 
     task: TaskId
@@ -147,4 +147,5 @@ class Rejudged:
     cancelled: int
     left_running: int
     over_limit: int = 0
+    rescored: int = 0
     regrade: uuid.UUID | None = None

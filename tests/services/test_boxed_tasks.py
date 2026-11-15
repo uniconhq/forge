@@ -1,46 +1,39 @@
 """A task whose workflow holds boxes (stage 6A.3): it saves and plans as the
 flat classic task does, but for step keys and pins; a box's steps split
 across the pipelines; taint and the time ceiling are counted on the flat
-list; a new inner version asks first; the door serves an inner file from
-its own pin; and a renamed inner workflow is refused.
+list; a new inner version asks first; and a renamed inner workflow is
+refused.
 """
 
-import hashlib
-import json
 from collections.abc import Mapping
 
 import pytest
 
 from forge.db.tables import Grading
+from forge.domain.ci_files.facts import Published as Read
+from forge.domain.ci_files.task_file import GRADE_PATH, SAVE_PATH
 from forge.domain.content import Edit
 from forge.domain.errors import ConfirmationRequired
 from forge.domain.grading import GradingStatus
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId, WorkflowId
-from forge.domain.plan_basics import PLAN_PATH, Snapshot
-from forge.domain.run_plan import RunPlan, steps_run_again
-from forge.domain.workflows import Visibility
-from forge.domain.yaml_models import path_text
+from forge.domain.run_plan import Snapshot, steps_run_again
+from forge.domain.yaml_models import load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import steps, task_save
+from forge.services import task_files, task_save
 from forge.services.task_save import Draft, Published
-from forge.testing import PLACEHOLDER_DIGEST, prepared
+from forge.testing import (
+    PLACEHOLDER_DIGEST,
+    head_request,
+    job_ports,
+    prepared,
+    save_task,
+    workflow_files,
+)
 from tests.conftest import sibling
 from tests.services.conftest import Acme, checked, make_task, write_contest
-from tests.services.test_run_task_saves import DRAFT, ISLANDS_DATA
-from tests.services.test_steps import (
-    Islands,
-    _batch,
-    _built,
-    _download,
-    _grading,
-    _job,
-    _mint,
-    _report,
-    _row,
-    _save_row,
-    _step,
-)
+from tests.services.test_run_read import Islands, _grading
+from tests.services.test_run_task_saves import DRAFT, ISLANDS_DATA, _plan
 from tests.services.test_workflow_boxes import JUDGE, OUTER, SOLVE
 from tests.test_run_task import ISLANDS
 
@@ -60,6 +53,7 @@ BANNER = OUTER.replace(
 ).replace("output: ${{ steps.solve.output }}", "output: ${{ steps.banner.output }}")
 LINK = (
     f"image: ghcr.io/uniconhq/primitive-link@{PLACEHOLDER_DIGEST}\n"
+    "command: [run]\n"
     "schema_version: 6\n"
     "limits: {time_ms: 10000, cpu_ms: 10000, memory_mb: 512, pids: 64, output_mb: 64, gpus: 0}\n"
     "inputs:\n"
@@ -174,7 +168,7 @@ scoring:
 
 
 def _diff() -> dict[str, bytes]:
-    top = sibling("deploy", "workflows/classic/v6")
+    top = sibling("deploy", "devseed/workflows/judgekit/classic/v1")
     return {
         "diff/diff.py": (top / "diff/diff.py").read_bytes(),
         "diff/program.yaml": (top / "diff/program.yaml").read_bytes(),
@@ -188,24 +182,10 @@ async def _public(
         PLATFORM,
         "bob",
         name,
-        {"workflow.yaml": text.encode(), **(extra or {})},
-        Visibility.PUBLIC,
+        workflow_files(text, **(extra or {})),
     )
     await acme.fake.workflows.create_workflow_version(PLATFORM, made, version)
     return made
-
-
-def _plan(acme: Acme, task: TaskId) -> RunPlan:
-    repo = acme.fake.state.repos[("acme", f"spring.{task.rsplit('/', 1)[1]}.task")]
-    return RunPlan.from_bytes(repo.files[PLAN_PATH])
-
-
-def _woodpecker(plan: RunPlan) -> dict[str, list[str]]:
-    """Each pipeline's Woodpecker steps by name, in the order they run."""
-    return {
-        kind: [plan.woodpecker_name(step.name) for step in steps]
-        for kind, steps in plan.pipelines.items()
-    }
 
 
 async def _publish(
@@ -219,9 +199,9 @@ async def _publish(
         **{path: Edit(content, None) for path, content in files.items()},
     }
     try:
-        found = await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        found = await save_task(setup, acme.ada, task, edits, confirm=True)
     except ConfirmationRequired as asked:
-        found = await task_save.save(
+        found = await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.extra["asked"]
         )
     found = await prepared(setup, acme.ada, task, found)
@@ -236,20 +216,18 @@ async def _classic(setup: Setup, acme: Acme, name: str = "boxed") -> tuple[TaskI
     return await _publish(setup, acme, name, TASK, ISLANDS_DATA)
 
 
+async def _published(setup: Setup, task: TaskId) -> Read:
+    async with setup.unit_of_work() as ctx:
+        latest = (await ctx.forge.workspaces.list_publications(task))[-1]
+        return await task_files.published_at(ctx, task, latest.version)
+
+
 async def test_a_boxed_classic_task_saves_and_plans_as_the_flat_one(
     setup: Setup, acme: Acme, spring: str
 ) -> None:
     task, _ = await _classic(setup, acme)
 
-    plan = _plan(acme, task)
-    assert [
-        plan.steps[name].woodpecker
-        for name in ("solve/solution", "judge/compare", "build-judge/compare")
-    ] == ["s1", "s2", "s3"]
-    assert _woodpecker(plan) == {
-        "save": ["s3"],
-        "grading": ["s1", "s2"],
-    }
+    plan = await _plan(setup, task)
     # The checker's build is the save, and its compare the grading, so one
     # box's checker is checked at the save and run in the grading.
     assert [step.step for step in plan.pipeline("save")] == ["build-judge/compare"]
@@ -257,19 +235,13 @@ async def test_a_boxed_classic_task_saves_and_plans_as_the_flat_one(
     assert [pin.ref for pin in plan.inner_workflows] == ["bob/solve@v1", "bob/judge@v1"]
     assert plan.workflow.files == {}
     assert set(plan.inner_workflows[1].files) == {"diff/diff.py", "diff/program.yaml"}
-    compare = (plan.steps["judge/compare"].items or {})["r1"].inputs
-    assert compare["manifest"] == {"workflow": "diff/program.yaml", "pin": 2}
-    assert compare["source"] == {"workflow": "diff/", "pin": 2}
-    assert plan.steps["build-judge/compare"].inputs == {
-        "source": {"workflow": "diff/", "pin": 2},
-        "language": {"value": "python"},
-        "environment": compare["environment"],
-    }
-    solution = (plan.steps["solve/solution"].items or {})["r1"].inputs
-    assert (solution["source"], solution["language"]) == (
-        {"entrant": "code"},
-        {"entrant": "language"},
-    )
+    # The build reads the checker from the judge's pin; the grading's steps
+    # read their own version's files.
+    built = await job_ports(setup, task, SAVE_PATH, "build-judge.compare")
+    assert (built["source"], built["language"]) == ({"workflow": "/diff/", "pin": 2}, "python")
+    grade = (await setup.forge.content.read_file(PLATFORM, task, GRADE_PATH)).content
+    given = load_mapping(GRADE_PATH, grade)["jobs"]["grade"]["with"]
+    assert (given["code"], given["language"]) == ('{"entrant": "code"}', '{"entrant": "language"}')
     assert plan.reports["score"].step == "judge/compare"
     (publication,) = await acme.fake.workspaces.list_publications(task)
     assert set(publication.workflows) == {"bob/outer", "bob/solve", "bob/judge"}
@@ -284,7 +256,7 @@ async def test_taint_through_a_box_names_the_flat_step(
     await write_contest(acme.fake, DRAFT)
     task = await make_task(setup, acme, "linked")
     head = await acme.fake.content.list_files(PLATFORM, task)
-    found = await task_save.save(
+    found = await save_task(
         setup,
         acme.ada,
         task,
@@ -306,26 +278,25 @@ async def test_a_step_added_at_the_top_keeps_the_others_and_a_regrade_runs_every
     # #625: nothing is reused, so the regrade runs every graded step, not
     # only the ones that read the new one.
     task, _ = await _classic(setup, acme)
-    first = _plan(acme, task).to_bytes()
+    was = await _published(setup, task)
     repo = acme.fake.state.repos[("bob", "outer.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": BANNER.encode()}, "banner", 8)
+    acme.fake.state.commit(repo, workflow_files(BANNER), "banner", 8)
     await acme.fake.workflows.create_workflow_version(PLATFORM, WorkflowId("bob/outer"), "v2")
     await _publish_over(setup, acme, task, TASK.replace("bob/outer@v1", "bob/outer@v2"))
 
-    plan = _plan(acme, task)
-    again = steps_run_again(
-        Snapshot(plans={PLAN_PATH: first}, data={}),
-        Snapshot(plans={PLAN_PATH: plan.to_bytes()}, data={}),
-    )
+    now = await _published(setup, task)
+    before, plan = was.plan, now.plan
+    again = steps_run_again(Snapshot(before, {}, was.compared), Snapshot(plan, {}, now.compared))
     assert again == ("banner", "solve/solution", "judge/compare")
-    before = RunPlan.from_bytes(first)
-    assert before.steps["solve/solution"].items == plan.steps["solve/solution"].items
     built = "build-judge/compare"
-    assert before.steps[built].inputs == plan.steps[built].inputs
+    for step in ("solve/solution", built):
+        assert was.compared.given[step] == now.compared.given[step]
     assert before.steps[built].image == plan.steps[built].image
-    assert before.steps["solve/solution"].woodpecker == "s1"
-    assert plan.steps["solve/solution"].woodpecker == "s2"
-    assert plan.steps["banner"].woodpecker == "s1"
+    assert [step.step for step in plan.pipeline("grading")] == [
+        "banner",
+        "solve/solution",
+        "judge/compare",
+    ]
     assert set(plan.steps) == set(before.steps) | {"banner"}
 
 
@@ -342,11 +313,11 @@ async def test_a_new_inner_version_asks_first_and_names_that_workflow(
     judge = acme.fake.state.repos[("bob", "judge.workflow")]
     changed = _diff()
     changed["diff/diff.py"] += b"# moved\n"
-    acme.fake.state.commit(judge, {"workflow.yaml": JUDGE.encode(), **changed}, "moved", 8)
+    acme.fake.state.commit(judge, workflow_files(JUDGE, **changed), "moved", 8)
     await acme.fake.workflows.create_workflow_version(PLATFORM, WorkflowId("bob/judge"), "v2")
     outer = OUTER.replace("bob/judge@v1", "bob/judge@v2")
     repo = acme.fake.state.repos[("bob", "outer.workflow")]
-    acme.fake.state.commit(repo, {"workflow.yaml": outer.encode()}, "judge", 8)
+    acme.fake.state.commit(repo, workflow_files(outer), "judge", 8)
     await acme.fake.workflows.create_workflow_version(PLATFORM, WorkflowId("bob/outer"), "v2")
     head = await acme.fake.content.list_files(PLATFORM, task)
     edits = {
@@ -356,49 +327,10 @@ async def test_a_new_inner_version_asks_first_and_names_that_workflow(
     }
 
     with pytest.raises(ConfirmationRequired) as asked:
-        await task_save.save(setup, acme.ada, task, edits)
+        await save_task(setup, acme.ada, task, edits)
 
     assert task_save.PIN_MOVED in asked.value.detail
     assert any("bob/judge@v2" in change for change in asked.value.extra["changes"])
-
-
-async def test_the_door_serves_an_inner_workflows_file_from_its_pin(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
-    task, published = await _classic(setup, acme, "door")
-    held = Islands(task, published.publication, WorkflowId("bob/outer"))
-    plan = _plan(acme, task)
-    judge = plan.inner_workflows[1]
-    saved = await _save_row(setup, held)
-    await _step(setup, acme, saved, "save", "build-judge/compare", _built())
-    status = await _report(setup, saved, "save")
-    assert status is GradingStatus.DONE, (await _row(setup, saved)).error
-    row = await _grading(setup, acme, held)
-    await _step(setup, acme, row, "grading", "solve/solution", _batch())
-    acme.fake.reset_calls()
-    access = await _mint(setup, row, "grading", "judge/compare")
-    job = await _job(setup, row, "judge/compare", access)
-    compare = job["inputs"]["batch"][0]["inputs"]
-    manifest = _download(job, compare["manifest"]["file"])
-    sha256 = manifest["url"].rpartition("/files/")[2]
-    served = await steps.step_file(
-        setup,
-        row,
-        access.data_url.rstrip("/").rsplit("/", 1)[-1],
-        sha256,
-        f"Bearer {access.token}",
-    )
-
-    reads = [
-        call
-        for call in acme.fake.calls_to("read_workflow_at")
-        if call.arguments["path"] == "diff/program.yaml"
-    ]
-    assert reads
-    assert all(call.arguments["workflow"] == judge.id for call in reads)
-    assert all(str(call.arguments["at"]) == judge.commit for call in reads)
-    assert hashlib.sha256(served).hexdigest() == sha256
-    assert "reports" in json.loads(served)
 
 
 async def test_an_inner_workflow_renamed_under_its_owner_is_refused(
@@ -411,9 +343,9 @@ async def test_an_inner_workflow_renamed_under_its_owner_is_refused(
     del acme.fake.state.repos[("bob", "judge.workflow")]
     await _public(acme, "judge", JUDGE, _diff())
     head = await acme.fake.content.list_files(PLATFORM, task)
-    current = await acme.fake.content.read_file(PLATFORM, task, "task.yaml")
-    again = await task_save.save(
-        setup, acme.ada, task, {"task.yaml": Edit(current.content, head.tokens["task.yaml"])}
+    current = await head_request(setup, task)
+    again = await save_task(
+        setup, acme.ada, task, {"task.yaml": Edit(current, head.tokens["task.yaml"])}
     )
 
     assert isinstance(again, Draft), again
@@ -432,7 +364,7 @@ async def test_the_time_ceiling_counts_steps_inside_a_box(
     await write_contest(acme.fake, DRAFT)
     task = await make_task(setup, acme, "slow")
     head = await acme.fake.content.list_files(PLATFORM, task)
-    found = await task_save.save(
+    found = await save_task(
         setup,
         acme.ada,
         task,
@@ -453,9 +385,9 @@ async def _publish_over(setup: Setup, acme: Acme, task: TaskId, text: str) -> Pu
     head = await acme.fake.content.list_files(PLATFORM, task)
     edits = {"task.yaml": Edit(text.encode(), head.tokens["task.yaml"])}
     try:
-        found = await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        found = await save_task(setup, acme.ada, task, edits, confirm=True)
     except ConfirmationRequired as asked:
-        found = await task_save.save(
+        found = await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.extra["asked"]
         )
     found = await prepared(setup, acme.ada, task, found)
@@ -478,19 +410,22 @@ async def test_a_withdrawn_inner_pin_survives_updating_its_workflows_name(
     outer = acme.fake.state.repo("bob", "outer.workflow")
     acme.fake.state.commit(
         outer,
-        {"workflow.yaml": OUTER.replace("bob/judge@v1", "bob/renamed@v1").encode()},
+        workflow_files(OUTER.replace("bob/judge@v1", "bob/renamed@v1")),
         "Use the current workflow name",
         8,
     )
     await workflows.create_version(setup, bob, "bob", "outer", "v2")
-    current = await acme.fake.content.read_file(PLATFORM, task, "task.yaml")
+    head = await acme.fake.content.list_files(PLATFORM, task)
+    current = await head_request(setup, task)
     edits = {
-        "task.yaml": Edit(current.content.replace(b"bob/outer@v1", b"bob/outer@v2"), current.token)
+        "task.yaml": Edit(
+            current.replace(b"bob/outer@v1", b"bob/outer@v2"), head.tokens["task.yaml"]
+        )
     }
     try:
-        saved = await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        saved = await save_task(setup, acme.ada, task, edits, confirm=True)
     except ConfirmationRequired as asked:
-        saved = await task_save.save(
+        saved = await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.extra["asked"]
         )
     saved = await prepared(setup, acme.ada, task, saved)

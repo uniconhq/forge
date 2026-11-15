@@ -24,13 +24,12 @@ from forge.domain.errors import ConfirmationRequired
 from forge.domain.grading import GradingStatus
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId
-from forge.domain.workflows import Visibility
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
-from forge.services import files, leaderboards, task_save
+from forge.services import files, leaderboards
 from forge.services.task_save import Draft, Published
 from forge.services.task_save.records import Preparing
-from forge.testing import prepared
+from forge.testing import prepared, save_task
 from tests.services.conftest import RUNNING, SPRING, Acme, checked, make_task, write_contest
 from tests.services.test_run_task_saves import TASKS
 
@@ -73,9 +72,7 @@ async def _made(acme: Acme, setup: Setup, contest: str = DRAFT) -> TaskId:
     `contest`."""
     task = await make_task(setup, acme, "islands")
     _, held, _ = TASKS["islands"]
-    workflow = await acme.fake.workflows.create_workflow(
-        PLATFORM, "unicon", "islands", dict(held), Visibility.PUBLIC
-    )
+    workflow = await acme.fake.workflows.create_workflow(PLATFORM, "unicon", "islands", dict(held))
     await acme.fake.workflows.create_workflow_version(PLATFORM, workflow, "v1")
     await write_contest(acme.fake, contest)
     return task
@@ -89,9 +86,9 @@ async def _save(
     contents = {"task.yaml": text.encode(), **(data or {})}
     edits = {path: Edit(content, head.tokens.get(path)) for path, content in contents.items()}
     try:
-        result = await task_save.save(setup, acme.ada, task, edits, confirm=True)
+        result = await save_task(setup, acme.ada, task, edits, confirm=True)
     except ConfirmationRequired as asked:
-        result = await task_save.save(
+        result = await save_task(
             setup, acme.ada, task, edits, confirm=True, asked=asked.extra["asked"]
         )
 

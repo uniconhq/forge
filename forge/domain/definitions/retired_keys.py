@@ -5,10 +5,6 @@ def _is_public(value: object) -> bool:
     return value == "public"
 
 
-def _is_text(value: object) -> bool:
-    return isinstance(value, str)
-
-
 def _is_list(value: object) -> bool:
     return isinstance(value, list)
 
@@ -93,58 +89,5 @@ CONTEST_RETIRED = (
         ("freeze_at",),
         "Leaderboards no longer freeze: give the contest a hold, from a time until a time "
         "or until staff end it. Remove this.",
-    ),
-)
-
-TASK_RETIRED = (
-    Retired(
-        ("test_groups",),
-        "A task's tests are now the runs its repeat makes, grouped under scoring's groups. "
-        "Move them there, and remove this.",
-    ),
-    Retired(
-        ("credit",),
-        "What a task's runs earn is now said by scoring's values. Remove this.",
-    ),
-    Retired(
-        ("release_at",),
-        "A task's release time is now set in the contest, on the task's timeline. Set it "
-        "there, and remove this.",
-    ),
-    Retired(
-        ("hidden",),
-        "A task is now shown from its release time in the contest. To hide results until "
-        "the deadline, list them under scoring's show after_deadline. Remove this.",
-    ),
-    Retired(
-        ("limits",),
-        "This setting is no longer used. Set the most submissions and how often entrants may "
-        "submit instead, and the largest size on each file input. Remove this.",
-    ),
-    Retired(
-        ("subtasks",),
-        "Subtasks are now groups of runs. Add a group under scoring's groups for each, and "
-        "remove this.",
-    ),
-    Retired(
-        ("stages",),
-        "This setting is no longer used. To hide results, list them under scoring's show "
-        "after_deadline; which submission counts is set on each leaderboard. Remove this.",
-    ),
-    Retired(
-        ("inputs", "contestant"),
-        "Inputs are no longer split into the entrant's and the task's. List each input of the "
-        "workflow once, and remove this.",
-    ),
-    Retired(
-        ("inputs", "setter"),
-        "Inputs are no longer split into the entrant's and the task's. List each input of the "
-        "workflow once, and remove this.",
-    ),
-    Retired(
-        ("submissions", "rate"),
-        "Give how often entrants may submit as a count and a number of seconds, such as 1 "
-        "every 30 seconds.",
-        _is_text,
     ),
 )

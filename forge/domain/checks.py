@@ -74,11 +74,17 @@ class EntrantGiven(Protocol):
 @dataclass(frozen=True, slots=True)
 class Given:
     """One entrant input as a check gives it: the task paths of a file or
-    folder input, one per part for an input given in parts, else its
-    value, or one per part."""
+    folder input, a folder's ending in `/`, one per part for an input given
+    in `parts`, else its value, or one per part."""
 
     paths: tuple[str, ...] = ()
     values: tuple[object, ...] = ()
+    parts: bool = False
+
+    def written(self) -> object:
+        """As the check's call passes it: a list for an input in parts."""
+        found = self.paths or self.values
+        return list(found) if self.parts else found[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +104,10 @@ class TaskCheck:
         given = self.given[name]
         at = 0 if number is None else number - 1
         return given.paths[at] if given.paths else given.values[at]
+
+    def submit(self) -> dict[str, object]:
+        """What the check gives each entrant input, as its call passes it."""
+        return {name: given.written() for name, given in self.given.items()}
 
 
 def copy_of(index: int, step: str) -> str:
@@ -170,9 +180,10 @@ def _given(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> Given |
         if problem is not None:
             return problem
         read.append(value)
+    parts = wanted.parts is not None
     if wanted.type in FILES:
-        return Given(paths=tuple(str(each) for each in read))
-    return Given(values=tuple(read))
+        return Given(paths=tuple(str(each) for each in read), parts=parts)
+    return Given(values=tuple(read), parts=parts)
 
 
 def _one(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> tuple[object, str | None]:

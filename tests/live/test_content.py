@@ -2,15 +2,14 @@
 against a real Forgejo. A contest and a task are made bare and secured: the
 roles of their contest, and of the task itself, attached; force-pushes to
 `main` refused, even to an admin of the repository over git; and for a
-task, `published/` tags refused to anyone but the platform account, and
-every push to `main` but the platform's refused. A save of several files,
-written by the platform for a person, lands as one commit naming them its
-author, a stale token is a conflict with nothing written, and a publication
-tags the commit it is given with its note, numbered after the last.
+task, one rule refusing every push to any branch but the platform's, every
+tag refused to anyone but the platform account, and Actions on. A save of
+several files, written by the platform for a person, lands as one commit
+naming them its author, a stale token is a conflict with nothing written,
+and a publication tags the commit it is given with its note, numbered after
+the last.
 """
 
-import os
-import subprocess
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +20,7 @@ import httpx
 import pytest
 
 from forge.adapters.git.forgejo import ForgejoForge
-from forge.domain.definitions import starter_contest, starter_task
+from forge.domain.definitions import starter_contest
 from forge.domain.errors import Conflict, Rejected
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import ContestId, OrgId, TaskId
@@ -34,8 +33,10 @@ from tests.live.conftest import (
     as_person,
     delete_org,
     delete_user,
+    git,
     make_user,
     platform_account,
+    starter_files,
 )
 
 pytestmark = LIVE
@@ -68,25 +69,13 @@ async def _made(forge: ForgejoForge, org: str, now: datetime) -> tuple[ContestId
     contest = await forge.content.create_contest(
         OrgId(org), "spring", {"contest.yaml": starter_contest("Spring", now)}
     )
-    task = await forge.content.create_task(contest, "sum", starter_task("Sum"))
+    task = await forge.content.create_task(contest, "sum", starter_files("Sum"))
     return contest, task
 
 
 def _team_names(admin: httpx.Client, org: str, repo: str) -> set[str]:
     teams = admin.get(f"/api/v1/repos/{org}/{repo}/teams").json()
     return {str(team["name"]) for team in teams}
-
-
-def _git(*args: str, cwd: Path) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-c", "credential.helper=", *args],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=120,
-        env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
-        check=False,
-    )
 
 
 async def test_a_contest_and_a_task_are_made_bare_then_secured(
@@ -103,26 +92,32 @@ async def test_a_contest_and_a_task_are_made_bare_then_secured(
     assert _team_names(admin, org, "spring.contest") & contest_teams == set()
     listed = admin.get(f"/api/v1/repos/{org}/spring.sum.task/contents").json()
     assert sorted(entry["name"] for entry in listed) == [
+        ".forgejo",
+        "1.ans",
+        "1.in",
         "statement.md",
         "task.yaml",
-        "tests",
     ]
     assert await forge.content.exists(task) is True
     assert await forge.content.exists(TaskId(f"{org}/spring/nope")) is False
 
+    # Actions may be on already, as the host makes a repo with its own
+    # default.
+    actions_off = not admin.get(f"/api/v1/repos/{org}/spring.sum.task").json()["has_actions"]
     assert await forge.content.secure(contest) == 4
-    assert await forge.content.secure(task) == 8
+    assert await forge.content.secure(task) == 8 + actions_off
     assert await forge.content.secure(task) == 0
 
     assert _team_names(admin, org, "spring.contest") >= contest_teams
     assert not _team_names(admin, org, "spring.contest") & task_teams
     assert _team_names(admin, org, "spring.sum.task") >= contest_teams | task_teams
-    for repo in ("spring.contest", "spring.sum.task"):
-        protection = admin.get(f"/api/v1/repos/{org}/{repo}/branch_protections/main").json()
-        assert protection["branch_name"] == "main"
+    for repo, rules in (("spring.contest", ["main"]), ("spring.sum.task", ["**"])):
+        listed = admin.get(f"/api/v1/repos/{org}/{repo}/branch_protections").json()
+        assert sorted(rule["rule_name"] for rule in listed) == rules
+    assert admin.get(f"/api/v1/repos/{org}/spring.sum.task").json()["has_actions"] is True
     reserved = admin.get(f"/api/v1/repos/{org}/spring.sum.task/tag_protections").json()
     assert [(entry["name_pattern"], entry["whitelist_usernames"]) for entry in reserved] == [
-        ("published/*", [platform_account(admin)])
+        ("*", [platform_account(admin)])
     ]
     assert admin.get(f"/api/v1/repos/{org}/spring.contest/tag_protections").json() == []
 
@@ -140,7 +135,7 @@ async def test_a_contest_and_a_task_are_made_bare_then_secured(
     as_manager = as_person(admin, manager)
     assert await forge.content.list_tasks(as_manager, contest) == (task,)
     assert (await forge.content.read_file(as_manager, task, "task.yaml")).content.startswith(
-        b"# The task's settings"
+        b"name: Sum\n"
     )
 
 
@@ -187,44 +182,49 @@ async def test_publications_are_the_platforms_alone_and_history_is_not_rewritten
     assert branch_rules.status_code in (403, 404), branch_rules.text
     assert admin.get(f"/api/v1/repos/{org}/{repo}/tag_protections").json() == protections
 
-    tagged = httpx.post(
-        f"{admin.base_url}/api/v1/repos/{org}/{repo}/tags",
-        headers={"Authorization": f"token {as_admin.credential.access}"},
-        json={"tag_name": "published/99", "target": "main"},
-        timeout=30,
-    )
-    assert tagged.status_code in (403, 405, 422), tagged.text
-    free = httpx.post(
-        f"{admin.base_url}/api/v1/repos/{org}/{repo}/tags",
-        headers={"Authorization": f"token {as_admin.credential.access}"},
-        json={"tag_name": "mine-1", "target": "main"},
-        timeout=30,
-    )
-    assert free.status_code == 201, free.text
-    assert "published/99" not in [
-        tag["name"] for tag in admin.get(f"/api/v1/repos/{org}/{repo}/tags").json()
-    ]
+    # Every tag is the platform's, not only its publications (P30).
+    for name in ("published/99", "mine-1"):
+        tagged = httpx.post(
+            f"{admin.base_url}/api/v1/repos/{org}/{repo}/tags",
+            headers={"Authorization": f"token {as_admin.credential.access}"},
+            json={"tag_name": name, "target": "main"},
+            timeout=30,
+        )
+        assert tagged.status_code in (403, 405, 422), tagged.text
+    assert admin.get(f"/api/v1/repos/{org}/{repo}/tags").json() == []
 
     login = quote(str(task_admin["login"]), safe="")
     remote = f"{URL.rstrip('/').replace('://', f'://{login}:{PASSWORD}@', 1)}/{org}/{repo}.git"
     clone = tmp_path / "clone"
-    cloned = _git("clone", remote, str(clone), cwd=tmp_path)
+    cloned = git("clone", remote, str(clone), cwd=tmp_path)
     assert cloned.returncode == 0, cloned.stderr.replace(PASSWORD, "***")
-    assert _git("reset", "--hard", "HEAD~1", cwd=clone).returncode == 0
-    pushed = _git("push", "--force", "origin", "main", cwd=clone)
+    assert git("reset", "--hard", "HEAD~1", cwd=clone).returncode == 0
+    pushed = git("push", "--force", "origin", "main", cwd=clone)
     assert pushed.returncode != 0
     assert "protected" in pushed.stderr.lower(), pushed.stderr.replace(PASSWORD, "***")
-    tag_pushed = _git("tag", "published/98", cwd=clone)
+    tag_pushed = git("tag", "published/98", cwd=clone)
     assert tag_pushed.returncode == 0
-    pushed_tag = _git("push", "origin", "published/98", cwd=clone)
+    pushed_tag = git("push", "origin", "published/98", cwd=clone)
     assert pushed_tag.returncode != 0
     # Nor does a plain push land: only the platform writes the branch (#443).
-    assert _git("reset", "--hard", "origin/main", cwd=clone).returncode == 0
+    assert git("reset", "--hard", "origin/main", cwd=clone).returncode == 0
     (clone / "statement.md").write_text("Pushed.\n")
     who = ("-c", "user.name=Pusher", "-c", "user.email=pusher@example.com")
-    assert _git(*who, "commit", "-am", "Pushed", cwd=clone).returncode == 0
-    plain = _git("push", "origin", "main", cwd=clone)
+    assert git(*who, "commit", "-am", "Pushed", cwd=clone).returncode == 0
+    plain = git("push", "origin", "main", cwd=clone)
     assert plain.returncode != 0, plain.stdout
+    # Nor to a new branch, where a workflow of theirs would run (P12).
+    branched = git("push", "origin", "HEAD:refs/heads/mine", cwd=clone)
+    assert branched.returncode != 0, branched.stdout
+    assert admin.get(f"/api/v1/repos/{org}/{repo}/branches/mine").status_code == 404
+    # Nor to a branch with a slash, which a `*` rule would miss (P30).
+    slashed = git("push", "origin", "HEAD:refs/heads/mine/x", cwd=clone)
+    assert slashed.returncode != 0, slashed.stdout
+    # Nor as a tag on their own commit, whose workflows a tag push runs (P30).
+    assert git("tag", "evil", cwd=clone).returncode == 0
+    own_tag = git("push", "origin", "evil", cwd=clone)
+    assert own_tag.returncode != 0, own_tag.stdout
+    assert admin.get(f"/api/v1/repos/{org}/{repo}/tags").json() == []
     after = await forge.content.list_files(PLATFORM, task)
     assert after.version != head.version
     commits = admin.get(f"/api/v1/repos/{org}/{repo}/commits", params={"sha": "main"}).json()
@@ -252,7 +252,7 @@ async def test_a_save_is_one_commit_of_the_persons_and_a_publication_tags_it(
         task,
         {
             "task.yaml": b"name: Sum\n",
-            "plans/plan.json": b"{}\n",
+            "notes.txt": b"Ask the setter.\n",
             "1.ans": None,
             "tests/2.in": b"1 2\n",
         },
@@ -268,9 +268,9 @@ async def test_a_save_is_one_commit_of_the_persons_and_a_publication_tags_it(
     assert commit["author"]["login"] == manager["login"]
     assert [parent["sha"] for parent in commit["parents"]] == [head.version]
     assert sorted(entry["filename"] for entry in commit["files"]) == [
-        "plans/plan.json",
-        "task.yaml",
         "1.ans",
+        "notes.txt",
+        "task.yaml",
         "tests/2.in",
     ]
     saved = await forge.content.list_files(as_manager, task)
@@ -299,7 +299,7 @@ async def test_a_save_is_one_commit_of_the_persons_and_a_publication_tags_it(
     assert (await forge.content.list_files(PLATFORM, task)).version == version
 
     first = await forge.workspaces.publish(task, version, write_note(False, ()))
-    note = write_note(True, ("plans/plan.json changed",))
+    note = write_note(True, ("1.ans changed",))
     second = await forge.workspaces.publish(task, head.version, note)
 
     listed = await forge.workspaces.list_publications(task)
@@ -308,9 +308,9 @@ async def test_a_save_is_one_commit_of_the_persons_and_a_publication_tags_it(
         (second, 2, head.version),
     ]
     assert (listed[0].grading_changed, listed[0].changes) == (False, ())
-    assert (listed[1].grading_changed, listed[1].changes) == (True, ("plans/plan.json changed",))
+    assert (listed[1].grading_changed, listed[1].changes) == (True, ("1.ans changed",))
     tags = {tag["name"]: tag for tag in admin.get(f"/api/v1/repos/{org}/{repo}/tags").json()}
     assert tags["published/1"]["commit"]["sha"] == version
     assert tags["published/1"]["message"].strip() == write_note(False, ()).strip()
     old = await forge.content.read_file(as_manager, task, "task.yaml", at=head.version)
-    assert old.content.startswith(b"# The task's settings")
+    assert old.content.startswith(b"name: Sum\n")

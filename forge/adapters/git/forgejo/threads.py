@@ -17,8 +17,9 @@ import contextlib
 from datetime import datetime
 from typing import Any
 
-from forge.adapters.git.forgejo.http import Http, json_of, list_of, segment
+from forge.adapters.forgejo_http import Http
 from forge.adapters.git.forgejo.labels import ANSWERED
+from forge.adapters.http import json_of, list_of, segment
 from forge.adapters.ids import (
     MalformedId,
     location,

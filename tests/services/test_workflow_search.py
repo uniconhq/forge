@@ -6,29 +6,31 @@ from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import TaskId
 from forge.domain.uploads import pointer_text
 from forge.domain.workflow_definition import parse_workflow_ref
-from forge.domain.workflows import Visibility
 from forge.runtime.setup import Setup
 from forge.services import task_save, workflows
-from forge.services.task_save import Draft, Published
-from forge.testing import CLASSIC
+from forge.services.task_save import Draft, Preparing, Published
+from forge.testing import CLASSIC, head_request, save_task
 from tests.services.conftest import Acme, publish, signed_in
 
 
-async def test_search_finds_other_peoples_public_readme_and_hides_private_ones(
-    setup: Setup, acme: Acme
-) -> None:
+async def _choose(
+    setup: Setup, acme: Acme, task: TaskId, old: bytes, new: bytes, **options: bool
+) -> Published | Draft | Preparing:
+    """ada's save of the task's request with its workflow `old` made `new`."""
+    head = await acme.fake.content.list_files(PLATFORM, task)
+    text = (await head_request(setup, task)).replace(old, new)
+    edit = Edit(text, head.tokens["task.yaml"])
+    return await save_task(setup, acme.ada, task, {"task.yaml": edit}, **options)
+
+
+async def test_search_finds_other_peoples_readme(setup: Setup, acme: Acme) -> None:
     ada = await signed_in(setup, acme.fake, 7)
     bob = await signed_in(setup, acme.fake, 8)
     as_ = AsUser(7, acme.fake.mint(7))
-    for name, visibility in [("public", Visibility.PUBLIC), ("private", Visibility.PRIVATE)]:
-        await acme.fake.workflows.create_workflow(
-            as_,
-            "ada",
-            name,
-            {**CLASSIC, "README.md": b"# Title\n\nFind **needle** here.\n"},
-            visibility,
-        )
-        await workflows.create_version(setup, ada, "ada", name, "v1")
+    await acme.fake.workflows.create_workflow(
+        as_, "ada", "public", {**CLASSIC, "README.md": b"# Title\n\nFind **needle** here.\n"}
+    )
+    await workflows.create_version(setup, ada, "ada", "public", "v1")
     page = await workflows.search(setup, bob, "needle")
     assert [(item.owner, item.name) for item in page.items] == [("ada", "public")]
     assert page.items[0].description == "Find needle here."
@@ -36,9 +38,6 @@ async def test_search_finds_other_peoples_public_readme_and_hides_private_ones(
     assert not (await workflows.search(setup, bob, "needle", scope="mine")).items
     assert [
         item.name for item in (await workflows.search(setup, ada, "needle", scope="mine")).items
-    ] == ["private", "public"]
-    assert [
-        item.name for item in (await workflows.search(setup, bob, "needle", scope="public")).items
     ] == ["public"]
 
 
@@ -63,9 +62,7 @@ async def test_description_backfill_uses_newest_readme_and_keeps_description_wit
 ) -> None:
     bob = await signed_in(setup, acme.fake, 8)
     as_ = AsUser(8, acme.fake.mint(8))
-    workflow = await acme.fake.workflows.create_workflow(
-        as_, "bob", "tuned", CLASSIC, Visibility.PUBLIC
-    )
+    workflow = await acme.fake.workflows.create_workflow(as_, "bob", "tuned", CLASSIC)
     await workflows.create_version(setup, bob, "bob", "tuned", "v1")
     repo = acme.fake.state.repo("bob", "tuned.workflow")
     acme.fake.state.commit(repo, {"README.md": b"# New title\n\nNew **words**.\n"}, "README", 8)
@@ -82,18 +79,10 @@ async def test_withdrawn_pin_keeps_published_task_and_refuses_new_use_then_undoe
 ) -> None:
     ada = await signed_in(setup, acme.fake, 7)
     as_ = AsUser(7, acme.fake.mint(7))
-    await acme.fake.workflows.create_workflow(as_, "acme", "tuned", CLASSIC, Visibility.PUBLIC)
+    await acme.fake.workflows.create_workflow(as_, "acme", "tuned", CLASSIC)
     for version in ("v1", "v2"):
         await workflows.create_version(setup, ada, "acme", "tuned", version)
-    old = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    await acme.fake.content.write_file(
-        PLATFORM,
-        sum_task,
-        "task.yaml",
-        old.content.replace(b"unicon/classic@v6", b"acme/tuned@v1"),
-        expected=old.token,
-        message="Choose workflow",
-    )
+    await _choose(setup, acme, sum_task, b"unicon/classic@v6", b"acme/tuned@v1", keep_as_draft=True)
     await publish(setup, acme, sum_task)
     await workflows.yank(setup, ada, "acme", "tuned", "v1", "Use the fixed checker")
     assert isinstance(await publish(setup, acme, sum_task), Published)
@@ -102,18 +91,7 @@ async def test_withdrawn_pin_keeps_published_task_and_refuses_new_use_then_undoe
     await workflows.yank(setup, ada, "acme", "tuned", "v2", "Also withdrawn")
     async with setup.unit_of_work() as ctx:
         assert await workflows.newer_version(ctx, as_, parse_workflow_ref("acme/tuned@v1")) is None
-    before = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    answer = await task_save.save(
-        setup,
-        acme.ada,
-        sum_task,
-        {
-            "task.yaml": Edit(
-                before.content.replace(b"acme/tuned@v1", b"acme/tuned@v2"), before.token
-            )
-        },
-        confirm=True,
-    )
+    answer = await _choose(setup, acme, sum_task, b"acme/tuned@v1", b"acme/tuned@v2", confirm=True)
     assert isinstance(answer, Draft)
     assert any("Also withdrawn" in error["message"] for error in answer.errors)
     await workflows.unyank(setup, ada, "acme", "tuned", "v2")
@@ -139,7 +117,7 @@ async def test_an_uploaded_readme_supplies_version_and_backfill_descriptions(
 
     bob = await signed_in(setup, acme.fake, 8)
     as_ = AsUser(8, acme.fake.mint(8))
-    await acme.fake.workflows.create_workflow(as_, "bob", "readme", CLASSIC, Visibility.PUBLIC)
+    await acme.fake.workflows.create_workflow(as_, "bob", "readme", CLASSIC)
     content = b"# Uploaded\n\nFind **uploaded words** here.\n"
     slot = await workflows.file_slot(
         setup,
@@ -159,7 +137,7 @@ async def test_an_uploaded_readme_supplies_version_and_backfill_descriptions(
         bob,
         "bob",
         "readme",
-        draft.text,
+        draft.request,
         draft.token,
         changes={
             "README.md": Edit(
@@ -183,35 +161,16 @@ async def test_a_renamed_withdrawn_workflow_keeps_the_same_publication_pin(
 
     bob = await signed_in(setup, acme.fake, 8)
     as_ = AsUser(8, acme.fake.mint(8))
-    await acme.fake.workflows.create_workflow(as_, "bob", "tuned", CLASSIC, Visibility.PUBLIC)
+    await acme.fake.workflows.create_workflow(as_, "bob", "tuned", CLASSIC)
     await workflows.create_version(setup, bob, "bob", "tuned", "v1")
-    old = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    await acme.fake.content.write_file(
-        PLATFORM,
-        sum_task,
-        "task.yaml",
-        old.content.replace(b"unicon/classic@v6", b"bob/tuned@v1"),
-        expected=old.token,
-        message="Choose workflow",
-    )
+    await _choose(setup, acme, sum_task, b"unicon/classic@v6", b"bob/tuned@v1", keep_as_draft=True)
     await publish(setup, acme, sum_task)
     await workflows.yank(setup, bob, "bob", "tuned", "v1", "Not for new tasks")
     repo = acme.fake.state.repos.pop(("bob", "tuned.workflow"))
     repo.owner = "robert"
     acme.fake.state.repos[("robert", "tuned.workflow")] = repo
     acme.fake.state.users[8] = replace(acme.fake.state.users[8], username="robert")
-    current = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    result = await task_save.save(
-        setup,
-        acme.ada,
-        sum_task,
-        {
-            "task.yaml": Edit(
-                current.content.replace(b"bob/tuned@v1", b"robert/tuned@v1"), current.token
-            )
-        },
-        confirm=True,
-    )
+    result = await _choose(setup, acme, sum_task, b"bob/tuned@v1", b"robert/tuned@v1", confirm=True)
     assert isinstance(result, Published), result
 
 
@@ -238,9 +197,7 @@ async def _described(setup: Setup, acme: Acme, readme: bytes) -> str | None:
     version, over a description it held before."""
     bob = await signed_in(setup, acme.fake, 8)
     as_ = AsUser(8, acme.fake.mint(8))
-    await acme.fake.workflows.create_workflow(
-        as_, "bob", "large", {**CLASSIC, "README.md": readme}, Visibility.PUBLIC
-    )
+    await acme.fake.workflows.create_workflow(as_, "bob", "large", {**CLASSIC, "README.md": readme})
     repo = acme.fake.state.repo("bob", "large.workflow")
     repo.description = "Kept description"
     await workflows.create_version(setup, bob, "bob", "large", "v1")

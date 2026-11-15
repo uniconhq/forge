@@ -9,15 +9,16 @@ never reset still holds with no declaration and why.
 
 from dataclasses import dataclass
 
+from forge.domain.ci_files.main_file import MAIN_FILE
 from forge.domain.errors import Forbidden, NotFound
 from forge.domain.identity import AsUser, Identity
 from forge.domain.port_values import natural
 from forge.domain.primitives import PrimitiveDeclaration, parse_primitive
 from forge.domain.roles import PRIMITIVE_OWNER, primitive_id_of
-from forge.domain.run_plan import RETIRED, retired
+from forge.domain.run_plan import BOXED, RETIRED, retired
 from forge.domain.run_plan.records import implicit_inputs
 from forge.domain.sessions import Session
-from forge.domain.workflow_definition import WORKFLOW_FILE, WorkflowRef
+from forge.domain.workflow_definition import WorkflowRef
 from forge.domain.yaml_models import InvalidDefinition
 from forge.runtime.actions import action
 from forge.runtime.context import Context
@@ -27,6 +28,11 @@ WITHDRAWN = (
     "The primitive {use} runs an image the platform has withdrawn. Use a version of it "
     "with a fixed image."
 )
+CACHED = (
+    "The primitive {use} reads the task's files through the machine's cache, but only "
+    "primitives that run programs in boxes may, such as unicon/exec."
+)
+"""Only exec writes the machine's `/cache` (Decision 21)."""
 
 
 async def declaration(
@@ -34,11 +40,11 @@ async def declaration(
 ) -> tuple[PrimitiveDeclaration | None, str | None]:
     """The declaration a `use:` names, or what is wrong with it. A `use:` that
     names a workflow the reader can read is refused as not a primitive, and
-    one they cannot read is refused naming it, the same whether it is not
-    there or not shared with them. With `workflows`, a workflow they can
-    read is a box and the answer is `(None, None)`. A primitive whose image
-    the platform has withdrawn (`Settings.withdrawn_images`) is refused, so
-    nothing new is saved to run it, and so is a retired one (`RETIRED`).
+    one they cannot read is refused naming it. With `workflows`, a workflow
+    they can read is a box and the answer is `(None, None)`. A primitive
+    whose image the platform has withdrawn (`Settings.withdrawn_images`) is
+    refused, so nothing new is saved to run it, and so are a retired one
+    (`RETIRED`) and one reading the cache that runs no boxes (`CACHED`).
     """
     if retired(use.owner, use.name, use.version):
         return None, RETIRED
@@ -52,21 +58,19 @@ async def declaration(
             try:
                 found = parse_primitive(text)
             except InvalidDefinition as invalid:
-                return None, (
-                    f"The primitive {use} is written in an older form that Unicon no longer "
-                    f"reads. Use a later version of it. {invalid.detail}"
-                )
+                return None, f"Unicon cannot read the primitive {use}. {invalid.detail}"
             if ctx.settings.withdraws(found.image):
                 return None, WITHDRAWN.format(use=use)
+            if found.cache and f"{use.owner}/{use.name}" not in BOXED:
+                return None, CACHED.format(use=use)
             return found, None
     try:
         await ctx.forge.workflows.read_workflow_file(
-            as_, await names.workflow_id(ctx, use), use.version, WORKFLOW_FILE
+            as_, await names.workflow_id(ctx, use), use.version, MAIN_FILE
         )
     except NotFound, Forbidden:
         return None, (
-            f"Unicon cannot open {use}: there is no such primitive or workflow at that "
-            "version, or it is not shared with you."
+            f"Unicon cannot open {use}: there is no such primitive or workflow at that version."
         )
     if workflows:
         return None, None

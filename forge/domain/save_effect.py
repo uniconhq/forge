@@ -95,31 +95,42 @@ def effect_of(
     regrades: int,
     graded: bool,
     read: ReadChanges,
+    rescores: int = 0,
     submitted: bool = False,
     unread: bool = False,
     steps: Sequence[str] = (),
+    scored_steps: Sequence[str] = (),
     checked_first: bool = False,
     programs: Sequence[str] = (),
 ) -> SaveEffect:
     """What saving `after` over the latest publication's `before` (none for
     a first publication, or `unread` when the latest publication's settings
     no longer read) does to the task named `task` in `contest`, given what
-    changed how it grades, how many submissions that grades again, whether
-    the task has a graded submission, and whether it has any. `steps` are
-    the steps a submission runs again, `checked_first` that
-    the regrade waits for the save's check to pass, and `programs` the
-    values whose `exec` program runs again, each in a container per
-    submission, which the save says the cost of.
+    changed how it grades, how many submissions that grades again and how
+    many it only scores again, `rescores`, whether the task has a graded
+    submission, and whether it has any. `steps` are the steps a submission
+    graded again runs again, `scored_steps` those one scored again runs,
+    `checked_first` that the regrade waits for the save's check to pass,
+    and `programs` the values whose `exec` program runs again, each in a
+    container per submission, which the save says the cost of.
     """
     first = before is None and not unread
     scores, moves = _scores(task, before, after, contest, unread)
-    changes_results = (bool(changes) and regrades > 0) or (graded and moves)
+    again = regrades + rescores
+    changes_results = (bool(changes) and again > 0) or (graded and moves)
     return SaveEffect(
         results_change=changes_results,
         summary=RESULTS_CHANGE if changes_results else NO_RESULT_CHANGES,
         runs_again=(
-            *_runs_again(first, changes, regrades, submitted, steps, checked_first),
-            *(_program_cost(name, regrades) for name in programs if changes and regrades),
+            *_runs_again(
+                first,
+                changes,
+                (regrades, steps),
+                (rescores, scored_steps),
+                submitted,
+                checked_first,
+            ),
+            *(_program_cost(name, again) for name in programs if changes and again),
         ),
         scores=tuple(scores) or (NO_SCORE_CHANGES,),
         reading=_reading(first, before, after, read, _input_moves(before, after)),
@@ -129,29 +140,35 @@ def effect_of(
 def _runs_again(
     first: bool,
     changes: Sequence[str],
-    regrades: int,
+    graded: tuple[int, Sequence[str]],
+    scored: tuple[int, Sequence[str]],
     submitted: bool,
-    steps: Sequence[str],
     checked_first: bool,
 ) -> tuple[str, ...]:
     if first:
         return (FIRST_PUBLICATION,)
     if not changes:
         return (NOTHING_RUNS_AGAIN,)
-    if regrades == 0:
+    if graded[0] == 0 and scored[0] == 0:
         return (NONE_REGRADED if submitted else NONE_MADE, *changes)
-    counted = (
-        "1 submission is graded again"
-        if regrades == 1
-        else f"{regrades} submissions are graded again"
+    counted = ", and ".join(
+        _counted(count, how, steps)
+        for (count, steps), how in ((graded, "graded"), (scored, "scored"))
+        if count
     )
-    if steps:
-        counted += f", running {joined(steps)} again"
     if checked_first:
         counted = f"Once the save's check passes, {counted[0].lower()}{counted[1:]}"
     if len(changes) == 1:
         return (f"{counted}: {_lowered(changes[0])}",)
     return (f"{counted}, for these changes:", *changes)
+
+
+def _counted(count: int, how: str, steps: Sequence[str]) -> str:
+    """How many submissions are `how` again, and the steps each runs again."""
+    said = f"1 submission is {how} again" if count == 1 else f"{count} submissions are {how} again"
+    if steps:
+        said += f", running {joined(steps)} again"
+    return said
 
 
 def _program_cost(value: str, regrades: int) -> str:

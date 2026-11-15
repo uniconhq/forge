@@ -1,46 +1,35 @@
 """The Forgejo implementation against a real Forgejo. These run only when
 `UNICON_LIVE_FORGE_URL` and `UNICON_LIVE_FORGE_ADMIN_TOKEN` name a running
 instance whose platform account may create users and orgs; every name they
-create carries a random suffix and is removed afterwards. The tests that
-need the CI run only when `UNICON_LIVE_CI_URL`, `UNICON_LIVE_CI_PUBLIC_URL`,
-`UNICON_LIVE_CI_ADMIN_TOKEN` and `UNICON_LIVE_FORGE_PUBLIC_URL` name a
-running Woodpecker signed in through that Forgejo, and the forge as a
-browser reaches it. The contest and task content is in `test_content.py`,
-and the workflows people make in `test_workflows.py`.
+create carries a random suffix and is removed afterwards. The contest and
+task content is in `test_content.py`, and the workflows people make in
+`test_workflows.py`.
 """
 
 import contextlib
 import secrets
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime
 from typing import Any
 
 import httpx
 import pytest
 
-from forge.adapters.ci.woodpecker import WoodpeckerCi
-from forge.adapters.ci.woodpecker.ci_state import read_state
 from forge.adapters.git.forgejo import ForgejoForge
 from forge.domain.content import ConflictToken
 from forge.domain.errors import Conflict, Forbidden, NotFound
-from forge.domain.identity import PLATFORM, AsUser, OrgAccountRef
+from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import OrgId, ThreadId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.threads import ThreadKind
 from forge.domain.uploads import ATTRIBUTES_FILE, POINTER_MAX, attributes_text, pointer_text
-from forge.domain.workflows import Visibility
 from tests.live.conftest import (
-    CI_ADMIN_TOKEN,
-    CI_URL,
-    HAS_CI,
     LIVE,
     as_person,
     delete_org,
     delete_user,
     make_user,
-    needs_ci,
 )
 
 pytestmark = LIVE
@@ -69,18 +58,11 @@ def org(admin: httpx.Client, stamp: str) -> Iterator[str]:
 @pytest.fixture(scope="module")
 def account_name(admin: httpx.Client, org: str) -> Iterator[str]:
     """The org's service account's username; the tests make the account and
-    this removes it, at the forge and at the CI, afterwards.
+    this removes it afterwards.
     """
     name = f"unicon-ci-{org}"
     yield name
     admin.delete(f"/api/v1/admin/users/{name}", params={"purge": "true"})
-    if HAS_CI:
-        assert CI_URL and CI_ADMIN_TOKEN
-        httpx.delete(
-            f"{CI_URL.rstrip('/')}/api/users/{name}",
-            headers={"Authorization": f"Bearer {CI_ADMIN_TOKEN}"},
-            timeout=30,
-        )
 
 
 async def _org_exists(forge: ForgejoForge, org: str) -> None:
@@ -404,7 +386,7 @@ async def test_workflows_are_created_versioned_searched_and_copied(
     forge: ForgejoForge, org: str
 ) -> None:
     workflow = await forge.workflows.create_workflow(
-        PLATFORM, org, "classic", {"workflow.yaml": b"steps: []\n"}, Visibility.PUBLIC
+        PLATFORM, org, "classic", {"workflow.yaml": b"steps: []\n"}
     )
     await forge.workflows.create_workflow_version(PLATFORM, workflow, "v1")
     read = await forge.workflows.read_workflow_file(PLATFORM, workflow, "v1", "workflow.yaml")
@@ -417,10 +399,6 @@ async def test_workflows_are_created_versioned_searched_and_copied(
     copied = await forge.workflows.copy_workflow(PLATFORM, workflow, "v1", org, "mine")
     _, copy = await forge.workflows.read_workflow_draft(PLATFORM, copied, "workflow.yaml")
     assert copy.content == b"steps: []\n"
-
-    await forge.workflows.set_workflow_visibility(PLATFORM, workflow, Visibility.PRIVATE)
-    public = await forge.workflows.search_public_workflows("classic")
-    assert workflow not in [entry.id for entry in public]
 
 
 async def test_a_deleted_user_is_gone_and_their_questions_still_read(
@@ -438,7 +416,7 @@ async def test_a_deleted_user_is_gone_and_their_questions_still_read(
     await forge.threads.comment(PLATFORM, thread.id, "An answer")
     await forge.threads.comment(person, thread.id, "Thanks")
     await forge.workflows.create_workflow(
-        person, leaver["login"], "private", {"workflow.yaml": b"steps: []\n"}, Visibility.PRIVATE
+        person, leaver["login"], "private", {"workflow.yaml": b"steps: []\n"}
     )
 
     await forge.identity.delete_user(int(leaver["id"]))
@@ -486,7 +464,6 @@ async def test_the_service_account_is_made_placed_and_given_a_token(
         f"{account_name}@unicon.invalid",
         password,
         must_change_password=False,
-        visibility="private",
     )
     with pytest.raises(Conflict):
         await forge.identity.create_user(
@@ -523,51 +500,6 @@ async def test_the_service_account_is_made_placed_and_given_a_token(
     assert RoleGrant(Scope(org), Role.OBSERVER) not in await forge.orgs.roles_of_user(account.id)
     members = admin.get(f"/api/v1/teams/{ci_team['id']}/members").json()
     assert [member["login"] for member in members] == [account_name]
-
-    fresh = "live-" + secrets.token_urlsafe(12)
-    await forge.ci_host.set_password(account.id, fresh)
-    with pytest.raises(Forbidden):
-        await forge.identity.mint_token(account_name, password, name="unicon", scopes=["read:user"])
-    await forge.identity.mint_token(account_name, fresh, name="unicon", scopes=["read:user"])
-
-
-@needs_ci
-async def test_an_org_is_set_up_at_the_ci_and_refreshed_with_a_working_token(
-    forge: ForgejoForge, woodpecker: WoodpeckerCi, org: str, account_name: str
-) -> None:
-    assert CI_URL and CI_ADMIN_TOKEN
-    account = await forge.identity.find_user_by_username(account_name)
-    password = "live-" + secrets.token_urlsafe(12)
-    await forge.ci_host.set_password(account.id, password)
-    ci_admin = {"Authorization": f"Bearer {CI_ADMIN_TOKEN}"}
-
-    with pytest.raises(Forbidden):
-        await woodpecker.grading.set_up_org(
-            OrgId(org), OrgAccountRef(account_name, account.id, "wrong")
-        )
-    state = await woodpecker.grading.set_up_org(
-        OrgId(org), OrgAccountRef(account_name, account.id, password)
-    )
-    listed = httpx.get(f"{CI_URL.rstrip('/')}/api/users/{account_name}", headers=ci_admin)
-    assert listed.status_code == 200, listed.text
-    assert listed.json()["id"] == read_state(state).user_id
-
-    def me(token: str) -> httpx.Response:
-        return httpx.get(
-            f"{CI_URL.rstrip('/')}/api/user",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=30,
-        )
-
-    found = me(read_state(state).token)
-    assert found.status_code == 200, found.text
-    assert found.json()["login"] == account_name
-    assert woodpecker.grading.needs_refresh(state, datetime.now(UTC)) is False
-
-    refreshed = await woodpecker.grading.refresh(OrgId(org), state)
-    again = me(read_state(refreshed).token)
-    assert again.status_code == 200, again.text
-    assert read_state(refreshed).user_id == read_state(state).user_id
 
 
 async def test_a_role_team_made_a_repository_admin_is_given_write_back(

@@ -1,5 +1,6 @@
-"""The org area over Forgejo. An org is a `limited` organization owned by the
-platform account, with the three role teams, the org account's team, the
+"""The org area over Forgejo. An org is a `public` organization owned by the
+platform account, since a workflow's owner must be public for its calls to
+run, with the three role teams, the org account's team, the
 labels threads are marked with, and one org-level webhook signed with the
 org's own secret, each made by an operation of its own. Deleting the org
 takes all of them with it.
@@ -7,10 +8,11 @@ takes all of them with it.
 
 from typing import Any
 
-from forge.adapters.git.forgejo.http import Http, json_of, list_of, segment
+from forge.adapters.forgejo_http import Http
 from forge.adapters.git.forgejo.labels import LABELS
 from forge.adapters.git.forgejo.teams import Teams, ci_team_name, scope_of_team, team_name
 from forge.adapters.git.forgejo.users import Users, user_from
+from forge.adapters.http import json_of, list_of, segment
 from forge.domain.errors import NotFound, Rejected
 from forge.domain.identity import PLATFORM, AsUser, User
 from forge.domain.ids import OrgId
@@ -48,7 +50,7 @@ class ForgejoOrgs:
             json={
                 "username": name,
                 "description": description,
-                "visibility": "limited",
+                "visibility": "public",
                 "repo_admin_change_team_access": False,
             },
         )

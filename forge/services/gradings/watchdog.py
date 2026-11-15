@@ -1,5 +1,5 @@
 import uuid
-from collections.abc import Collection, Iterable
+from collections.abc import Iterable
 
 from forge.db.tables import Grading
 from forge.domain.grading import UNFINISHED, GradingStatus
@@ -8,29 +8,28 @@ from forge.log import get_logger
 from forge.runtime.context import Context
 from forge.services import timelines
 from forge.services.gradings import attempt_history
-from forge.services.gradings.lookups import find
+from forge.services.gradings.lookups import find, scored_cancelled
 from forge.services.gradings.records import NOTICED_KEPT, START_RETRY_WAIT
 from forge.services.gradings.room import _over_limit
-from forge.services.gradings.row_state import lost, status_of
-from forge.services.gradings.row_steps import _line, _settle
+from forge.services.gradings.row_steps import _line
 
 log = get_logger(__name__)
 
 
-async def notice(ctx: Context, rows: Iterable[Grading], lost: Collection[uuid.UUID] = ()) -> None:
+async def notice(ctx: Context, rows: Iterable[Grading]) -> None:
     """Start, once this unit of work commits, the retry the platform makes by
     itself of each of `rows`, the latest attempts of their submissions, that
-    reads as a system error now and was not itself such a retry, and, for
-    one whose run could not be started, failed `START_RETRY_WAIT` ago or
-    more (`start_waits`). Each is started once by this process in
-    `NOTICED_KEPT` however many readers find it, and `retry_by_itself`
-    makes it once whatever any other process does. Nothing is started
-    while `retry_failed` is off.
+    ended in a system error and was not itself such a retry, and, for one
+    whose run could not be started, failed `START_RETRY_WAIT` ago or more
+    (`start_waits`). Each is started once by this process in `NOTICED_KEPT`
+    however many callers find it, and `retry_by_itself` makes it once
+    whatever any other process does. Nothing is started while
+    `retry_failed` is off.
     """
     if not ctx.settings.retry_failed:
         return
     for row in rows:
-        if row.automatic or status_of(ctx, row, lost) is not GradingStatus.SYSTEM_ERROR:
+        if row.automatic or row.status != GradingStatus.SYSTEM_ERROR:
             continue
         if start_waits(ctx, row):
             continue
@@ -47,8 +46,7 @@ async def notice(ctx: Context, rows: Iterable[Grading], lost: Collection[uuid.UU
 def start_waits(ctx: Context, row: Grading) -> bool:
     """Whether a grading whose run could not be started (a system error
     with no run) failed less than `START_RETRY_WAIT` ago, so its retry by
-    itself waits. A failure the CI reported, and an overdue or lost run,
-    wait for nothing.
+    itself waits. Any other failure waits for nothing.
     """
     return (
         row.status == GradingStatus.SYSTEM_ERROR
@@ -59,9 +57,9 @@ def start_waits(ctx: Context, row: Grading) -> bool:
 
 
 async def _first_to_notice(ctx: Context, grading: uuid.UUID) -> bool:
-    """Whether this reader is the first in this process, in `NOTICED_KEPT`,
+    """Whether this caller is the first in this process, in `NOTICED_KEPT`,
     to find the grading failed: the first one's claim is kept, and every
-    later reader is handed it and not its own.
+    later caller is handed it and not its own.
     """
     mine = object()
 
@@ -75,15 +73,14 @@ async def retry_by_itself(ctx: Context, grading: uuid.UUID) -> Grading | None:
     """The retry the platform makes by itself of a grading that ended in
     `system_error`, a new attempt marked `automatic` against the publication
     it graded against, or none when there is nothing to retry: the grading
-    is not the latest attempt of its submission any more, does not read as a
-    system error, its run could not be started and it still waits
-    (`start_waits`), staff ended it, it was itself such a retry, or another
+    is not the latest attempt of its submission any more, is not a system
+    error, its run could not be started and it still waits
+    (`start_waits`), staff ended it, it scores a row that was cancelled,
+    it was itself such a retry, or another
     attempt is still being graded. The task and the submission's attempts
     are held as a staff retry holds them, so two of these at once, or one
     beside a staff retry, a cancel or a rejudge, make one attempt between
-    them. One that reads failed only because it is overdue or lost is ended
-    first, with the reason written on its row, its run cancelled at the CI
-    once this commits. A submission with no result is graded again only
+    them. A submission with no result is graded again only
     while its entrant has room under the task's `submissions.max`, and
     otherwise its new attempt ends `over_limit` (`_over_limit`). The new attempt belongs
     to the regrade the failed one belonged to.
@@ -92,18 +89,18 @@ async def retry_by_itself(ctx: Context, grading: uuid.UUID) -> Grading | None:
     if found is None or found.automatic:
         return None
     await timelines.hold_task(ctx, TaskId(found.task_id))
-    gone = await lost(ctx, [found])
     attempts = await _line(ctx, found)
     row = next(attempt for attempt in attempts if attempt.id == grading)
     if row.automatic or any(other.attempt > row.attempt for other in attempts):
         return None
-    if status_of(ctx, row, gone) is not GradingStatus.SYSTEM_ERROR or start_waits(ctx, row):
+    if row.status != GradingStatus.SYSTEM_ERROR or start_waits(ctx, row):
         return None
-    if any(status_of(ctx, other, gone) in UNFINISHED for other in attempts):
+    if await scored_cancelled(ctx, row):
         return None
-    over = await _over_limit(ctx, row, attempts, gone)
-    _settle(ctx, row, gone)
-    made = attempt_history._next_attempt(
+    if any(GradingStatus(other.status) in UNFINISHED for other in attempts):
+        return None
+    over = await _over_limit(ctx, row, attempts)
+    made = await attempt_history._next_attempt(
         ctx,
         row,
         PublicationId(row.publication_id),

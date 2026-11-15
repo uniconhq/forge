@@ -48,7 +48,7 @@ from sqlalchemy import func, select, text, tuple_
 
 from forge.db.tables import Upload as UploadRow
 from forge.domain import uploads as rules
-from forge.domain.content import check_path
+from forge.domain.content import check_written_path
 from forge.domain.definitions import FILE_CEILING, SUBMISSION_CEILING
 from forge.domain.errors import (
     Forbidden,
@@ -208,7 +208,7 @@ async def task_file_slot(
     (`publications.save`), so nothing is in the repository until then.
     """
     require(organiser, task_scope(task), Role.MANAGER)
-    checked = check_path(path)
+    checked = check_written_path(path)
     name = checked.rsplit("/", 1)[-1]
     problem = (
         rules.filename_problem(name) or rules.digest_problem(sha256) or rules.size_problem(size)
@@ -693,7 +693,7 @@ async def workflow_file_slot(
     sha256: str,
     content_type: str | None = None,
 ) -> Slot:
-    checked = check_path(path)
+    checked = check_written_path(path)
     problem = next(
         (found for part in checked.split("/") if (found := rules.filename_problem(part))), None
     )

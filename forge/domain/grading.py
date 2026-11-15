@@ -1,55 +1,35 @@
 """Grading as the package and the port describe it: where one grading of one
-submission stands, the runs and agents at the CI, what one pipeline of a
-grading is, the requests the CI makes about one and the answer it is
-given, the token each of its steps is handed, and the clock a run keeps to.
+submission stands, the run the CI holds for it, what that run reads as,
+and the clocks a grading keeps to.
 
-A step of a grading proves who it is with a token derived from
-`UNICON_TOKEN_ENCRYPTION_KEY`, the grading's id, its attempt and the step's
-name (`step_token`), so the token is not stored: the step's row keeps its
-SHA-256. A retry or a rejudge is a new row with a new id, so it is handed
-new tokens.
+A grading is one run of its task's `grade.yml`, `save.yml` for a save
+row or `score.yml` for a score row, dispatched once at the publication's
+version (`Dispatch`) with its `run` input (`RunInput`). The CI gives back
+the run's id and number (`Run`). Once the run has ended (`RunState.ended`), forge reads each
+step's artifact itself (`forge.services.run_read`).
 
-The times agree with each other and with the CI. A machine gives one run
-`RUN_TIMEOUT`, the longest the CI lets a run take, which the deployment
-sets to 30 minutes. Of that, the checkout is allowed `CHECKOUT_ALLOWANCE`
-and the report `REPORT_ALLOWANCE`, which leaves `WALL_CEILING` for the
-steps: what a pipeline's steps may take is their time limits summed with a
-margin for each container and one for the run (`wall_of`), which a save
-refuses above the ceiling (`forge.domain.run_plan`).
+What a pipeline's steps may take is their time limits summed with a margin
+for each container and one for the run (`wall_of`), which a save refuses
+above `WALL_CEILING` (`forge.domain.run_plan`).
 
 A plan must also fit a machine: every step's memory and GPUs within what the
 machines a task may run on have, and no step reaching the network on a
-machine that gives none. Until computes advertise their machines (feature
-12), every task runs on the platform's pool (`run_machine`), no GPU and no
-network. A run's deadline is written when its first step asks for its job,
-the wall clock and the reporting allowance after it, so a run that waited
-for a machine loses none of its time.
+machine that gives none. Every task runs on the platform's machines
+(`run_machine`), no GPU and no network.
 
-A grading that is past what each of its states may take reads as a system
-error, whatever its row still says, so nothing waits for ever and it is
-tried again (`overdue`): one still `queued` `START_WAIT` after it
-was made, since its run is started as soon as it is committed; one
-`dispatched` `MACHINE_WAIT` after its run was started, a run no machine took
-or whose first step never asked for its job; and one `running` past its
-deadline, whose tokens are refused from then on.
+A grading ends by the sweep (`forge.services.gradings.sweep`): once its
+run has ended and forge has read it, or as a system error when it was
+`queued` past `START_WAIT`, or its run never began on a machine or is
+gone. The CI times each job; forge's only clocks are `START_WAIT` and
+`MACHINE_WAIT`.
 
-A `dispatched` grading may also have a run the CI has lost: one it dropped
-for good after the machine it handed the run to went quiet, while still
-saying the run waits (the CI's implementation names the case it knows).
-Waiting long is not being lost: at a contest's start a run can wait a
-quarter of an hour behind others. So the CI is asked where the run is
-(`RunState`) once the grading has been `dispatched` `LOST_CHECK_AFTER`; a
-run the CI no longer holds reads as a system error, `LOST`, like an
-overdue one.
-
-A grading that ends in `system_error` is tried again once by itself, by
-whatever finds it so: the CI's report, a start that fails, or a read that
-finds it overdue or lost. The attempt that makes is marked `automatic`, and
-one so marked is not tried again by itself, so a second failure waits for
-staff. Staff end it by retrying it, as often as they like, or, when a retry
-would only repeat the fault, by cancelling it with a sentence its contestant
-reads (`cancel_reason`, at most `CANCEL_REASON_MAX` characters), which ends
-its submission for good: it is graded again by nothing.
+A grading that ends in `system_error` is tried again once by itself. The
+attempt that makes is marked `automatic`, and one so marked is not tried
+again by itself, so a second failure waits for staff. Staff end it by
+retrying it, as often as they like, or, when a retry would only repeat the
+fault, by cancelling it with a sentence its contestant reads
+(`cancel_reason`, at most `CANCEL_REASON_MAX` characters), which ends its
+submission for good: it is graded again by nothing.
 
 Of a submission's attempts, the latest that finished with a result counts,
 until a newer one finishes with one: a failure or a cancel never takes a
@@ -63,62 +43,46 @@ most, so the first `max` to get a result are the ones that count. Without
 room the new attempt ends `over_limit` at once, run by nothing.
 """
 
-import base64
-import hashlib
-import hmac
 import math
+import re
 import uuid
-from collections.abc import Awaitable, Callable, Collection, Mapping
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from enum import StrEnum
-from typing import Any
 
-from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.kdf.hkdf import HKDF
-
+from forge.domain import exact_json
 from forge.domain.errors import InvalidReason
-from forge.domain.ids import AgentId, OrgId, RunId, SubmissionId, VersionId
+from forge.domain.ids import OrgId, PublicationId, RunId, SubmissionId, VersionId
 
-STEP_INFO = b"unicon-grading-step"
-
-PLATFORM_POOL = "pool:platform"
-"""The label every run is pinned to until orgs bring machines of their own:
-only a machine the platform controls declares it."""
-BOXED_SHAPE = "shape:rootless"
-"""The label a task's pipeline holding an `exec` step
-carries beside its pool's, so only a machine of the shape phase 4.1 picked
-takes it: Woodpecker's labels pick a machine for a whole pipeline."""
-SIZE_LABEL = "size"
-"""The label naming the slot a task's pipeline needs, `size:<slot>`."""
-CHECKOUT = "submission"
-"""The workspace folder the entrant's checkout goes in, beside ours, so
-nothing they commit lands in a step's folder (#646)."""
-
-RUN_TIMEOUT = timedelta(minutes=30)
 CHECKOUT_ALLOWANCE = timedelta(minutes=4)
-REPORT_ALLOWANCE = timedelta(minutes=1)
-WALL_CEILING = RUN_TIMEOUT - CHECKOUT_ALLOWANCE - REPORT_ALLOWANCE
+"""What a step's job is allowed for its checkout, on top of its wall time."""
+WALL_CEILING = timedelta(minutes=25)
 BASE_WALL = timedelta(seconds=60)
 STEP_OVERHEAD = timedelta(seconds=15)
 START_WAIT = timedelta(minutes=5)
 MACHINE_WAIT = timedelta(hours=2)
-LOST_CHECK_AFTER = timedelta(minutes=2)
 NEVER_STARTED = "The grading never started."
-NEVER_BEGAN = "The grading did not begin within two hours of being started."
-OVERDUE = "The grading did not finish before its deadline."
-LOST = "The machine that grades lost this grading before it began."
+NEVER_BEGAN = "The grading's run never began on a machine."
+GONE = "The grading's run is gone from the grading service."
+
+GRADE_FILE = "grade.yml"
+SAVE_FILE = "save.yml"
+SCORE_FILE = "score.yml"
+WORKFLOW_FILES = {"grading": GRADE_FILE, "save": SAVE_FILE, "score": SCORE_FILE}
+"""The file a grading row's run runs, by the row's pipeline."""
+EXEC_LABEL = "unicon-exec-{slot}"
+"""The label of the machines of one slot size."""
+SLOT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+"""A slot's name, a label's value as a machine's agent declares it."""
 
 
 @dataclass(frozen=True, slots=True)
 class Slot:
-    """One size of a grading machine's slots: its name, the value of the
-    `size` label its agents and the pipelines it fits carry, its cores, the
-    most boxes a stage of a pipeline in it runs at once, and its memory in
-    megabytes. The sizes are one table in deploy's settings
-    (`machine/slots.json`), which a machine's setup reads to share its
-    cores and memory out among agents, one per slot, and the forge reads
-    as `UNICON_SLOT_SIZES`.
+    """One size of a grading machine's slots: its name, which its machines'
+    label carries (`EXEC_LABEL`), its cores, and its memory in megabytes.
+    The sizes are one table in deploy's settings (`machine/slots.json`),
+    which the forge reads as `UNICON_SLOT_SIZES`.
     """
 
     name: str
@@ -152,26 +116,107 @@ def run_machine(slots: Collection[Slot]) -> Machine:
     return Machine(memory_mb=ordered[-1].memory_mb, gpus=0, network=False, slots=ordered)
 
 
-class RunState(StrEnum):
-    """Where the CI has a run: `queued`, waiting for a machine; `taken` by a
-    machine; `finished`; or `lost`, a run the CI says is unfinished and holds
-    in no queue, or does not know at all.
-    """
+@dataclass(frozen=True, slots=True)
+class Dispatch:
+    """What one grading's run is started with; `results` is the link a
+    score row's `fetch` reads."""
 
-    QUEUED = "queued"
-    TAKEN = "taken"
-    FINISHED = "finished"
-    LOST = "lost"
+    grading: uuid.UUID
+    org: OrgId
+    publication: PublicationId
+    workflow: str
+    submission: SubmissionId | None
+    submission_version: VersionId | None
+    results: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Run:
+    """A run the CI started: its id, and its number among its task's runs."""
+
+    id: RunId
+    number: int
+
+
+DONE_STATUSES = frozenset({"success", "failure", "cancelled", "skipped"})
+"""The statuses of a run whose every job is done (Forgejo's `DoneStatuses`)."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunState:
+    """Where the CI has a run: its status, when a machine first began it,
+    none until then, and when its status last changed."""
+
+    status: str
+    started: datetime | None
+    updated: datetime
+
+    def ended(self, now: datetime) -> bool:
+        """Whether the run is over: done, or quiet for `MACHINE_WAIT`, which
+        no healthy grading is, since `updated` moves only with the status."""
+        return self.status in DONE_STATUSES or now >= self.updated + MACHINE_WAIT
+
+
+DISPATCH_INPUT_MAX = 64 * 1024
+"""The most bytes forge sends as one dispatch input."""
+
+
+@dataclass(frozen=True, slots=True)
+class RunInput:
+    """What a run takes beside its files, as its `run` input: its runs' ids
+    in the task's order, which the files' per-run values line up with, the
+    ones done first (#649), as the released split says when the grading
+    takes it, the slot its machines' label names, and each step job's
+    minutes and memory in MB by its path."""
+
+    runs: Sequence[str]
+    early: Sequence[str]
+    exec_slot: str
+    minutes: Mapping[str, int]
+    memory: Mapping[str, int]
+
+    def text(self, submission_repo: str, submission_commit: str) -> str:
+        """The `run` input, the submission's repo and commit empty for a
+        save. `ValueError` past `DISPATCH_INPUT_MAX`, or for a slot not
+        named as a slot is."""
+        if not SLOT_NAME.fullmatch(self.exec_slot):
+            raise ValueError(f"{self.exec_slot!r} is not a slot's name")
+        found = exact_json.dumps(
+            {
+                "submission_repo": submission_repo,
+                "submission_commit": submission_commit,
+                "exec_slot": self.exec_slot,
+                "minutes": dict(self.minutes),
+                "memory": dict(self.memory),
+                "runs": list(self.runs),
+                "early": list(self.early),
+            }
+        )
+        if len(found.encode()) > DISPATCH_INPUT_MAX:
+            raise ValueError(f"the run input is over {DISPATCH_INPUT_MAX} bytes")
+        return found
+
+
+@dataclass(frozen=True, slots=True)
+class Artifact:
+    """One artifact of a run as the CI lists it: its id, name, size in
+    bytes, and whether it has expired."""
+
+    id: int
+    name: str
+    size: int
+    expired: bool = False
 
 
 class GradingStatus(StrEnum):
     """Where one grading stands. `queued` waits for its run to be started,
     which happens as soon as the request that made it commits; `dispatched`
-    is held by the CI, waiting for a machine or checking out; `running` has
-    had a step ask for its job. It ends `done` with a result,
-    `system_error`, a grading that failed for a reason of the platform's,
-    never a grade: its run could not be started, or did not report before
-    its deadline; `cancelled`, by staff ending one in `system_error`, or
+    is held by the CI, waiting for a machine; `running` has had a job of its
+    run taken by a machine. It ends `done` with a result, `system_error`, a
+    grading that failed for a reason of the platform's, never a grade: its
+    run could not be started, never began, is gone, or a step of it gave
+    nothing or what it gave did not read;
+    `cancelled`, by staff ending one in `system_error`, or
     by a rejudge replacing one still being graded; or `over_limit`, made to
     grade a delayed submission again and ended at once, run by nothing,
     since its entrant had no room left under the task's `submissions.max`.
@@ -198,8 +243,6 @@ STATUS_WORDS = {
 
 
 UNFINISHED = (GradingStatus.QUEUED, GradingStatus.DISPATCHED, GradingStatus.RUNNING)
-AT_THE_CI = (GradingStatus.DISPATCHED, GradingStatus.RUNNING)
-"""The statuses of a grading whose run the CI holds."""
 FINISHED = (
     GradingStatus.DONE,
     GradingStatus.CANCELLED,
@@ -209,32 +252,6 @@ FINISHED = (
 WAITING = (GradingStatus.QUEUED, GradingStatus.DISPATCHED)
 """The statuses of a grading waiting for a machine to begin it, which a
 contest's queue depth counts."""
-
-
-def overdue(
-    status: GradingStatus,
-    *,
-    created_at: datetime,
-    dispatched_at: datetime | None,
-    deadline: datetime | None,
-    now: datetime,
-    lost: bool = False,
-) -> str | None:
-    """Why a grading is past what its state may take at `now`, or none while
-    it is not. `lost` says the CI was asked and holds the run no more.
-    """
-    match status:
-        case GradingStatus.QUEUED if now >= created_at + START_WAIT:
-            return NEVER_STARTED
-        case GradingStatus.DISPATCHED if (
-            dispatched_at is not None and now >= dispatched_at + MACHINE_WAIT
-        ):
-            return NEVER_BEGAN
-        case GradingStatus.DISPATCHED if lost:
-            return LOST
-        case GradingStatus.RUNNING if deadline is not None and now >= deadline:
-            return OVERDUE
-    return None
 
 
 CANCEL_REASON_MAX = 500
@@ -292,127 +309,6 @@ def room(places: Mapping[int, Place], limit: int, asking: Collection[int]) -> fr
     return frozenset(found)
 
 
-def worth_asking(status: GradingStatus, dispatched_at: datetime | None, now: datetime) -> bool:
-    """Whether to ask the CI whether it still holds a grading's run: one
-    `dispatched` for `LOST_CHECK_AFTER`, long enough for the CI to have
-    queued it and a machine's claim on it to have lapsed, and not yet past
-    `MACHINE_WAIT`, which says it is overdue without asking.
-    """
-    return (
-        status is GradingStatus.DISPATCHED
-        and dispatched_at is not None
-        and dispatched_at + LOST_CHECK_AFTER <= now < dispatched_at + MACHINE_WAIT
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class Enrolment:
-    """A newly enrolled agent and the token it identifies itself with. The
-    token exists only in this value.
-    """
-
-    agent: AgentId
-    token: str
-
-
-@dataclass(frozen=True, slots=True)
-class InboundRequest:
-    """A request the CI made to the platform, as it arrived: its method, its
-    target, the path and query exactly as sent, its headers, looked up
-    whatever their case, and its body, byte for byte, since what proves it
-    the CI's covers them.
-    """
-
-    method: str
-    target: str
-    headers: Mapping[str, str]
-    body: bytes
-
-
-@dataclass(frozen=True, slots=True)
-class InboundAnswer:
-    """What the platform answers the CI with: the body and its media type."""
-
-    body: bytes
-    content_type: str
-
-
-@dataclass(frozen=True, slots=True)
-class PipelineRun:
-    """One pipeline of a task's grading (phase 4.9), in the platform's
-    words: the grading's row, the org on whose dispatch repository it runs,
-    the commit the publication froze, the submission with the version its
-    files went in with, none for a save, and the label of the machines that
-    may take it.
-    """
-
-    grading: uuid.UUID
-    org: OrgId
-    publication_version: VersionId
-    submission: SubmissionId | None
-    submission_version: VersionId | None
-    compute: str
-
-
-@dataclass(frozen=True, slots=True)
-class PipelineStepSpec:
-    """One Woodpecker step of a pipeline: its name, its image by digest, its
-    settings, whether it takes the org's cache, the user its container runs
-    as, none for a step that runs as its image says, and whether it runs
-    whatever the steps before it ended with, as the report step does.
-    """
-
-    name: str
-    image: str
-    settings: Mapping[str, Any]
-    cache: bool = False
-    user: int | None = None
-    always: bool = False
-
-
-@dataclass(frozen=True, slots=True)
-class PipelineSpec:
-    """What a pipeline runs, read from the platform's records as it is
-    started: the image its checkout of the submission is made with, its
-    steps in order, the report's last, the labels of the machines that may
-    take it, and whether it checks the submission out at all, which it
-    does only when one of its steps reads an entrant input.
-    """
-
-    clone_image: str
-    steps: tuple[PipelineStepSpec, ...]
-    labels: tuple[str, ...]
-    clones: bool
-
-
-PipelineLookup = Callable[
-    [str | None, OrgId, RunId | None], Awaitable[tuple[PipelineRun, PipelineSpec]]
-]
-"""How an implementation whose CI asks what a pipeline is finds it: by the
-grading id the pipeline names, as it was given, the org whose dispatch
-repository the CI asks about, and the run the CI names, if any: on a
-restart, the run restarted. It answers only for a grading whose pipeline
-is being started, and refuses anything else, so what runs comes from the
-platform's records and never from the request."""
-
-
-def step_token(key: bytes, grading: uuid.UUID, attempt: int, step: str) -> str:
-    """The token one Woodpecker step of a task's grading asks its door
-    with: `base64url(HMAC-SHA256(k, "step:<grading>:<attempt>:<step>"))`,
-    `k` derived from the key by HKDF-SHA256 under `STEP_INFO`, so it names
-    the row, the attempt and the step, and no other step's door takes it.
-    """
-    derived = HKDF(algorithm=hashes.SHA256(), length=32, salt=None, info=STEP_INFO).derive(key)
-    message = b":".join((b"step", str(grading).encode(), str(attempt).encode(), step.encode()))
-    mac = hmac.new(derived, message, hashlib.sha256).digest()
-    return base64.urlsafe_b64encode(mac).decode().rstrip("=")
-
-
-def token_hash(token: str) -> bytes:
-    """What a step's row keeps of its step token."""
-    return hashlib.sha256(token.encode()).digest()
-
-
 def wall_of(time_ms: Collection[int]) -> int:
     """How long a run of containers with these time limits may take, in
     seconds: the limits summed, with a margin for each container and one for
@@ -420,10 +316,3 @@ def wall_of(time_ms: Collection[int]) -> int:
     """
     margin = BASE_WALL + STEP_OVERHEAD * len(time_ms)
     return max(1, math.ceil(sum(time_ms) / 1000 + margin.total_seconds()))
-
-
-def run_deadline(began_at: datetime, wall: int) -> datetime:
-    """The deadline of a pipeline whose first step asked for its job at
-    `began_at` with `wall` seconds to grade.
-    """
-    return began_at + timedelta(seconds=wall) + REPORT_ALLOWANCE

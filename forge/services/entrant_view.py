@@ -43,35 +43,27 @@ from forge.domain.definitions import (
     CONTEST_FILE,
     PUBLIC_FOLDER,
     STATEMENT_FILE,
-    TASK_FILE,
     ContestDefinition,
     ContestTask,
     TaskDefinition,
     parse_contest,
-    parse_task,
     statement_written,
 )
 from forge.domain.errors import InvalidPath, NotFound, PortError, PublicFileTooLarge, Rejected
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId, VersionId, WorkflowId
-from forge.domain.plan_basics import PLAN_PATH
 from forge.domain.publication_record import Publication
 from forge.domain.run_plan import RunPlan
 from forge.domain.run_results import compilers
-from forge.domain.run_task import RUNS_PATH, Run, RunsFile
+from forge.domain.run_task import Run, RunsFile
 from forge.domain.submissions import Field, run_fields_of
 from forge.domain.types import Type
 from forge.domain.uploads import Door
-from forge.domain.workflow_definition import (
-    WORKFLOW_FILE,
-    RunOutput,
-    RunWorkflow,
-    parse_run_workflow,
-)
+from forge.domain.workflow_definition import RunOutput, RunWorkflow, run_workflow_of
 from forge.domain.yaml_models import InvalidDefinition
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import names, org_accounts
+from forge.services import names, org_accounts, task_files, workflow_boxes
 
 log = get_logger(__name__)
 
@@ -136,10 +128,8 @@ async def task(
     if not publications:
         return None
     latest = publications[-1]
-    found = await ctx.forge.content.read_file(PLATFORM, task, TASK_FILE, at=latest.version)
-    try:
-        definition = parse_task(found.content)
-    except InvalidDefinition:
+    definition = await task_files.definition_at(ctx, task, latest.version)
+    if definition is None:
         return None
     every = tuple(publications)
     if settings is None:
@@ -248,23 +238,14 @@ class RunsHeld:
 
 
 async def runs_held(ctx: Context, published: PublishedTask) -> RunsHeld:
-    """The runs and plan of a task's latest publication, read
-    once, since a publication never changes. A publication's runs file and
-    plan always read, as its save wrote them, so one that does not fails
-    loudly.
+    """The runs and plan of a task's latest publication, worked out
+    once, since a publication never changes.
     """
     version = published.publication.version
 
     async def read() -> RunsHeld:
-        found = await ctx.forge.content.read_file(PLATFORM, published.id, RUNS_PATH, at=version)
-        planned = await ctx.forge.content.read_file(PLATFORM, published.id, PLAN_PATH, at=version)
-        plan = RunPlan.from_bytes(planned.content)
-        return held(
-            published.definition,
-            RunsFile.from_bytes(found.content),
-            plan,
-            await workflow_of(ctx, plan),
-        )
+        runs, plan = await _planned(ctx, published.id, version)
+        return held(published.definition, runs, plan, await workflow_of(ctx, plan))
 
     key = f"published.runs.{published.id}.{version}"
     return await ctx.memo.remembered(key, FORM_KEPT, read)
@@ -300,37 +281,33 @@ def held(
 
 async def workflow_of(ctx: Context, plan: RunPlan) -> RunWorkflow:
     """The workflow the plan pinned, whose outputs' titles and units and
-    inputs' types a result reads. A publication's workflow reads, as its
-    save wrote it.
+    inputs' types a result reads.
     """
-    found = await ctx.forge.workflows.read_workflow_at(
-        PLATFORM,
-        WorkflowId(plan.workflow.id),
-        VersionId(plan.workflow.commit),
-        WORKFLOW_FILE,
+    return run_workflow_of(
+        await workflow_boxes.request_at(
+            ctx, PLATFORM, WorkflowId(plan.workflow.id), VersionId(plan.workflow.commit)
+        )
     )
-    return parse_run_workflow(found.content)
+
+
+async def _planned(ctx: Context, task: TaskId, version: VersionId) -> tuple[RunsFile, RunPlan]:
+    try:
+        found = await task_files.published_at(ctx, task, version)
+    except ValueError as error:
+        raise Rejected(f"The publication of {task} at {version} does not read: {error}") from None
+    return found.runs, found.plan
 
 
 async def plan_at(ctx: Context, task: TaskId, version: VersionId) -> RunPlan:
-    """The plan of a task's publication at `version`, read once, since
-    a publication never changes."""
-
-    async def read() -> RunPlan:
-        found = await ctx.forge.content.read_file(PLATFORM, task, PLAN_PATH, at=version)
-        return RunPlan.from_bytes(found.content)
-
-    return await ctx.memo.remembered(f"published.plan_at.{task}.{version}", FORM_KEPT, read)
+    """The plan of a task's publication at `version`."""
+    return (await _planned(ctx, task, version))[1]
 
 
 async def form(ctx: Context, published: PublishedTask) -> TaskForm:
     """The task's form at its latest publication, read from its plan."""
 
     async def read() -> TaskForm:
-        found = await ctx.forge.content.read_file(
-            PLATFORM, published.id, PLAN_PATH, at=published.publication.version
-        )
-        planned = RunPlan.from_bytes(found.content)
+        planned = await plan_at(ctx, published.id, published.publication.version)
         parts = {name: each.parts for name, each in planned.entrant.items() if each.parts}
         return TaskForm(run_fields_of(planned.entrant, published.definition.inputs), parts)
 
@@ -469,12 +446,8 @@ async def head_public_file(ctx: Context, task: TaskId, path: str) -> PublicFile:
 
 
 async def _shown_at_head(ctx: Context, task: TaskId, path: str, version: VersionId) -> bool:
-    try:
-        found = await ctx.forge.content.read_file(PLATFORM, task, TASK_FILE, at=version)
-        definition = parse_task(found.content)
-    except NotFound, InvalidDefinition:
-        return False
-    return shown_now(definition, path)
+    definition = await task_files.definition_at(ctx, task, version)
+    return definition is not None and shown_now(definition, path)
 
 
 @dataclass(frozen=True, slots=True)

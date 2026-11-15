@@ -35,15 +35,6 @@ by the names a program sees them under, the programs a step runs side by
 side, and the pipes between them."""
 SCALARS = frozenset({Type.TEXT, Type.NUMBER, Type.BOOLEAN, Type.ENUM})
 FILES = frozenset({Type.FILE, Type.FOLDER})
-RETIRED_TYPES = {
-    "code": "This type is no longer used: give a program as a file input, and its language "
-    "as an enum input.",
-    "file[]": "This type is now called folder.",
-    "dataset": "This type is no longer used: use file or folder instead.",
-    "jupyter": "This type is no longer used: use file instead.",
-    "tests": "Tests are no longer an input: the task repeats the workflow over its tests with "
-    "repeat.",
-}
 
 
 def declared(value: object) -> object:
@@ -51,14 +42,3 @@ def declared(value: object) -> object:
     anything else is left as it is for the model to read.
     """
     return {"type": value} if isinstance(value, str) else value
-
-
-def retired_type(value: object) -> bool:
-    """Whether a declaration names a type the format no longer has."""
-    found = value.get("type") if isinstance(value, dict) else value
-    return isinstance(found, str) and found in RETIRED_TYPES
-
-
-def retired_type_message(value: object) -> str:
-    found = value.get("type") if isinstance(value, dict) else value
-    return RETIRED_TYPES.get(str(found), "Unicon does not know this type.")

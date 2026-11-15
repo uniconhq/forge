@@ -16,7 +16,6 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from forge.adapters.ci.fake import token_in
 from forge.adapters.fakes import FakeForge
 from forge.domain.errors import (
     Conflict,
@@ -87,12 +86,11 @@ async def test_create_makes_the_org_before_it_answers(
     assert 7 in org.roles[(Scope("acme"), Role.ADMIN)]
     account = fake.state.user_named("unicon-ci-acme")
     assert account.id in org.account_members
-    assert fake.ci.ci_users == {"unicon-ci-acme": 1}
+    assert fake.ci.checkout_keys == {ACME: "unicon-ci-acme"}
     async with setup.unit_of_work() as ctx:
         identity = await org_accounts.identity(ctx, ACME)
     assert identity.org == "acme"
     assert fake.state.tokens[identity.forge_token] == account.id
-    assert fake.ci.ci_tokens[token_in(identity.ci_state)] == "unicon-ci-acme"
 
 
 async def test_a_second_create_of_the_same_name_is_a_conflict(setup: Setup, ada: Session) -> None:
@@ -223,16 +221,16 @@ async def test_the_org_is_undone_in_the_reverse_of_the_order_it_was_made(
     def broken(*args: Any, **kwargs: Any) -> Any:
         raise Unavailable("the CI went away")
 
-    # The sign-in fails after the account's user at the CI was made, so the
-    # set-up stops partway and is torn down whole.
-    monkeypatch.setattr(fake.grading, "_sign_in", broken)
+    # Setting the org up at the CI, the last step, fails, so every step
+    # before it is torn down.
+    monkeypatch.setattr(fake.grading, "set_up_org", broken)
     with pytest.raises(Unavailable):
         await orgs.create(setup, ada, ACME, description="Acme")
 
     assert fake.calls_to("create_user")
     assert [call.operation for call in fake.calls if call.operation in REMOVALS] == REMOVALS
     assert fake.calls_to("tear_down_org")[0].arguments == {"org": "acme"}
-    assert fake.ci.ci_users == {}
+    assert fake.ci.checkout_keys == {}
     (deleted,) = fake.calls_to("delete_user")
     assert deleted.arguments["user_id"] not in fake.state.users
     assert fake.calls_to("delete_org")[0].arguments == {"name": "acme"}
@@ -270,7 +268,7 @@ async def test_a_removal_that_fails_is_logged_and_the_steps_own_error_is_raised(
     async def down(*args: Any, **kwargs: Any) -> Any:
         raise Unavailable("the forge went away")
 
-    monkeypatch.setattr(fake.grading, "_sign_in", refused)
+    monkeypatch.setattr(fake.grading, "set_up_org", refused)
     monkeypatch.setattr(fake.orgs, "delete_org", down)
     with pytest.raises(Rejected) as failed:
         await orgs.create(setup, ada, ACME, description="Acme")
@@ -287,11 +285,11 @@ async def test_a_removal_that_fails_is_logged_and_the_steps_own_error_is_raised(
     assert logged(caplog, "orgs.undone") == []
     assert "acme" in fake.state.orgs
     assert all(user.username != "unicon-ci-acme" for user in fake.state.users.values())
-    assert fake.ci.ci_users == {}
+    assert fake.ci.checkout_keys == {}
     await _nothing_recorded(setup, "acme")
 
 
-async def test_a_ci_set_up_that_cannot_be_undone_is_logged_by_the_accounts_name(
+async def test_a_ci_set_up_that_cannot_be_undone_is_logged_by_the_orgs_name(
     setup: Setup,
     fake: FakeForge,
     ada: Session,
@@ -306,13 +304,13 @@ async def test_a_ci_set_up_that_cannot_be_undone_is_logged_by_the_accounts_name(
     async def down(*args: Any, **kwargs: Any) -> Any:
         raise Unavailable("the CI went away")
 
-    monkeypatch.setattr(fake.grading, "_sign_in", refused)
+    monkeypatch.setattr(fake.grading, "set_up_org", refused)
     monkeypatch.setattr(fake.grading, "tear_down_org", down)
     with pytest.raises(Rejected):
         await orgs.create(setup, ada, ACME, description="Acme")
 
     (left,) = logged(caplog, "orgs.undo_left")
-    assert (left["kind"], left["key"]) == ("ci_user", "unicon-ci-acme")
+    assert (left["kind"], left["key"]) == ("ci_org", "acme")
 
 
 async def test_a_commit_that_fails_after_every_step_removes_what_they_made(
@@ -355,11 +353,9 @@ async def test_the_service_accounts_password_is_never_written_or_logged(
         blob = value if isinstance(value, bytes) else str(value).encode()
         assert password.encode() not in blob
         assert identity.forge_token.encode() not in blob
-        assert identity.ci_state.encode() not in blob
-        assert token_in(identity.ci_state).encode() not in blob
     assert row["username"] == "unicon-ci-acme"
     assert row["forge_user_id"] == account.id
-    assert fake.ci.ci_users == {"unicon-ci-acme": 1}
+    assert fake.ci.checkout_keys == {ACME: "unicon-ci-acme"}
 
 
 async def _organiser(

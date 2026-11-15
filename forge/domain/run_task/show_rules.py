@@ -1,3 +1,4 @@
+import hashlib
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -22,6 +23,12 @@ _ALWAYS_SHOWN = (
     "{name} is already shown always, which shows it after the deadline and once results "
     "are released too. Remove this one."
 )
+
+
+def run_id_of(canonical_key: str) -> str:
+    """A run's id: a short hash of its key, so the same key has the same id
+    in every version."""
+    return hashlib.sha256(canonical_key.encode()).hexdigest()[:12]
 
 
 def canonical(key: Mapping[str, object]) -> str:

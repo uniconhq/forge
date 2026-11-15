@@ -26,7 +26,7 @@ from forge.domain.program_manifest import (
     parse_program,
 )
 from forge.domain.workflow_definition import REPORT_NAME
-from forge.domain.yaml_models import InvalidDefinition, Problem, path_text
+from forge.domain.yaml_models import InvalidDefinition, Problem, load_yaml, path_text
 from tests.conftest import sibling
 
 PATH = "checker/program.yaml"
@@ -96,26 +96,6 @@ def test_a_report_of_each_kind_parses_in_the_files_order() -> None:
     assert (error.better, error.optional, error.at_most) == (Better.LOWER, True, None)
     assert (steps.type, steps.better, steps.at_least) == ("number", None, None)
     assert (note.type, note.optional) == ("text", True)
-
-
-def test_the_json_writes_every_key_and_each_bound_exactly() -> None:
-    text = "reports:\n  share: {better: higher, at_least: 0.1, at_most: 1.0000000000000000001}\n"
-    manifest = parse_program(text, PATH, own_names=EXEC_OWN_NAMES)
-
-    assert exact_json.loads(manifest.as_json()) == {
-        "reports": {
-            "share": {
-                "type": "number",
-                "optional": False,
-                "better": "higher",
-                "at_least": Decimal("0.1"),
-                "at_most": Decimal("1.0000000000000000001"),
-            }
-        }
-    }
-    assert parse_program("reports: {}\n", PATH, own_names=EXEC_OWN_NAMES).as_json() == (
-        b'{"reports": {}}'
-    )
 
 
 @pytest.mark.parametrize(
@@ -256,7 +236,7 @@ def test_the_primitive_reads_the_json_as_the_forge_parsed_it(
     module, own = checker
     manifest = parse_program(text, PATH, own_names=own)
 
-    read = read_by(module, manifest.as_json(), tmp_path)
+    read = read_by(module, exact_json.dumps(load_yaml(text)).encode(), tmp_path)
 
     assert list(read) == list(manifest.reports)
     for name, report in manifest.reports.items():

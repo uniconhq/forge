@@ -26,7 +26,7 @@ from forge.domain.uploads import pointer_text
 from forge.runtime.setup import Setup
 from forge.services import contest_home, contests, landing, task_save, uploads
 from forge.services.entrant_view import PUBLIC_MOST
-from forge.testing import prepared, register_entrant
+from forge.testing import prepared, register_entrant, save_task
 from tests.services.conftest import (
     ACME,
     RUNNING,
@@ -50,7 +50,7 @@ async def _save(setup: Setup, acme: Acme, task: TaskId, files: dict[str, bytes])
     save asks first once the contest has started.
     """
     head = await acme.fake.content.list_files(PLATFORM, task)
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         task,
@@ -210,7 +210,7 @@ async def test_an_organiser_reads_a_task_never_published_as_its_head_holds_it(
     setup: Setup, acme: Acme, public: TaskId
 ) -> None:
     unsaved = await make_task(setup, acme, "unsaved")
-    draft = await task_save.save(
+    draft = await save_task(
         setup, acme.ada, unsaved, {"public/figure.png": Edit(FIGURE)}, keep_as_draft=True
     )
     assert isinstance(draft, task_save.Draft), draft
@@ -230,7 +230,7 @@ async def test_a_file_is_read_as_the_latest_publication_holds_it_and_as_the_head
     setup: Setup, acme: Acme, public: TaskId
 ) -> None:
     head = await acme.fake.content.list_files(PLATFORM, public)
-    draft = await task_save.save(
+    draft = await save_task(
         setup,
         acme.ada,
         public,
@@ -318,7 +318,7 @@ async def test_an_upload_under_public_is_served_by_its_bytes(
     acme.fake.uploads.send(door.path, door.authorization, DATA)
     await uploads.complete(setup, ada, public, slot.id)
     head = await acme.fake.content.list_files(PLATFORM, public)
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         public,
