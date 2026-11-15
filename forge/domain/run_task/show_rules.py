@@ -48,7 +48,7 @@ def canonical(key: Mapping[str, object]) -> str:
 
 
 def holds(picked: Mapping[str, object], key: Mapping[str, object]) -> bool:
-    """Whether a group picking runs by `picked`, each value of an input the tests give
+    """Whether a group picking runs by `picked`, each value of an input set for each run
     or list of values, holds the run with `key`: one of each input's values
     is the run's, as a number by its amount (`same_value`).
     """
@@ -100,7 +100,7 @@ def results(of: str, fields: Iterable[str], columns: Collection[str]) -> bool:
     """Whether a run entry picking runs `of` and showing `fields` shows
     anything of its runs' results: always for `first_not_passed`, whose
     pick tells which run failed first, and otherwise a field that is not one
-    of the run's own inputs, `columns` the inputs the task's tests give, which are
+    of the run's own inputs, `columns` the inputs set for each run, which are
     known before any grading.
     """
     return of == FIRST_NOT_PASSED or any(name not in columns for name in fields)
@@ -139,7 +139,7 @@ def value_moment(show: ShowTimes, name: str) -> str | None:
 class ShowNames:
     """What a task's `show` may name, as its save knows the task: its values
     and its groups; the settings it gives once for every run, and of them
-    the secrets; the entrant's inputs; the inputs its tests fill
+    the secrets; the entrant's inputs; the inputs set for each run
     (`columns`); and each output of the workflow, with
     whether it is a number or text (true), a file (false), or not known yet,
     as an output of a manifest the task gives (none).
@@ -230,7 +230,7 @@ def _name_problem(kind: str, name: str, names: ShowNames) -> str | None:
             return f"{name} is the entrant's own input, which they already have. Remove it."
         if name in names.columns:
             return (
-                f"{name} is given by the tests, so each run has its own. Show it among a run's "
+                f"{name} is set for each run, so each run has its own. Show it among a run's "
                 "fields."
             )
         if not names.settings:
@@ -262,7 +262,7 @@ def _field_problem(name: str, names: ShowNames) -> str | None:
     inputs = sorted(names.columns)
     return (
         f"A run has no field {name}. Give "
-        + (f"one of the inputs its tests give, {joined(inputs)}, " if inputs else "")
+        + (f"one of the inputs set for each run, {joined(inputs)}, " if inputs else "")
         + f"{joined([*RUN_FIELDS])}, or an output of the workflow."
     )
 
@@ -308,7 +308,7 @@ def read_later(
     section 6 items 39 and 124). A value shown before the deadline may sum up
     runs a group shows after it, as `reward` does over `all`
     (SIMPLER-CORE.md 9), which is why its runs are early. A name `show`
-    does not list is free to read. `columns` are the inputs the task's tests
+    does not list is free to read. `columns` are the inputs set for each
     give, a run entry showing only those showing no result.
     """
     show = scoring.show

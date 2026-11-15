@@ -36,7 +36,7 @@ with that run as never run (stage 5 section 6, item 134).
 - **A run entry** shows the runs it picks that a row holds, with the
   fields it names and nothing else: each run with the entry's `of` and its
   place there from 1 ("sample, run 2"), never its id, which counts every
-  run of the task; its `key`, the inputs of its test the entry names;
+  run of the task; its `key`, the inputs of its run the entry names;
   and of its result, `verdict`, `passed`, `label` and
   `message` where named, and each output named, a number by the title and
   unit its workflow gives it. One `of` listed at two moments that have
@@ -178,7 +178,7 @@ def times_of(*, revealed: bool, released: bool) -> tuple[str, ...]:
 def later(scoring: Scoring, columns: Collection[str], *, released: bool) -> bool:
     """Whether nothing of a grading's results is shown during the contest:
     no value, no output and no run entry showing more than the runs'
-    inputs, `columns` the inputs the task's tests give."""
+    inputs, `columns` the inputs set for each run."""
     moments = (ALWAYS, AFTER_RELEASE) if released else (ALWAYS,)
     show = scoring.show
     return not (
@@ -199,7 +199,7 @@ def shown(
     released: bool = False,
     everything: bool = False,
     hidden: Collection[str] = (),
-    tests: Collection[str] = (),
+    columns: Collection[str] = (),
     meanings: Mapping[str, tuple[str | None, str | None]] | None = None,
     settings: Mapping[str, object] | None = None,
     kinds: Mapping[str, Type] | None = None,
@@ -212,7 +212,7 @@ def shown(
     show;
     for an entrant, whether the task's deadline has passed for everyone
     (`revealed`) and whether its results are released; with `everything`,
-    as organisers read it. `tests` is the inputs the task's tests give;
+    as organisers read it. `columns` is the inputs set for each run;
     `meanings` each output's title and unit, the name standing in where a
     title was not given; `settings` the task's settings by name, and `kinds` each workflow
     input's type, so a file or folder is told as one. Texts are as stored:
@@ -224,7 +224,7 @@ def shown(
     if everything:
         return _everything(scoring, runs, whole, self_reported, words, given, types)
     moments = times_of(revealed=revealed, released=released)
-    inputs = set(tests)
+    inputs = set(columns)
     view = whole
     unseen: frozenset[str] = frozenset()
     rows = _rows(scoring, runs, whole.grading, moments, inputs, words, types)
@@ -286,7 +286,7 @@ def task_inputs(
     *,
     revealed: bool,
     released: bool = False,
-    tests: Collection[str] = (),
+    columns: Collection[str] = (),
     settings: Mapping[str, object] | None = None,
     kinds: Mapping[str, Type] | None = None,
 ) -> TaskInputs:
@@ -296,7 +296,7 @@ def task_inputs(
     picks no run before a submission, so it shows none here.
     """
     moments = times_of(revealed=revealed, released=released)
-    inputs = set(tests)
+    inputs = set(columns)
     types = kinds or {}
     keys = {run.id: run.key for run in runs}
     by_id = {run.id: run for run in runs}

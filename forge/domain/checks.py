@@ -316,10 +316,10 @@ def check_only(definition: TaskDefinition, path: str) -> bool:
 
 
 def _task_named(definition: TaskDefinition) -> list[str]:
-    """Every text the task's settings, tests and programs give, each of
+    """Every text the task's settings, runs and programs give, each of
     which may name a task file."""
     found = [value for value in definition.inputs.values() if isinstance(value, str)]
-    for row in definition.tests:
+    for row in definition.runs:
         found += [cell for cell in row.values() if isinstance(cell, str)]
     found += _texts(definition.scoring.values)
     return found

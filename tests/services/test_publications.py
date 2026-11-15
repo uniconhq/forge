@@ -303,7 +303,7 @@ async def test_a_request_saved_reads_back_the_same_with_task_yaml_holding_none_o
     held = load_mapping(
         "task.yaml", acme.fake.state.repos[("acme", "spring.sum.task")].files[TASK_FILE]
     )
-    assert "workflow" not in held and "tests" not in held
+    assert "workflow" not in held and "runs" not in held
     assert list(held["inputs"]) == ["code", "language"]
 
 
@@ -375,7 +375,7 @@ async def test_a_save_that_changes_nothing_since_the_publication_publishes_nothi
     assert again.effect == SaveEffect(
         results_change=False,
         summary="Nobody's result changes.",
-        runs_again=("No submission runs again: the tests and how they run are the same.",),
+        runs_again=("No submission runs again: what runs, and how, is the same.",),
         scores=("No score changes.",),
         reading=("Nothing entrants read changes.",),
     )
@@ -543,11 +543,11 @@ async def test_a_run_naming_files_the_task_lacks_is_a_draft_and_the_state_recomp
     assert isinstance(draft, Draft)
     assert draft.errors == (
         {
-            "path": ("tests", 1, "input"),
+            "path": ("runs", 1, "input"),
             "message": "The task has no file tests/2.in. Add it, or give another file.",
         },
         {
-            "path": ("tests", 1, "answer"),
+            "path": ("runs", 1, "answer"),
             "message": "The task has no file tests/2.ans. Add it, or give another file.",
         },
     )
@@ -590,7 +590,7 @@ async def test_removing_a_file_a_run_names_is_a_draft_naming_it(
     assert isinstance(draft, Draft)
     assert [(path_text(error["path"]), error["message"]) for error in draft.errors] == [
         (
-            "tests[0].answer",
+            "runs[0].answer",
             "The task has no file 1.ans. Add it, or give another file.",
         )
     ]
@@ -990,7 +990,7 @@ async def test_every_save_that_publishes_once_the_contest_has_started_asks_first
         "regrades": 0,
         "results_change": False,
         "summary": "Nobody's result changes.",
-        "runs_again": ["No submission runs again: the tests and how they run are the same."],
+        "runs_again": ["No submission runs again: what runs, and how, is the same."],
         "scores": scores,
         "reading": reading,
     }
@@ -1206,7 +1206,7 @@ async def test_a_latest_publication_whose_settings_no_longer_read_is_not_called_
         await _save(setup, acme, running, {"statement.md": b"Typo fixed.\n"})
 
     assert (asked.value.extra["runs_again"], asked.value.extra["scores"][0]) == (
-        ["No submission runs again: the tests and how they run are the same."],
+        ["No submission runs again: what runs, and how, is the same."],
         "The latest publication's settings no longer read, so its scores cannot be compared: "
         "every result is scored as this save says.",
     )
@@ -1295,7 +1295,7 @@ async def test_a_published_grading_change_regrades_every_submission_and_a_points
     # Nothing runs again, though every result is scored as the save says.
     assert (points.effect.results_change, points.effect.runs_again) == (
         True,
-        ("No submission runs again: the tests and how they run are the same.",),
+        ("No submission runs again: what runs, and how, is the same.",),
     )
     first, again = await _attempts(setup)
     assert first == graded

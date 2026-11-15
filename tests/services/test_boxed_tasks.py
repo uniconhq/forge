@@ -103,7 +103,7 @@ workflow: bob/outer@v1
 inputs:
   code: entrant
   grader: grader/
-tests:
+runs:
   - {input: samples/1.in}
   - {input: tests/2.in}
 scoring:
@@ -156,7 +156,7 @@ workflow: bob/outer@v1
 inputs:
   code: entrant
   time_limit: 400
-tests:
+runs:
   - {input: tests/1.in}
   - {input: tests/2.in}
 scoring:

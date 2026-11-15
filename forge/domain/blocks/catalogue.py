@@ -24,7 +24,7 @@ a group's runs, and the check tells which form a node means from what it is
 given. A fold, a form given a group's runs (`min`, `max`, `sum`, `count`),
 reads them: its `of`
 and `where` are read once for each of them, `weights` gives a run a weight
-by the value of one input the tests give, `{<input>: {<value>: <weight>}}`, a run it
+by the value of one input set for each run, `{<input>: {<value>: <weight>}}`, a run it
 does not name weighing 1, and `missing` says what a missing report counts
 as, `skip` to leave the run out, or a number.
 

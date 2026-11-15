@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from forge.domain.definitions import AFTER_DEADLINE, AFTER_RELEASE, ALWAYS
 
 MOST_RUNS = 1000
-"""The most runs a task can have: one per test, each run
+"""The most runs a task can have: one per entry of `runs`, each run
 graded for each submission."""
 RUN_ID = re.compile(r"[A-Za-z0-9_-]+")
 """What a run's id is made of, as a path names it."""

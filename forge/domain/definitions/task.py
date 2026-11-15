@@ -53,7 +53,7 @@ class Form(Model):
     label; a default for text, a number, true or false and an enum; the
     least and the most a number may be; the options an enum offers; the
     most a file or folder input's files may total; and the parts it is
-    given in, which each test names by number.
+    given in, which each run names by number.
     """
 
     label: Line | None = None
@@ -74,7 +74,7 @@ TITLE_MOST = 60
 
 def _row_value_problem(value: object) -> str | None:
     if isinstance(value, dict) and "secret" in value:
-        return "A secret is given once, in inputs, never in a test, so a run's key never shows it."
+        return "A secret is given once, in inputs, never in a run, so a run's key never shows it."
     if value is None or isinstance(value, list | dict):
         return (
             "Give text, a number, true or false, a file or folder in the task, or a part's "
@@ -85,7 +85,7 @@ def _row_value_problem(value: object) -> str | None:
 
 @dataclass(frozen=True, slots=True)
 class Part:
-    """An entrant input's value in a test: the number of its part, from 1."""
+    """An entrant input's value in a run: the number of its part, from 1."""
 
     number: int
 
@@ -123,7 +123,7 @@ other, since a release may come before the deadline."""
 class ShownRuns(Model):
     """One entry of a moment's `runs`: the runs it picks, `of` a group, `all`
     or `first_not_passed`, and the `fields` it shows of each, each a run's
-    own input (a column of `tests`) or one of its outputs, by its name.
+    own input (a column of `runs`) or one of its outputs, by its name.
     """
 
     of: Name
@@ -172,7 +172,7 @@ class ShowTimes(Model):
 
 class Scoring(Model):
     """A task's `scoring` (SIMPLER-CORE.md 9): its groups of runs, each
-    picked by the values its tests give; its values, each a tree of blocks
+    picked by the values set for each run; its values, each a tree of blocks
     (`forge.domain.blocks`); and what entrants see when. What each reads is
     checked against the task's runs and the workflow's columns at the save
     (`forge.domain.run_task`).
@@ -199,8 +199,8 @@ class Check(Model):
 
 class TaskDefinition(Model):
     """A task request (SIMPLER-CORE.md 8 and 9): the workflow it runs, once
-    per test, each test a mapping of the inputs that change from run to run
-    to their values; the inputs it gives that workflow once or makes the
+    per entry of `runs`, each a mapping of the inputs that change from run to
+    run to their values; the inputs it gives that workflow once or makes the
     entrant's; its `scoring`, which every task has; and the `checks` graded
     at its save. `inputs` defaults to none, and `submissions` to 50 at one
     every 30 seconds.
@@ -210,30 +210,29 @@ class TaskDefinition(Model):
     workflow: Ref
     environment: Environment | None = None
     inputs: dict[str, Any] = Field(default_factory=dict)
-    tests: list[dict[str, Any]] = Field(default_factory=list)
+    runs: list[dict[str, Any]] = Field(default_factory=list)
     scoring: Scoring
     checks: list[Check] = Field(default_factory=list)
     submissions: Submissions = Submissions()
 
     @model_validator(mode="after")
-    def _check_tests(self) -> TaskDefinition:
+    def _check_runs(self) -> TaskDefinition:
         problems = Problems()
         columns = self.columns
-        for index, row in enumerate(self.tests):
+        for index, row in enumerate(self.runs):
             for name in columns:
                 if name not in row:
                     problems.add(
-                        ("tests", index),
-                        f"This test gives no value for {name}, and every test gives the same "
-                        "inputs.",
+                        ("runs", index),
+                        f"This run gives no value for {name}, and every run gives the same inputs.",
                     )
             for name, value in row.items():
                 if (problem := _row_value_problem(value)) is not None:
-                    problems.add(("tests", index, name), problem)
+                    problems.add(("runs", index, name), problem)
         problems.raise_any()
         return self
 
     @property
     def columns(self) -> list[str]:
-        """The inputs the tests give, in the order they are first given."""
-        return list(dict.fromkeys(name for row in self.tests for name in row))
+        """The inputs set for each run, in the order they are first given."""
+        return list(dict.fromkeys(name for row in self.runs for name in row))

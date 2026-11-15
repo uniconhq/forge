@@ -1,13 +1,11 @@
 """The two files an organiser defines a contest and a task with, as models:
 `contest.yaml` (TASK-FORMAT.md section 1.1) and `task.yaml` (section 1.2).
 Both are validated on every save. A key the format does not know is refused,
-so a typo is an error, and a key the format no longer has is refused at that
-key with the sentence that says what replaced it. Every error carries the
-YAML path it is at.
+so a typo is an error. Every error carries the YAML path it is at.
 
 What each file says of itself is checked here: a contest's times in order,
 each task entry's timeline in order (C1, the part that needs no task), each
-leaderboard's own rules (C3); a task's tests. What
+leaderboard's own rules (C3); a task's runs. What
 needs another file, the workflow a task names, its runs' files, an earlier
 publication or the rows' submissions, is the save's
 (`forge.domain.run_task`, `forge.services.task_save`,
@@ -97,15 +95,6 @@ from forge.domain.definitions.parsing import (
     task_of,
     title_of,
 )
-from forge.domain.definitions.retired_keys import (
-    _NO_WORTH,
-    _OLD_LEADERBOARD_KEY,
-    _OLD_LEADERBOARDS,
-    CONTEST_RETIRED,
-    WAYS_REPLACED,
-    _is_list,
-    _is_public,
-)
 from forge.domain.definitions.task import (
     AFTER_DEADLINE,
     AFTER_RELEASE,
@@ -141,7 +130,6 @@ __all__ = [
     "COLUMN_NAME",
     "CONTEST_ADMIN_KEYS",
     "CONTEST_FILE",
-    "CONTEST_RETIRED",
     "DEFAULT_MAX_SIZE",
     "DEFAULT_RATE",
     "DEFAULT_SUBMISSIONS",
@@ -159,14 +147,10 @@ __all__ = [
     "TASK_FILE",
     "UNDER",
     "VALUE_NAME",
-    "WAYS_REPLACED",
     "_ADMIN_ONLY_WORDS",
     "_FORM_WORDS",
     "_KIND_WORDS",
     "_MISSING",
-    "_NO_WORTH",
-    "_OLD_LEADERBOARDS",
-    "_OLD_LEADERBOARD_KEY",
     "_TIMES",
     "Approval",
     "Check",
@@ -205,8 +189,6 @@ __all__ = [
     "_default_problem",
     "_domain",
     "_hold_end",
-    "_is_list",
-    "_is_public",
     "_pattern",
     "_row_value_problem",
     "_rows",

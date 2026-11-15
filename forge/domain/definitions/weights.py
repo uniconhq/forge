@@ -1,6 +1,6 @@
 """A fold's `weights` keys as the values they name: a request's keys are
 text, as JSON's are, so each is given back the type of the value it names
-in the tests."""
+in `runs`."""
 
 import copy
 from collections.abc import Iterator, Mapping, Sequence
@@ -18,9 +18,9 @@ def retyped(request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _retype_weights(settings: dict[str, Any]) -> None:
-    """Each `weights` key a fold names a value of an input the tests give by, as that
+    """Each `weights` key a fold names a value of an input set for each run by, as that
     value's own type: the number 1 for a number input's 1, not the text."""
-    repeated = _repeated(settings.get("tests"))
+    repeated = _repeated(settings.get("runs"))
     scoring = settings.get("scoring")
     formulas = scoring.get("values") if isinstance(scoring, Mapping) else None
     if not isinstance(formulas, Mapping):
@@ -49,9 +49,9 @@ def _nodes(value: object) -> Iterator[dict[str, Any]]:
             yield from _nodes(item)
 
 
-def _repeated(tests: object) -> dict[str, list[object]]:
+def _repeated(runs: object) -> dict[str, list[object]]:
     found: dict[str, list[object]] = {}
-    for row in tests if isinstance(tests, list) else []:
+    for row in runs if isinstance(runs, list) else []:
         if isinstance(row, Mapping):
             for name, cell in row.items():
                 if isinstance(name, str):

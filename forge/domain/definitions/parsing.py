@@ -12,7 +12,6 @@ from forge.domain.definitions.basics import (
     _yaml_text,
 )
 from forge.domain.definitions.contest import ContestDefinition
-from forge.domain.definitions.retired_keys import CONTEST_RETIRED
 from forge.domain.definitions.task import ENTRANT, FILE_CEILING, Form, TaskDefinition
 from forge.domain.definitions.weights import retyped
 from forge.domain.yaml_models import (
@@ -32,7 +31,7 @@ def parse_contest(text: bytes | str) -> ContestDefinition:
     problem with its YAML path.
     """
     document = load_mapping(CONTEST_FILE, text)
-    return validate(ContestDefinition, CONTEST_FILE, document, CONTEST_RETIRED)
+    return validate(ContestDefinition, CONTEST_FILE, document)
 
 
 def parse_task(text: bytes | str) -> TaskDefinition:

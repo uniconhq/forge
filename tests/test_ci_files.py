@@ -117,7 +117,7 @@ inputs:
   language: {entrant: {options: [python]}}
   time_limit: 2
   memory_limit: 256
-tests:
+runs:
   - {input: 1.in, answer: 1.ans}
 scoring:
   values:
@@ -505,7 +505,7 @@ inputs:
   language: python
   time_limit: 2.5
   memory_limit: 256
-tests:
+runs:
   - {input: 1.in, answer: 1.ans, code: 1}
   - {input: 1.in, answer: 2.ans, code: 2}
 scoring:
@@ -539,7 +539,7 @@ def test_a_value_over_the_most_a_step_takes_is_refused_where_the_task_gives_it()
     check = replace(facts.checks[0], values={**facts.checks[0].values, "input": many, "code": many})
     problems = size_problems(replace(facts, grade=grade, checks=[check]), task_of(request))
     assert [problem["path"] for problem in problems] == [
-        ("tests",),
+        ("runs",),
         ("inputs",),
         ("checks", 0, "submit", "code"),
     ]

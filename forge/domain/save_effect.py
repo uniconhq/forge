@@ -46,7 +46,7 @@ from forge.domain.yaml_models import joined
 
 RESULTS_CHANGE = "Results change."
 NO_RESULT_CHANGES = "Nobody's result changes."
-NOTHING_RUNS_AGAIN = "No submission runs again: the tests and how they run are the same."
+NOTHING_RUNS_AGAIN = "No submission runs again: what runs, and how, is the same."
 FIRST_PUBLICATION = "No submission runs again: this is the task's first publication."
 NONE_MADE = "No submission runs again: there are none yet."
 NONE_REGRADED = "No submission runs again: none of those made is graded again."
@@ -260,7 +260,7 @@ def _run_scores(
     removed or changed, a value changed when its tree is or when a group or
     value it reads, directly or through others, changed; each value, output
     and run's result `show` shows at another moment, `columns` the inputs
-    the task's tests give; then the leaderboards reading a value that changed,
+    set for each run; then the leaderboards reading a value that changed,
     which count again, or at a first publication each leaderboard reading the
     task. Whether any of it moves what a result is or shows. A value is
     named, never written out: the editor shows its tree."""
@@ -342,7 +342,7 @@ def _read_names(node: object) -> set[str]:
 
 
 def _columns(definition: TaskDefinition | None) -> set[str]:
-    """The inputs the task's tests give, a run's own inputs."""
+    """The inputs set for each run, a run's own inputs."""
     if definition is None:
         return set()
     return set(definition.columns)

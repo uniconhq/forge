@@ -107,7 +107,7 @@ inputs:
   checker: checker/checker.cpp
   time_limit: 2
   memory_limit: 256
-tests:
+runs:
   - {input: samples/1.in, answer: samples/1.ans}
   - {input: tests/2.in, answer: tests/2.ans}
 scoring:
@@ -250,85 +250,6 @@ def test_a_label_is_the_entrys_place_as_a_letter() -> None:
         "BA",
         "ZZ",
         "AAA",
-    ]
-
-
-@pytest.mark.parametrize(
-    ("extra", "path", "sentence"),
-    [
-        ("submissions_closed: false\n", "submissions_closed", "its own closing time"),
-        ("teams: {enabled: true, max_size: 3}\n", "teams", "the most people in a team"),
-        ("team_size: 3\n", "team_size", "the most people in a team"),
-        ("on_system_error: last_result\n", "on_system_error", "tried again once by itself"),
-        ("on_system_error: grading\n", "on_system_error", "keeps its last result"),
-        ("registration: {mode: open}\n", "registration.mode", "ways in"),
-        (
-            "registration: {eligibility: {email_pattern: x}}\n",
-            "registration.eligibility",
-            "ways in",
-        ),
-        ("registration: {invite_only: true}\n", "registration.invite_only", "ways in"),
-        ("registration: {approval: auto}\n", "registration.approval", "ways in"),
-        ("registration: {email_pattern: x}\n", "registration.email_pattern", "Add a way in"),
-        ("registration: {code: sesame}\n", "registration.code", "Add a way in"),
-        ("tasks: [{id: a, label: A}]\n", "tasks[0].label", "its place in the contest's list"),
-        ("tasks: [{id: a, points: 100}]\n", "tasks[0].points", "no longer gives points"),
-        ("tasks: [{id: a, worth: 100}]\n", "tasks[0].worth", "no longer gives points"),
-        ("tasks: [{id: a, late_per_day: 0.1}]\n", "tasks[0].late_per_day", "reads seconds_late"),
-        ("leaderboards: [{name: B}]\n", "leaderboards", "keyed by name"),
-        ("leaderboards: {b: {name: B}}\n", "leaderboards.b.name", "written as blocks"),
-        ("leaderboards: {b: {select: best}}\n", "leaderboards.b.select", "written as blocks"),
-        ("leaderboards: {b: {order: [points]}}\n", "leaderboards.b.order", "written as blocks"),
-        ("leaderboards: {b: {who: everyone}}\n", "leaderboards.b.who", "written as blocks"),
-        ("leaderboards: {b: {rows: all}}\n", "leaderboards.b.rows", "written as blocks"),
-        (
-            "leaderboards: {b: {freeze_at: 2026-06-01T13:00:00Z}}\n",
-            "leaderboards.b.freeze_at",
-            "written as blocks",
-        ),
-        ("freeze_at: 2026-06-01T13:00:00Z\n", "freeze_at", "give the contest a hold"),
-    ],
-)
-def test_a_retired_contest_key_is_refused_at_its_path_with_what_replaced_it(
-    extra: str, path: str, sentence: str
-) -> None:
-    problems = contest_problems(HEAD + extra)
-
-    assert paths(problems) == [path]
-    assert sentence in problems[0]["message"]
-
-
-def test_a_stored_contest_holding_a_retired_key_cannot_be_read() -> None:
-    text = (
-        HEAD
-        + "freeze_at: 2026-06-01T13:00:00Z\n"
-        + "tasks: [{id: a, worth: 100}]\n"
-        + "leaderboards:\n  - {name: Standings, who: contestants, select: best}\n"
-    )
-
-    assert paths(contest_problems(text)) == ["tasks[0].worth", "leaderboards", "freeze_at"]
-
-
-def test_public_visibility_is_refused_naming_everyone() -> None:
-    problems = contest_problems(HEAD.replace("everyone", "public"))
-
-    assert problems == [
-        {"path": ("visibility",), "message": 'This is now called "everyone". Choose that instead.'}
-    ]
-
-
-def test_every_retired_key_in_one_file_is_named_together() -> None:
-    problems = contest_problems(
-        HEAD.replace("everyone", "public")
-        + "submissions_closed: false\n"
-        + "tasks: [{id: a, label: A, points: 100}]\n"
-    )
-
-    assert paths(problems) == [
-        "submissions_closed",
-        "visibility",
-        "tasks[0].label",
-        "tasks[0].points",
     ]
 
 
@@ -795,7 +716,7 @@ def test_the_tests_classic_task_is_the_formats() -> None:
         "memory_limit": 256,
     }
     assert files["statement.md"] == b"Write the statement entrants read here.\n"
-    assert task.tests == [{"input": "1.in", "answer": "1.ans"}]
+    assert task.runs == [{"input": "1.in", "answer": "1.ans"}]
     assert list(task.scoring.values) == ["score"]
     assert task.scoring.show.always == Shown(
         values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "passed"])]
@@ -884,7 +805,7 @@ def test_a_new_file_names_every_admin_key_it_sets() -> None:
 
 def test_weights_keys_take_the_type_of_the_repeated_values() -> None:
     weights = '{block: count, over: {runs: all}, weights: {seed: {"1": 2}}}'
-    text = task_text("tests: [{seed: 1}, {seed: 2}]\n")
+    text = task_text("runs: [{seed: 1}, {seed: 2}]\n")
     request = load_yaml(text.replace("scoring: {}", f"scoring: {{values: {{score: {weights}}}}}"))
     assert isinstance(request, dict)
 
@@ -919,12 +840,12 @@ def test_a_request_left_half_done_has_no_part_of_the_wrong_shape() -> None:
     assert request_shape_problems(request) == []
     wrong = {
         **request,
-        "tests": {"inputs": ["input"]},
+        "runs": {"inputs": ["input"]},
         "scoring": {"show": {"always": {"values": "score"}, "later": {}}},
         "checks": [{"submit": []}],
     }
     assert [problem["path"] for problem in request_shape_problems(wrong)] == [
-        ("tests",),
+        ("runs",),
         ("scoring", "show", "always", "values"),
         ("scoring", "show", "later"),
         ("checks", 0, "submit"),

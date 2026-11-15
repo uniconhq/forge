@@ -65,7 +65,7 @@ def manifest_files(definition: TaskDefinition, checked: RunWorkflowCheck) -> set
         given = definition.inputs.get(name)
         if isinstance(given, str) and given != ENTRANT:
             found.add(given)
-    for row in definition.tests:
+    for row in definition.runs:
         for name, value in row.items():
             if name in wanted and isinstance(value, str):
                 found.add(value)

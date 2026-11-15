@@ -194,9 +194,9 @@ def check_values(
     """Check each of a task's values, `groups` the task's groups besides
     `all`, `columns` each column of a run, with none for a number a fold may
     read and the reason for any other, `texts` the columns that are text a
-    formula may read (`verdict` and the text of an input the tests give; a
+    formula may read (`verdict` and the text of an input set for each run; a
     step's text output is not among them), and `keys` each task's own
-    value the tests give, with the values its runs take, which `weights`
+    value set for each run, with the values its runs take, which `weights`
     may name.
     """
     too_many: Found = [
@@ -654,7 +654,7 @@ class _Checker:
         if not isinstance(node, dict) or len(node) != 1:
             self.refuse(
                 at,
-                "Give the weights by the values of one input the tests give, such as "
+                "Give the weights by the values of one input set for each run, such as "
                 "{input: {7.in: 3}}; a run they do not name weighs 1.",
             )
             return
@@ -663,7 +663,7 @@ class _Checker:
         if taken is None:
             self.refuse(
                 (*at, str(name)),
-                f"{name} is not one of the task's own values the tests give, so it cannot "
+                f"{name} is not one of the task's own values set for each run, so it cannot "
                 "weigh a run.",
             )
             return
@@ -801,7 +801,7 @@ def forms_words(block: Block, leaving_out: Scope) -> str:
 def text_values_of(document: Mapping[str, object], declared: Mapping[str, str]) -> tuple[str, ...]:
     """The names of a task's values that give text, in the file's order, as
     a save's check reads them: a text, a value that gives text, or a run's
-    `verdict` or an input the tests give that `declared` calls text. A workflow output
+    `verdict` or an input set for each run that `declared` calls text. A workflow output
     stays a number. None of them when the document names no values.
     """
     scoring = document.get("scoring")
@@ -815,8 +815,8 @@ def text_values_of(document: Mapping[str, object], declared: Mapping[str, str]) 
         [name for name in groups if isinstance(name, str)] if isinstance(groups, Mapping) else []
     )
     texts = {"verdict"}
-    tests = document.get("tests")
-    for row in tests if isinstance(tests, list) else []:
+    rows = document.get("runs")
+    for row in rows if isinstance(rows, list) else []:
         if isinstance(row, Mapping):
             texts |= {name for name in row if declared.get(name) == "text"}
     checked = check_values(values, groups=group_names, columns={}, keys={}, texts=texts)

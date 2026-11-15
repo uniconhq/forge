@@ -787,7 +787,7 @@ name: Generated
 workflow: acme/generated@v1
 inputs:
   code: entrant
-tests:
+runs:
   - {seed: 1}
   - {seed: 2}
 scoring:
@@ -863,7 +863,7 @@ name: Self tested
 workflow: acme/selftested@v1
 inputs:
   code: entrant
-tests:
+runs:
   - {input: samples/1.in}
   - {input: tests/2.in}
 scoring:
@@ -1013,7 +1013,7 @@ workflow: acme/linked@v1
 inputs:
   code: entrant
   grader: grader/
-tests:
+runs:
   - {input: samples/1.in}
   - {input: tests/2.in}
 scoring:
@@ -1220,7 +1220,7 @@ workflow: acme/keyed@v1
 inputs:
   code: entrant
   key: hidden/key.txt
-tests:
+runs:
   - {input: samples/1.in}
 scoring:
   values:
@@ -1376,7 +1376,7 @@ name: Per language
 workflow: acme/per-language@v1
 inputs:
   code: entrant
-tests:
+runs:
   - {language: c, input: samples/1.in}
   - {language: c, input: tests/2.in}
   - {language: python, input: samples/1.in}
@@ -1443,7 +1443,7 @@ inputs:
   code: entrant
   warm_limit: 1
   time_limit: 400
-tests:
+runs:
   - {input: tests/1.in}
   - {input: tests/2.in}
 scoring:
@@ -1496,7 +1496,7 @@ def test_a_step_over_the_machine_is_refused_at_what_gives_its_largest_file(
     problems = refused(islands(primitives, sizes={"tests/3.ans": 17 * 1024 * 1024 * 1024}))
 
     assert problems == {
-        "tests": [
+        "runs": [
             "The step compare needs 19232 MB of memory, with the files it copies in beside its "
             "programs, the largest `tests/3.ans` at 17408 MB, but no machine this task may run "
             "on has more than 16384."
@@ -1553,7 +1553,7 @@ workflow: acme/sidebyside@v1
 inputs:
   code: entrant
   memory: 3000
-tests:
+runs:
   - {input: tests/1.in}
   - {input: tests/2.in}
 scoring:

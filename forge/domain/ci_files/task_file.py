@@ -3,7 +3,7 @@
 `save.yml` and `score.yml`, which say what runs.
 
 `grade.yml` calls the workflow, pinned by commit, with each of its inputs'
-values, as one JSON text each (Decision 22): the settings, and each test's
+values, as one JSON text each (Decision 22): the settings, and each run's
 values as a column over the runs. `task.yaml` holds the rest of the
 request: its name, the entrant's form, `environment`, scoring, the checks
 and submissions. A draft whose workflow is not pinned keeps its whole
@@ -128,7 +128,7 @@ def _task_yaml(request: Mapping[str, Any], facts: TaskFacts) -> bytes:
     for key, value in request.items():
         if key == "inputs":
             kept[key] = {name: each for name, each in value.items() if name not in settings}
-        elif key not in ("workflow", "tests"):
+        elif key not in ("workflow", "runs"):
             kept[key] = value
     return dump_yaml(kept)
 
@@ -268,7 +268,7 @@ def pinned_use(grade: bytes | None) -> WorkflowUse | None:
 
 def _joined(task: Mapping[str, Any], grade: bytes, pinned: Pinned) -> dict[str, Any]:
     """The request `task.yaml` and `grade.yml` were split from: each
-    setting and test value typed back as the workflow declares it."""
+    setting and run value typed back as the workflow declares it."""
     given = _grade_call(grade).get("with", {})
     form = task.get("inputs") or {}
     inputs: dict[str, Any] = {}
@@ -300,7 +300,7 @@ def _joined(task: Mapping[str, Any], grade: bytes, pinned: Pinned) -> dict[str, 
         request["inputs"] = inputs
     if columns:
         count = len(next(iter(columns.values())))
-        request["tests"] = [
+        request["runs"] = [
             {name: column[index] for name, column in columns.items()} for index in range(count)
         ]
     return request | {key: value for key, value in task.items() if key not in request}

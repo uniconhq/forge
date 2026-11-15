@@ -216,7 +216,7 @@ class RunsHeld:
     """A task's latest publication as its entrants' results read it:
     its runs in the task's order, each report's
     column as its plan gives it, each output's title and unit, the inputs
-    its tests give, the steps whose compile error `compiled` reads
+    set for each run, the steps whose compile error `compiled` reads
     (`run_results.compilers`), the values that read a column the
     entrant could set, as its save checked them (#504), the task's
     settings, the inputs it gives that the entrant does not, but for its
@@ -228,7 +228,7 @@ class RunsHeld:
     columns: Mapping[str, Column] = field(default_factory=dict)
     compiling: frozenset[str] = frozenset()
     self_reported: frozenset[str] = frozenset()
-    tests: tuple[str, ...] = ()
+    per_run: tuple[str, ...] = ()
     meanings: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
     settings: Mapping[str, object] = field(default_factory=dict)
     kinds: Mapping[str, Type] = field(default_factory=dict)
@@ -477,7 +477,7 @@ async def task_inputs(
         held.runs,
         revealed=revealed,
         released=await results_released(ctx, published.id),
-        tests=held.tests,
+        columns=held.per_run,
         settings=held.settings,
         kinds=held.kinds,
     )

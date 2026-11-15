@@ -170,7 +170,7 @@ def _numbers(outcomes: Mapping[str, Any]) -> dict[str, Fraction | str | None]:
     }
 
 
-def _tests(text: str) -> tuple[str, ...]:
+def _columns(text: str) -> tuple[str, ...]:
     return tuple(parse_task(text).columns)
 
 
@@ -197,7 +197,7 @@ def _seen(
         released=released,
         everything=everything,
         hidden=scored.hidden,
-        tests=_tests(text),
+        columns=_columns(text),
         meanings=meanings,
         settings=settings,
         kinds=kinds,

@@ -51,7 +51,7 @@ _READS: dict[StepClass, tuple[bool, bool]] = {
     "grading_per_run": (True, True),
 }
 """What a step of each class reads: the entrant's inputs, and an input
-the tests give."""
+set for each run."""
 SHOWN_DURING = (ALWAYS, AFTER_RELEASE)
 """The moments of `show` that count as during the contest: a release has no
 time, so it is refused as if shown `always`, though it makes no run early."""

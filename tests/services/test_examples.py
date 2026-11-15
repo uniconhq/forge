@@ -91,7 +91,7 @@ name: House prices
 workflow: unicon/kaggle@v1
 inputs:
   predictions: {entrant: {label: Your predictions, max_size: 1MB}}
-tests:
+runs:
   - {answers: answers/public.csv}
   - {answers: answers/private.csv}
 scoring:

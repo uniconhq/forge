@@ -19,7 +19,7 @@ from forge.domain.yaml_models import Problem, joined
 
 @dataclass(frozen=True, slots=True)
 class Run:
-    """One run: its id, its key, each value its test gives, a `Part` where
+    """One run: its id, its key, each value it is given, a `Part` where
     it names the entrant's part, and whether it is early before any
     release.
     """
@@ -123,7 +123,7 @@ class RunTask:
 
     @property
     def columns(self) -> frozenset[str]:
-        """The inputs the tests give, each a run's own input `show`
+        """The inputs set for each run, each a run's own input `show`
         may show among a run's fields, the entrant's given in parts not
         among them."""
         if not self.runs:

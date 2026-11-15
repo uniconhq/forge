@@ -1,9 +1,9 @@
-"""The types a value has wherever it appears, a workflow input, a test field,
+"""The types a value has wherever it appears, a workflow input, a run's field,
 a primitive's port or a form field (TASK-FORMAT.md section 0): `text`,
 `number`, `boolean`, `enum`, `file` and `folder`. `outcome` is the one more
 type a primitive's output port may have, and nothing else. A contract 6
 primitive's input port may also be `named_files`, `programs` or `links`
-(`PORT_TYPES`), which no workflow input, test field or form field takes:
+(`PORT_TYPES`), which no workflow input, run's field or form field takes:
 they read only `VALUE_TYPES`.
 
 A declaration of a type is a mapping with `type`, or just the type's name

@@ -89,7 +89,6 @@ _SETTINGS_WORDS = {
     "contest.yaml": "the contest's settings",
     "task.yaml": "the task's settings",
     "primitive.yaml": "the primitive's settings",
-    "test.yaml": "the test's values",
 }
 
 

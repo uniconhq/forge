@@ -291,42 +291,6 @@ async def test_a_path_that_is_not_plainly_inside_the_place_is_refused_unread(
     assert acme.fake.calls_to("read_file") == acme.fake.calls_to("write_file") == []
 
 
-@pytest.mark.parametrize(
-    ("old", "new", "said"),
-    [
-        (
-            b"visibility: everyone",
-            b"visibility: public",
-            'This is now called "everyone". Choose that instead.',
-        ),
-        (
-            b"  - id: sum\n",
-            b"  - id: sum\n    points: 50\n",
-            "A task no longer gives points",
-        ),
-        (
-            b"  - id: sum\n",
-            b"  - id: sum\n    worth: 50\n",
-            "A task no longer gives points",
-        ),
-        (
-            b"visibility: everyone",
-            b"visibility: everyone\non_system_error: last_result",
-            "This setting is no longer used: a grading that fails is tried again once by "
-            "itself, and a submission keeps its last result until a newer one replaces it. "
-            "Remove this.",
-        ),
-    ],
-    ids=["visibility", "points", "worth", "on_system_error"],
-)
-async def test_an_old_contest_key_is_refused_with_what_replaced_it(
-    setup: Setup, acme: Acme, spring: ContestId, old: bytes, new: bytes, said: str
-) -> None:
-    refused = await _refused(setup, acme, _running(SUM_ENTRY).replace(old, new))
-
-    assert any(message.startswith(said) for _, message in refused)
-
-
 SUM_ENTRY = "  - id: sum\n"
 
 

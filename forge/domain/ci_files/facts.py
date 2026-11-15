@@ -159,12 +159,12 @@ def task_facts(
 
 def size_problems(facts: TaskFacts, task: TaskDefinition) -> list[Problem]:
     """Each value the task's calls pass over `VALUE_MAX`, such as a column
-    of too many runs: the task's own, at its input or the tests, then each
+    of too many runs: the task's own, at its input or `runs`, then each
     check's in its place."""
     columns = set(task.columns)
     problems = [
         Problem(
-            path=("tests",) if name in columns else ("inputs", name),
+            path=("runs",) if name in columns else ("inputs", name),
             message=VALUE_TOO_LARGE,
         )
         for name, value in facts.grade.values.items()

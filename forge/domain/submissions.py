@@ -20,7 +20,7 @@ workflow's when the task narrows none, and a number lies within `min` and
 An entrant input given in parts is given part by part, each part its
 number from 1, its files at `files/<input id>/<part>/<relative path>` and
 its value in a map from part to value, so a label never shows a hidden
-file's name. A part not given is left out, and every run of a test naming
+file's name. A part not given is left out, and every run naming
 it is skipped (`skipped`).
 
     {"schema_version": 6, "inputs": {

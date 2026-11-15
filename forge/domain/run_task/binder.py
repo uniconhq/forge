@@ -94,7 +94,7 @@ class _Binder:
         self.where: dict[str, Path] = {}
         """Where in the request each workflow input is filled."""
         self.repeated: dict[str, list[object]] = {}
-        """Each input the tests fill, with its values in the tests' order."""
+        """Each input set for each run, with its values in the runs' order."""
         self.ids: dict[str, str] = {}
 
     def refuse(self, at: Path, message: str) -> None:
@@ -131,13 +131,13 @@ class _Binder:
                 self.settings[name] = _Secret(str(given["secret"]))
             else:
                 self.settings[name] = given
-        self._tests()
+        self._per_run()
         for name, wanted in declared.items():
             if name not in self.where and not wanted.optional:
                 self.refuse(
                     ("inputs", name),
                     f"Give this input {_described(wanted.type)}, make it the entrant's with "
-                    f"{name}: entrant, or give it in each test.",
+                    f"{name}: entrant, or give it in each run.",
                 )
         if not self.entrant and not self.problems:
             self.refuse(
@@ -158,7 +158,7 @@ class _Binder:
             self.refuse((*at, ENTRANT, *path), message)
         details = Form() if problems else Form.model_validate(form)
         parts = details.parts or []
-        # A form refused still counts its parts, so the tests are checked against them.
+        # A form refused still counts its parts, so the runs are checked against them.
         given = form.get("parts")
         count = len(given) if problems and isinstance(given, list) else len(parts)
         self.entrant[name] = EntrantInput(
@@ -189,14 +189,14 @@ class _Binder:
             return None
         return _value_problem(wanted, given, self.paths)
 
-    def _tests(self) -> None:
-        """Each input the tests give: a task's value per test, checked as
+    def _per_run(self) -> None:
+        """Each input set for each run: a task's value per run, checked as
         `inputs` checks it, or the number of the entrant's part it runs."""
         declared = self.workflow.inputs
-        tests = self.task.tests
+        rows = self.task.runs
         for name in self.task.columns:
-            first = next(index for index, row in enumerate(tests) if name in row)
-            at: Path = ("tests", first, name)
+            first = next(index for index, row in enumerate(rows) if name in row)
+            at: Path = ("runs", first, name)
             wanted = declared.get(name)
             if wanted is None:
                 self.refuse(at, f"The workflow {self.task.workflow} has no input called {name}.")
@@ -209,38 +209,38 @@ class _Binder:
                 self.refuse(
                     at,
                     f"{name} is already filled at {path_text(self.where[name])}, and each "
-                    "input is filled once: in inputs, or by the tests.",
+                    "input is filled once: in inputs, or in each run.",
                 )
                 continue
             self.where[name] = at
-            values = [row.get(name) for row in tests]
+            values = [row.get(name) for row in rows]
             for index, value in enumerate(values):
                 problem = _value_problem(wanted, value, self.paths)
                 if problem is not None:
-                    self.refuse(("tests", index, name), problem)
+                    self.refuse(("runs", index, name), problem)
             self.repeated[name] = values
         for name, entrant in self.entrant.items():
             if entrant.parts and name not in self.task.columns:
                 self.refuse(
                     ("inputs", name, ENTRANT, "parts"),
-                    f"No test runs a part of {name}. Give each test the part it runs, such as "
+                    f"No run takes a part of {name}. Give each run the part it takes, such as "
                     f"{name}: 1.",
                 )
 
     def _parts_run(self, name: str, entrant: EntrantInput) -> None:
-        """Each test's part of the entrant input `name`, a number from 1,
-        and every part run by some test."""
+        """Each run's part of the entrant input `name`, a number from 1,
+        and every part taken by some run."""
         if not entrant.parts:
-            first = next(index for index, row in enumerate(self.task.tests) if name in row)
+            first = next(index for index, row in enumerate(self.task.runs) if name in row)
             self.refuse(
-                ("tests", first, name),
-                f"{name} is the entrant's and given once, so no test names it. List its parts "
+                ("runs", first, name),
+                f"{name} is the entrant's and given once, so no run names it. List its parts "
                 "under its form to give it in parts.",
             )
             return
         run: set[int] = set()
         refused = False
-        for index, row in enumerate(self.task.tests):
+        for index, row in enumerate(self.task.runs):
             value = row.get(name)
             if _part_number(value, entrant.parts):
                 assert isinstance(value, int)
@@ -248,44 +248,44 @@ class _Binder:
             else:
                 refused = True
                 self.refuse(
-                    ("tests", index, name),
+                    ("runs", index, name),
                     f"Give the number of one of {name}'s parts, 1 to {entrant.parts}.",
                 )
         for number in range(1, entrant.parts + 1):
             if number not in run and not refused:
                 self.refuse(
                     ("inputs", name, ENTRANT, "parts", number - 1),
-                    f"No test runs part {number} of {name}. Give it a test, or remove it.",
+                    f"No run takes part {number} of {name}. Give it a run, or remove it.",
                 )
 
     # 8.2: the runs
 
     def make_runs(self) -> list[Run]:
-        """One run per test, in the tests' order, or one run of an empty key
-        for a task with no tests, each with its id, a hash of its key; none
-        while a test is refused."""
+        """One run per entry of `runs`, in their order, or one run of an empty
+        key for a task that lists none, each with its id, a hash of its key;
+        none while an entry is refused."""
         if self.problems:
             return []
-        tests = self.task.tests
-        if len(tests) > MOST_RUNS:
+        rows = self.task.runs
+        if len(rows) > MOST_RUNS:
             self.refuse(
-                ("tests",),
-                f"These are {len(tests)} tests, and a task can have at most {MOST_RUNS}. Give "
-                "fewer tests.",
+                ("runs",),
+                f"These are {len(rows)} runs, and a task can have at most {MOST_RUNS}. Give "
+                "fewer runs.",
             )
             return []
         # In the workflow's order, as the request reads back from grade.yml.
         columns = [name for name in self.workflow.inputs if name in self.task.columns]
         seen: dict[str, int] = {}
         runs: list[Run] = []
-        for index, row in enumerate(tests or [{}]):
+        for index, row in enumerate(rows or [{}]):
             key = {name: Part(row[name]) if name in self.entrant else row[name] for name in columns}
             text = canonical(key)
             if text in seen:
                 self.refuse(
-                    ("tests", index),
-                    f"This test is the same as test {seen[text] + 1}, so their runs would share "
-                    "a key. List each test once.",
+                    ("runs", index),
+                    f"This run is the same as run {seen[text] + 1}, so the two would share a "
+                    "key. List each run once.",
                 )
             seen.setdefault(text, index)
             runs.append(Run(run_id_of(text), key, False))
@@ -304,7 +304,7 @@ class _Binder:
             if not picks:
                 self.refuse(
                     at,
-                    "Pick the group's runs by at least one input the tests give, such as "
+                    "Pick the group's runs by at least one input set for each run, such as "
                     "input: [1.in].",
                 )
                 continue
@@ -335,10 +335,10 @@ class _Binder:
         if key not in self.repeated:
             if key in self.workflow.inputs:
                 return (
-                    f"{key} is not given by the tests, so every run has the same {key}, and "
-                    "it picks nothing. Pick by an input the tests give."
+                    f"{key} is not set for each run, so every run has the same {key}, and "
+                    "it picks nothing. Pick by an input set for each run."
                 )
-            return f"No test gives an input called {key}."
+            return f"No run gives an input called {key}."
         if not values:
             return "Give at least one value."
         for value in values:
@@ -367,7 +367,7 @@ class _Binder:
     def _columns(self, manifests: Mapping[str, bytes]) -> tuple[dict[str, str | None], set[str]]:
         """Each column of a run, none for a number a fold may read and the
         reason for any other, and the columns that are text a formula may
-        read: `verdict` and the text of an input the tests give. A step's text output
+        read: `verdict` and the text of an input set for each run. A step's text output
         is shown with the run and is not among them.
         """
         columns: dict[str, str | None] = {}
@@ -390,7 +390,7 @@ class _Binder:
             else:
                 columns[name] = (
                     f"{name} is text, shown with its run, and a formula reads verdict "
-                    "and the text of an input the tests give."
+                    "and the text of an input set for each run."
                 )
         columns["verdict"] = "verdict is text, and this reads a number."
         texts.add("verdict")
@@ -827,7 +827,7 @@ class _Binder:
                 self.refuse(at, f"{path}{where}: {problem['message']}")
 
     def _filled_with(self, name: str) -> list[str]:
-        """The task files an input is filled with, once or in each test."""
+        """The task files an input is filled with, once or in each run."""
         value = self.settings.get(name)
         if isinstance(value, str):
             return [value]

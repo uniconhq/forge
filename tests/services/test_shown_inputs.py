@@ -253,7 +253,7 @@ inputs:
   memory_limit: 256
   judge_time_limit: 3
   judge_memory_limit: 256
-tests:
+runs:
   - {input: tests/1.in}
   - {input: tests/2.in}
 scoring:

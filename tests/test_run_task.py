@@ -180,7 +180,7 @@ inputs:
   language: {entrant: {options: [cpp, python], default: cpp}}
   time_limit: 2
   memory_limit: 256
-tests:
+runs:
   - {input: samples/1.in, answer: samples/1.ans}
   - {input: samples/2.in, answer: samples/2.ans}
   - {input: tests/3.in, answer: tests/3.ans}
@@ -247,7 +247,7 @@ workflow: cs2109s/cartpole@v1
 inputs:
   weights: entrant
   episodes: 100
-tests:
+runs:
   - {env: cartpole, seed: 1}
   - {env: cartpole, seed: 2}
   - {env: cartpole, seed: 3}
@@ -282,7 +282,7 @@ workflow: acme/tour@v1
 inputs:
   best: 1200
   route: {entrant: {parts: [{}, {}]}}
-tests:
+runs:
   - {input: parts/1.in, route: 1}
   - {input: parts/2.in, route: 2}
 scoring:
@@ -440,7 +440,7 @@ inputs:
       parts:
         - {title: Small grid}
         - {title: Big grid, max_size: 50MB}
-tests:
+runs:
   - {input: parts/1.in, route: 1}
   - {input: parts/2.in, route: 2}
 scoring:
@@ -543,7 +543,7 @@ inputs:
   best: 1200
   input: parts/1.in
   route: {entrant: {parts: [{}, {}]}}
-tests:
+runs:
   - {route: 1, best_known: 1}
   - {route: 1, best_known: 2}
   - {route: 1, best_known: 3}
@@ -589,8 +589,8 @@ def test_one_part_runs_on_many_tests_and_a_group_picks_its_runs(
 @pytest.mark.parametrize(
     ("old", "new", "path", "words"),
     [
-        ("{route: 2, best_known: 3}", "{route: 3, best_known: 3}", "tests[5].route", "1 to 2"),
-        ("{route: 2, best_known: 3}", "{route: x, best_known: 3}", "tests[5].route", "1 to 2"),
+        ("{route: 2, best_known: 3}", "{route: 3, best_known: 3}", "runs[5].route", "1 to 2"),
+        ("{route: 2, best_known: 3}", "{route: x, best_known: 3}", "runs[5].route", "1 to 2"),
         (
             "first_route: {route: 1}",
             "first_route: {route: 3}",
@@ -601,11 +601,11 @@ def test_one_part_runs_on_many_tests_and_a_group_picks_its_runs(
             "parts: [{}, {}]",
             "parts: [{}, {}, {}]",
             "inputs.route.entrant.parts[2]",
-            "No test runs part 3",
+            "No run takes part 3",
         ),
     ],
 )
-def test_each_test_names_one_of_the_parts_and_every_part_runs(
+def test_each_run_names_one_of_the_parts_and_every_part_runs(
     primitives: dict[str, PrimitiveDeclaration], old: str, new: str, path: str, words: str
 ) -> None:
     assert old in SHARED_PART
@@ -628,14 +628,14 @@ def test_a_refused_parts_form_is_the_one_problem_and_still_counts_its_parts(
     ), found.problems
 
 
-def test_an_input_given_once_is_named_by_no_test(
+def test_an_input_given_once_is_named_by_no_run(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = TOUR_TASK.replace("route: {entrant: {parts: [{}, {}]}}", "route: entrant")
 
     found = tour(primitives, text)
 
-    assert any("given once, so no test names it" in each for each in at(found, "tests[0].route"))
+    assert any("given once, so no run names it" in each for each in at(found, "runs[0].route"))
 
 
 def test_an_input_given_in_parts_is_named_by_the_tests(
@@ -646,7 +646,7 @@ def test_an_input_given_in_parts_is_named_by_the_tests(
     found = tour(primitives, text)
 
     assert any(
-        "No test runs a part of route" in each for each in at(found, "inputs.route.entrant.parts")
+        "No run takes a part of route" in each for each in at(found, "inputs.route.entrant.parts")
     )
 
 
@@ -663,12 +663,12 @@ def test_a_test_may_give_its_inputs_in_any_order(
 @pytest.mark.parametrize(
     ("row", "path", "words"),
     [
-        ("{input: tests/4.in, answr: tests/4.ans}", "tests[3]", "no value for answer"),
-        ("[tests/4.in]", "tests[3]", "named settings"),
-        ("{input: tests/4.in, answer: {secret: key}}", "tests[3].answer", "never in a test"),
+        ("{input: tests/4.in, answr: tests/4.ans}", "runs[3]", "no value for answer"),
+        ("[tests/4.in]", "runs[3]", "named settings"),
+        ("{input: tests/4.in, answer: {secret: key}}", "runs[3].answer", "never in a run"),
     ],
 )
-def test_a_test_must_give_each_input_the_tests_give(row: str, path: str, words: str) -> None:
+def test_a_run_must_give_each_input_set_for_each_run(row: str, path: str, words: str) -> None:
     text = ISLANDS.replace("{answer: tests/4.ans, input: tests/4.in}", row)
     with pytest.raises(InvalidDefinition) as raised:
         parse_task(text)
@@ -691,13 +691,12 @@ def test_a_run_id_is_its_keys_hash_so_a_run_keeps_it_in_every_version(
 
 def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclaration]) -> None:
     rows = "".join(f"  - {{env: cartpole, seed: {seed}}}\n" for seed in range(MOST_RUNS + 1))
-    start = CARTPOLE_TASK.index("tests:\n") + len("tests:\n")
+    start = CARTPOLE_TASK.index("runs:\n") + len("runs:\n")
     end = CARTPOLE_TASK.index("scoring:")
     found = cartpole(primitives, CARTPOLE_TASK[:start] + rows + CARTPOLE_TASK[end:])
 
-    assert at(found, "tests") == [
-        f"These are {MOST_RUNS + 1} tests, and a task can have at most {MOST_RUNS}. Give fewer "
-        "tests."
+    assert at(found, "runs") == [
+        f"These are {MOST_RUNS + 1} runs, and a task can have at most {MOST_RUNS}. Give fewer runs."
     ]
 
 
@@ -711,7 +710,7 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         (
             "  time_limit: 2\n",
             "  time_limit: 2\n  input: samples/1.in\n",
-            "tests[0].input",
+            "runs[0].input",
             "already filled at inputs.input",
         ),
         ("  time_limit: 2\n", "", "inputs.time_limit", "Give this input a number"),
@@ -726,20 +725,20 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         (
             "{input: tests/3.in, answer: tests/3.ans}",
             "{input: tests/3.in, answer: tests/9.ans}",
-            "tests[2].answer",
+            "runs[2].answer",
             "no file tests/9.ans",
         ),
         (
             "{input: tests/3.in, answer: tests/3.ans}",
             "{input: tests/3.in, answer: tests/}",
-            "tests[2].answer",
+            "runs[2].answer",
             "does not end with /",
         ),
         (
             "{input: tests/3.in, answer: tests/3.ans}",
             "{input: samples/1.in, answer: samples/1.ans}",
-            "tests[2]",
-            "same as test 1",
+            "runs[2]",
+            "same as run 1",
         ),
     ],
 )
@@ -908,7 +907,7 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
         "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
     files = {"request.yaml": JUDGED.encode()}
@@ -944,7 +943,7 @@ def test_manifest_bounds_agree_for_every_file(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
         "  - {judge_manifest: judge/other.yaml}\nscoring:",
     )
     found = check(
@@ -972,7 +971,7 @@ def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refu
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
         "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
     found = check(
@@ -1054,13 +1053,13 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {time_limit: 2}",
             "scoring.groups.st1_tests.time_limit",
-            "not given by the tests",
+            "not set for each run",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {}",
             "scoring.groups.st1_tests",
-            "at least one input the tests give",
+            "at least one input set for each run",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
@@ -1248,7 +1247,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "fields: [verdict, passed, score, time_ms]",
             "fields: [verdict, passed, score, time_ms, colour]",
             "scoring.show.after_deadline.runs[0].fields[4]",
-            "A run has no field colour. Give one of the inputs its tests give, answer and input",
+            "A run has no field colour. Give one of the inputs set for each run, answer and input",
         ),
         (
             "fields: [verdict, passed, score, time_ms]",
@@ -1290,7 +1289,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "values: [st1, st2, total]",
             "values: [st1, st2, total]\n      inputs: [input]",
             "scoring.show.after_deadline.inputs[0]",
-            "input is given by the tests, so each run has its own",
+            "input is set for each run, so each run has its own",
         ),
         (
             "values: [st1, st2, total]",
@@ -1346,7 +1345,7 @@ def test_a_number_is_one_key_however_it_is_written(
     )
     plain = ok(cartpole(primitives, previous=pointed.runs_file()))
 
-    assert any("same as test 1" in message for message in at(twice, "tests[1]"))
+    assert any("same as run 1" in message for message in at(twice, "runs[1]"))
     assert [run.id for run in plain.runs] == [run.id for run in pointed.runs]
 
 

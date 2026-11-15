@@ -245,7 +245,7 @@ def test_a_report_named_verdict_passed_or_like_an_input_is_refused(name: str) ->
         assert "what it gives every run" in problem["message"]
 
 
-@pytest.mark.parametrize("name", ["verdict", "passed", "outcome", "points"])
+@pytest.mark.parametrize("name", ["verdict", "passed", "outcome"])
 def test_an_input_named_for_what_unicon_gives_is_refused(name: str) -> None:
     given = document(CLASSIC_V4)
     given["inputs"][name] = "number"
@@ -255,15 +255,14 @@ def test_an_input_named_for_what_unicon_gives_is_refused(name: str) -> None:
     assert problem == {"path": ("inputs", name), "message": reserved_message(name)}
 
 
-@pytest.mark.parametrize("name", ["tests", "public"])
-def test_an_input_named_for_a_folder_of_the_task_is_refused(name: str) -> None:
+def test_an_input_named_for_a_folder_of_the_task_is_refused() -> None:
     given = document(CLASSIC_V4)
-    given["inputs"][name] = "file"
+    given["inputs"]["public"] = "file"
 
     [problem] = refused(given)
 
-    assert path_text(problem["path"]) == f"inputs.{name}"
-    assert problem["message"].startswith(f"{name}/ is a folder of every task")
+    assert path_text(problem["path"]) == "inputs.public"
+    assert problem["message"].startswith("public/ is a folder of every task")
 
 
 @pytest.mark.parametrize("name", ["time-limit", "1st", "Code", "_x", "a" * 65])

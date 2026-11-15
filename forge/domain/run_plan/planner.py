@@ -137,14 +137,14 @@ class _Planner:
         self.inner_files = inner_files or {}
         self.entrant = frozenset(task.entrant)
         self.repeated = frozenset(task.runs[0].key) if task.runs else frozenset()
-        """The inputs whose value differs per run: each the tests give, the
+        """The inputs whose value differs per run: each set for each run, the
         entrant's given in parts among them."""
         self.classes: dict[str, StepClass] = {}
         """How often, and in which pipeline, each workflow step runs: once
         or once per run, in each grading."""
         self.reading: dict[str, StepClass] = {}
         """What each workflow step reads, as `step_class` classes it:
-        whether the entrant's inputs and an input the tests give, directly or
+        whether the entrant's inputs and an input set for each run, directly or
         through a step before it. A step reading nothing of the entrant's
         is classed as if done at the save, though it runs in each grading
         (`_GRADED`)."""
@@ -321,8 +321,8 @@ class _Planner:
         return {"entrant": name}
 
     def _given(self, name: str, run: Any) -> object:
-        """What the task fills an input with in `run`: its value in the run's
-        test or its setting, or `_ABSENT` for an optional input left out.
+        """What the task fills an input with in `run`: its value in the run
+        or its setting, or `_ABSENT` for an optional input left out.
         """
         if run is not None and name in run.key:
             return run.key[name]
@@ -509,7 +509,7 @@ class _Planner:
         """A `build-<step>` step at the save for each `EXEC_USE` step whose
         source is the task's own: given only the workflow's files, the
         task's settings and words written in, never the entrant's nor an
-        input the tests give, so the same for every grading. It compiles that
+        input set for each run, so the same for every grading. It compiles that
         source with the `build` form of `exec_` and runs nothing, so a
         source that does not compile refuses the publication before it
         takes over. A programs-form step's own program of the task's
@@ -611,7 +611,7 @@ class _Planner:
     def _own_source(self, given: Mapping[str, Any]) -> bool:
         """Whether a program's `source`, `language` and `entry`, as the
         workflow gives them, are the task's own: they read no step, no
-        entrant input and no input the tests give."""
+        entrant input and no input set for each run."""
         found = _references_in([given.get(key) for key in BUILT])
         return SOURCE in given and all(
             each.kind == "workflow"
@@ -857,7 +857,7 @@ class _Planner:
         if name in self.definition.inputs:
             return ("inputs", name)
         if name in self.definition.columns:
-            return ("tests",)
+            return ("runs",)
         return ("inputs",)
 
     # What the save refuses and notes

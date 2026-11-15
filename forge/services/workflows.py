@@ -227,7 +227,7 @@ class BoxOutput:
     `once` is whether it is given once for every run, which `show` lists
     under `outputs`, rather than for each run, which a run entry shows: so
     when its port is the same for every item, or its step reads none of the
-    inputs the task's tests give, directly or through the steps it reads;
+    inputs set for each run, directly or through the steps it reads;
     none when the port does not say and those inputs were not given.
     """
 
@@ -803,7 +803,7 @@ async def box(
     """The version `ref`, `<owner>/<name>@<version>`, as a box the editor
     draws: its inputs, and each output as the port it resolves to, checked
     as the caller, and whether it is given once (`BoxOutput.once`) for a
-    task whose inputs `repeated` differ per run: each the tests give, the
+    task whose inputs `repeated` differ per run: each set for each run, the
     entrant's given in parts among them, as the planner classes its steps
     (`run_plan.once_steps`). `NotFound`, in the same words as
     reading the version, when there is no such version or the caller may
