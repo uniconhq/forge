@@ -12,7 +12,7 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from forge.db.tables import PartUpload, Upload
 from forge.domain import uploads as rules
-from forge.domain.content import check_path
+from forge.domain.content import check_written_path
 from forge.domain.errors import (
     Conflict,
     Forbidden,
@@ -113,7 +113,7 @@ async def start(
     digest: str,
     size: int,
 ) -> Transfer:
-    path = check_path(path)
+    path = check_written_path(path)
     problem = rules.digest_problem(digest) or rules.size_problem(size)
     if problem:
         raise InvalidInputs(problem)

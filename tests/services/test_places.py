@@ -27,12 +27,21 @@ from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, Scope
-from forge.domain.workflows import Visibility
+from forge.domain.yaml_models import load_mapping
 from forge.runtime.setup import Setup
 from forge.services import entrants, files, places, task_save, uploads
 from forge.services.turns import Turns
 from forge.settings import Settings
-from forge.testing import APP_URL, FORGE_URL, logged, prepared
+from forge.testing import (
+    APP_URL,
+    FORGE_URL,
+    head_request,
+    logged,
+    prepared,
+    request_text,
+    save_task,
+    workflow_files,
+)
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -121,19 +130,15 @@ async def test_a_first_live_publication_makes_the_places_though_an_earlier_one_w
     await write_contest(acme.fake, RUNNING.format(visibility="everyone"))
     await _approve(setup, acme, 8)
     workflow = await acme.fake.workflows.create_workflow(
-        PLATFORM, "unicon", "unchecked", {"workflow.yaml": UNCHECKED}, Visibility.PUBLIC
+        PLATFORM, "unicon", "unchecked", workflow_files(UNCHECKED)
     )
     await acme.fake.workflows.create_workflow_version(PLATFORM, workflow, "v1")
     head = await acme.fake.content.list_files(PLATFORM, sum_task)
-    starter = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    waiting = await task_save.save(
+    waiting = await save_task(
         setup,
         acme.ada,
         sum_task,
-        {
-            "task.yaml": Edit(starter.content + b"# checked first\n", head.tokens["task.yaml"]),
-            "statement.md": Edit(b"Add two numbers.\n", head.tokens["statement.md"]),
-        },
+        {"statement.md": Edit(b"Add two numbers.\n", head.tokens["statement.md"])},
         confirm=True,
     )
     waiting = await prepared(setup, acme.ada, sum_task, waiting)
@@ -142,12 +147,13 @@ async def test_a_first_live_publication_makes_the_places_though_an_earlier_one_w
     assert _made(acme.fake) == []
 
     head = await acme.fake.content.list_files(PLATFORM, sum_task)
-    unchecked = starter.content.replace(b"unicon/classic@v6", b"unicon/unchecked@v1")
-    live = await task_save.save(
+    request = load_mapping("task.yaml", await head_request(setup, sum_task))
+    request["workflow"] = "unicon/unchecked@v1"
+    live = await save_task(
         setup,
         acme.ada,
         sum_task,
-        {"task.yaml": Edit(unchecked, head.tokens["task.yaml"])},
+        {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])},
         confirm=True,
     )
     assert isinstance(live, task_save.Published), live

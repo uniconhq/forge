@@ -1,14 +1,13 @@
 """A task (SIMPLER-CORE.md 8 and 9): the islands, cartpole and tour
-tasks parse into their runs, keys and early runs; repeat crosses its axes,
-first outermost, keeps each tuple's values together and keys a run an
-entrant fills by its part; each refusal of 8.5 and 9.5 names its path; a
-run keeps its id across versions; what the entrant could set is marked
-self-reported; what is shown when, and what was shown, is read from
-`show`; and a check gives what the entrant does and expects what the task
-can get, a file only a check names never shown.
+tasks parse into their runs, keys and early runs; each test is one run,
+in order, and keys the entrant's part it runs by its number; each
+refusal of 8.5 and 9.5 names its path; a run keeps its id across
+versions; what the entrant could set is marked self-reported; what is
+shown when, and what was shown, is read from `show`; and a check gives
+what the entrant does and expects what the task can get, a file only a
+check names never shown.
 """
 
-import json
 from collections.abc import Mapping
 from decimal import Decimal
 from fractions import Fraction
@@ -20,12 +19,18 @@ from forge.domain import run_showing
 from forge.domain.blocks.catalogue import FACTS, FIRST_NOT_PASSED, ROW_FACTS, SHOWN_FACTS
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import check_only
-from forge.domain.definitions import AFTER_DEADLINE, AFTER_RELEASE, ALWAYS, Scoring, parse_task
+from forge.domain.definitions import (
+    AFTER_DEADLINE,
+    AFTER_RELEASE,
+    ALWAYS,
+    Part,
+    Scoring,
+    parse_task,
+)
 from forge.domain.grading import PLATFORM_MACHINE, Machine
 from forge.domain.primitives import PrimitiveDeclaration, parse_primitive
 from forge.domain.run_task import (
     MOST_RUNS,
-    Part,
     ProgramValue,
     RunsFile,
     RunTask,
@@ -35,16 +40,18 @@ from forge.domain.run_task import (
     fewer_runs,
     hidden_again,
     manifest_files,
+    members,
     most_shown,
     openness,
     self_reported_question,
     shown_under,
     unreleased,
 )
+from forge.domain.run_task.show_rules import run_id_of
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.types import Type
-from forge.domain.workflow_definition import parse_run_workflow
-from forge.domain.yaml_models import InvalidDefinition, path_text
+from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
+from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.services.entrant_view import shown_now
 from forge.testing import PLACEHOLDER_DIGEST, RUN_WORKFLOWS
 from tests.conftest import sibling
@@ -63,8 +70,8 @@ def primitives() -> dict[str, PrimitiveDeclaration]:
 
 
 def deployed(ref: str) -> tuple[str, dict[str, bytes]]:
-    """A built-in run workflow's `workflow.yaml` and its files, from deploy's
-    checkout.
+    """A run workflow's `request.yaml` and its files, from deploy's dev
+    seed.
     """
     top = sibling("deploy", RUN_WORKFLOWS[ref])
     held = {
@@ -72,7 +79,7 @@ def deployed(ref: str) -> tuple[str, dict[str, bytes]]:
         for path in top.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
-    return held["workflow.yaml"].decode(), held
+    return held["request.yaml"].decode(), held
 
 
 CARTPOLE = """\
@@ -89,7 +96,7 @@ steps:
       language: python
       manifest: ${{ workflow.runner/program.yaml }}
       loads: {weights: "${{ inputs.weights }}"}
-      args: "--env ${{ inputs.env }} --seed ${{ inputs.seed }} --episodes ${{ inputs.episodes }}"
+      args: ${{ inputs.env }}
       time_limit: 60
       memory_limit: 1024
 outputs:
@@ -99,7 +106,7 @@ outputs:
 weights and reports the reward, so the reward, the verdict and `passed` are
 the entrant's to set."""
 CARTPOLE_FILES = {
-    "workflow.yaml": CARTPOLE.encode(),
+    "request.yaml": CARTPOLE.encode(),
     "runner/run.py": b"print('reward')\n",
     "runner/program.yaml": b"reports:\n  reward: {better: higher, at_least: 0}\n",
 }
@@ -127,7 +134,7 @@ outputs:
 """An output-only task's run workflow: a checker reads the entrant's route
 for one input."""
 TOUR_FILES = {
-    "workflow.yaml": TOUR.encode(),
+    "request.yaml": TOUR.encode(),
     "checker/check.py": b"print(1)\n",
     "checker/program.yaml": (
         b"reports:\n  length: {better: lower, at_least: 0}\n"
@@ -173,13 +180,11 @@ inputs:
   language: {entrant: {options: [cpp, python], default: cpp}}
   time_limit: 2
   memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples:
-      - [samples/1.in, samples/1.ans]
-      - [samples/2.in, samples/2.ans]
-      - [tests/3.in, tests/3.ans]
-      - {answer: tests/4.ans, input: tests/4.in}
+runs:
+  - {input: samples/1.in, answer: samples/1.ans}
+  - {input: samples/2.in, answer: samples/2.ans}
+  - {input: tests/3.in, answer: tests/3.ans}
+  - {answer: tests/4.ans, input: tests/4.in}
 scoring:
   groups:
     sample_tests: {input: [samples/1.in, samples/2.in]}
@@ -242,11 +247,13 @@ workflow: cs2109s/cartpole@v1
 inputs:
   weights: entrant
   episodes: 100
-repeat:
-  - inputs: [env]
-    tuples: [cartpole, cartpole-wind]
-  - inputs: [seed]
-    tuples: [1, 2, 3]
+runs:
+  - {env: cartpole, seed: 1}
+  - {env: cartpole, seed: 2}
+  - {env: cartpole, seed: 3}
+  - {env: cartpole-wind, seed: 1}
+  - {env: cartpole-wind, seed: 2}
+  - {env: cartpole-wind, seed: 3}
 scoring:
   groups:
     windy_runs: {env: cartpole-wind}
@@ -274,11 +281,10 @@ name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
-repeat:
-  - inputs: [input, route]
-    tuples:
-      - [parts/1.in, entrant]
-      - [parts/2.in, entrant]
+  route: {entrant: {parts: [{}, {}]}}
+runs:
+  - {input: parts/1.in, route: 1}
+  - {input: parts/2.in, route: 2}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, score]}}
@@ -288,6 +294,10 @@ scoring:
       runs: [{of: all, fields: [input, verdict, passed, length, score]}]
 """
 TOUR_PATHS = frozenset({"task.yaml", "parts/1.in", "parts/2.in"})
+
+
+def workflow_of(text: str) -> RunWorkflow:
+    return run_workflow_of(load_mapping("the workflow", text))
 
 
 def check(
@@ -304,7 +314,7 @@ def check(
     machine: Machine = PLATFORM_MACHINE,
 ) -> RunTaskCheck:
     definition = parse_task(task)
-    parsed = parse_run_workflow(workflow)
+    parsed = workflow_of(workflow)
     checked = check_run_workflow(parsed, primitives, WorkflowFiles(frozenset(files), files))
     assert checked.problems == []
     return check_run_task(
@@ -352,28 +362,33 @@ def at(found: RunTaskCheck, path: str) -> list[str]:
     return [problem["message"] for problem in found.problems if path_text(problem["path"]) == path]
 
 
-def keys(task: RunTask) -> list[tuple[str, dict[str, object]]]:
-    return [(run.id, dict(run.key)) for run in task.runs]
+def keys(task: RunTask) -> list[dict[str, object]]:
+    return [dict(run.key) for run in task.runs]
+
+
+def ids(task: RunTask, *numbers: int) -> tuple[str, ...]:
+    """The ids of the task's runs at these places, counted from 1."""
+    return tuple(task.runs[n - 1].id for n in numbers)
 
 
 # The three tasks
 
 
-def test_islands_runs_each_tuple_once_and_shows_the_samples_early(
+def test_islands_runs_each_test_once_and_shows_the_samples_early(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(islands(primitives))
 
     assert keys(task) == [
-        ("r1", {"input": "samples/1.in", "answer": "samples/1.ans"}),
-        ("r2", {"input": "samples/2.in", "answer": "samples/2.ans"}),
-        ("r3", {"input": "tests/3.in", "answer": "tests/3.ans"}),
-        ("r4", {"input": "tests/4.in", "answer": "tests/4.ans"}),
+        {"input": "samples/1.in", "answer": "samples/1.ans"},
+        {"input": "samples/2.in", "answer": "samples/2.ans"},
+        {"input": "tests/3.in", "answer": "tests/3.ans"},
+        {"input": "tests/4.in", "answer": "tests/4.ans"},
     ]
-    assert task.early() == {"r1", "r2"}
-    assert [run.id for run in task.runs if run.early] == ["r1", "r2"]
-    assert task.groups["st2_tests"] == ("r3", "r4")
-    assert task.groups["all"] == ("r1", "r2", "r3", "r4")
+    assert task.early() == set(ids(task, 1, 2))
+    assert [run.early for run in task.runs] == [True, True, False, False]
+    assert task.groups["st2_tests"] == ids(task, 3, 4)
+    assert task.groups["all"] == ids(task, 1, 2, 3, 4)
     assert task.self_reported == {}
     assert set(task.entrant) == {"code", "language"}
     assert task.entrant["code"].form.label == "Your solution"
@@ -382,7 +397,7 @@ def test_islands_runs_each_tuple_once_and_shows_the_samples_early(
     assert task.runs[0].label == "input samples/1.in, answer samples/1.ans"
 
 
-def test_cartpole_crosses_two_axes_and_its_shown_reward_makes_every_run_early(
+def test_cartpole_runs_each_test_in_order_and_its_shown_reward_makes_every_run_early(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(cartpole(primitives))
@@ -395,9 +410,8 @@ def test_cartpole_crosses_two_axes_and_its_shown_reward_makes_every_run_early(
         ("cartpole-wind", 2),
         ("cartpole-wind", 3),
     ]
-    assert [run.id for run in task.runs] == ["r1", "r2", "r3", "r4", "r5", "r6"]
     assert task.early() == {run.id for run in task.runs}
-    assert task.groups["windy_runs"] == ("r4", "r5", "r6")
+    assert task.groups["windy_runs"] == ids(task, 4, 5, 6)
 
 
 def test_cartpole_marks_what_the_entrants_weights_could_set(
@@ -413,8 +427,7 @@ def test_cartpole_marks_what_the_entrants_weights_could_set(
     assert task.self_reported_values() == {"reward", "windy"}
     assert task.runs_file().self_reported == task.self_reported
     # The save keeps the values it checked, which a result marks.
-    read = RunsFile.from_bytes(task.runs_file().to_bytes())
-    assert read.self_reported_values == {"reward", "windy"}
+    assert task.runs_file().self_reported_values == {"reward", "windy"}
 
 
 TITLED = """\
@@ -422,11 +435,14 @@ name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
-repeat:
-  - inputs: [input, route]
-    tuples:
-      - {input: parts/1.in, route: entrant, title: Small grid}
-      - {input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}
+  route:
+    entrant:
+      parts:
+        - {title: Small grid}
+        - {title: Big grid, max_size: 50MB}
+runs:
+  - {input: parts/1.in, route: 1}
+  - {input: parts/2.in, route: 2}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, score]}}
@@ -437,12 +453,11 @@ scoring:
 """
 
 
-def test_a_titled_tuple_names_its_run_and_is_not_part_of_the_key(
+def test_a_parts_title_and_size_are_its_forms_and_not_part_of_the_key(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(tour(primitives, TITLED))
 
-    assert [run.titles for run in task.runs] == [("Small grid",), ("Big grid",)]
     assert [run.key["route"] for run in task.runs] == [Part(1), Part(2)]
     assert task.entrant["route"].part_details == (
         ("Small grid", 10 * 1024 * 1024),
@@ -450,76 +465,51 @@ def test_a_titled_tuple_names_its_run_and_is_not_part_of_the_key(
     )
 
 
-def test_a_titled_tuple_holding_two_entrant_inputs_sizes_both(
+def test_a_part_without_its_own_size_takes_the_inputs(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    text = TITLED.replace(
-        "      - {input: parts/1.in, route: entrant, title: Small grid}\n"
-        "      - {input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}\n",
-        "      - {input: entrant, route: entrant, title: Both, max_size: 50MB}\n",
-    ).replace("fields: [input, verdict,", "fields: [verdict,")
+    text = TITLED.replace("    entrant:\n", "    entrant:\n      max_size: 2MB\n")
     task = ok(tour(primitives, text))
-    sized = (("Both", 50 * 1024 * 1024),)
-    assert task.entrant["input"].part_details == sized
-    assert task.entrant["route"].part_details == sized
+
+    assert task.entrant["route"].part_details == (
+        ("Small grid", 2 * 1024 * 1024),
+        ("Big grid", 50 * 1024 * 1024),
+    )
 
 
 @pytest.mark.parametrize(
-    ("row", "words"),
+    ("part", "path", "words"),
     [
+        ("{title: Big grid, max_size: lots}", "inputs.route.entrant.parts[1].max_size", "512KB"),
         (
-            "{input: parts/2.in, route: parts/2.out, max_size: 50MB}",
-            "only when it holds entrant",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Big grid, max_size: lots}",
-            "512KB",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Big grid, max_size: 3GB}",
+            "{title: Big grid, max_size: 3GB}",
+            "inputs.route.entrant.parts[1].max_size",
             "at most 2GB",
         ),
-        (
-            "{input: parts/2.in, route: entrant, title: " + ("x" * 61) + "}",
-            "at most 60",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Small grid}",
-            "already called Small grid",
-        ),
-        (
-            '{input: parts/2.in, route: entrant, title: "a\\nb"}',
-            "one line",
-        ),
+        ("{title: " + ("x" * 61) + "}", "inputs.route.entrant.parts[1]", "at most 60"),
+        ("{title: Small grid}", "inputs.route.entrant.parts[1].title", "already called Small grid"),
+        ('{title: "a\\nb"}', "inputs.route.entrant.parts[1].title", "one line"),
     ],
 )
-def test_each_bad_tuple_title_or_size_names_itself(row: str, words: str) -> None:
-    text = TITLED.replace(
-        "{input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}", row
-    )
-    with pytest.raises(InvalidDefinition) as raised:
-        parse_task(text)
-    assert any(words in problem["message"] for problem in raised.value.errors)
+def test_each_bad_part_title_or_size_names_itself(
+    primitives: dict[str, PrimitiveDeclaration], part: str, path: str, words: str
+) -> None:
+    found = tour(primitives, TITLED.replace("{title: Big grid, max_size: 50MB}", part))
 
-
-def test_a_repeated_input_cannot_be_named_a_tuple_key() -> None:
-    text = TITLED.replace("inputs: [input, route]", "inputs: [title, route]")
-    with pytest.raises(InvalidDefinition) as raised:
-        parse_task(text)
-    assert any("can't be named title" in problem["message"] for problem in raised.value.errors)
+    assert any(words in message for message in at(found, path)), found.problems
 
 
 def test_tour_asks_for_one_route_per_part(primitives: dict[str, PrimitiveDeclaration]) -> None:
     task = ok(tour(primitives))
 
     assert keys(task) == [
-        ("r1", {"input": "parts/1.in", "route": Part(1)}),
-        ("r2", {"input": "parts/2.in", "route": Part(2)}),
+        {"input": "parts/1.in", "route": Part(1)},
+        {"input": "parts/2.in", "route": Part(2)},
     ]
     assert task.entrant["route"].parts == 2
     assert task.entrant["route"].type is Type.FILE
     assert task.runs[1].label == "input parts/2.in, route Part 2"
-    assert task.early() == {"r1", "r2"}
+    assert task.early() == set(ids(task, 1, 2))
     assert task.settings == {"best": 1200}
 
 
@@ -527,9 +517,9 @@ def test_a_number_the_entrant_gives_in_parts_is_a_self_reported_column(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    claimed: {block: sum, over: {runs: all}, of: {run: [all, best]}}\n",
@@ -543,33 +533,42 @@ def test_a_number_the_entrant_gives_in_parts_is_a_self_reported_column(
     assert task.self_reported_values() == {"claimed"}
 
 
-# repeat
+# tests
 
 
-CROSSED_ENTRANT = """\
+SHARED_PART = """\
 name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
   input: parts/1.in
-repeat:
-  - inputs: [route]
-    tuples: [entrant, entrant]
-  - inputs: [best_known]
-    tuples: [1, 2, 3]
+  route: {entrant: {parts: [{}, {}]}}
+runs:
+  - {route: 1, best_known: 1}
+  - {route: 1, best_known: 2}
+  - {route: 1, best_known: 3}
+  - {route: 2, best_known: 1}
+  - {route: 2, best_known: 2}
+  - {route: 2, best_known: 3}
 scoring:
+  groups:
+    first_route: {route: 1}
   show:
     always:
       runs: [{of: all, fields: [verdict, passed]}]
 """
 
 
-def test_an_axis_the_entrant_fills_crosses_with_another(
+def _shared_part(primitives: Mapping[str, PrimitiveDeclaration], text: str) -> RunTaskCheck:
+    workflow = TOUR.replace("  best: number\n", "  best: number\n  best_known: number\n")
+    files = {**TOUR_FILES, "request.yaml": workflow.encode()}
+    return check(primitives, text, workflow, files, TOUR_PATHS)
+
+
+def test_one_part_runs_on_many_tests_and_a_group_picks_its_runs(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    workflow = TOUR.replace("  best: number\n", "  best: number\n  best_known: number\n")
-    files = {**TOUR_FILES, "workflow.yaml": workflow.encode()}
-    task = ok(check(primitives, CROSSED_ENTRANT, workflow, files, TOUR_PATHS))
+    task = ok(_shared_part(primitives, SHARED_PART))
 
     assert [(run.key["route"], run.key["best_known"]) for run in task.runs] == [
         (Part(1), 1),
@@ -579,12 +578,82 @@ def test_an_axis_the_entrant_fills_crosses_with_another(
         (Part(2), 2),
         (Part(2), 3),
     ]
+    assert task.entrant["route"].parts == 2
+    assert task.groups["first_route"] == ids(task, 1, 2, 3)
+    # The scoring, show and leaderboards read the saved groups, not the binder's.
+    keys = {run.id: run.key for run in task.runs}
+    scoring = parse_task(SHARED_PART.encode()).scoring
+    assert members("first_route", scoring, keys) == list(ids(task, 1, 2, 3))
 
 
-def test_a_map_row_fills_each_input_by_its_name(
+@pytest.mark.parametrize(
+    ("old", "new", "path", "words"),
+    [
+        ("{route: 2, best_known: 3}", "{route: 3, best_known: 3}", "runs[5].route", "1 to 2"),
+        ("{route: 2, best_known: 3}", "{route: x, best_known: 3}", "runs[5].route", "1 to 2"),
+        (
+            "first_route: {route: 1}",
+            "first_route: {route: 3}",
+            "scoring.groups.first_route.route",
+            "1 to 2",
+        ),
+        (
+            "parts: [{}, {}]",
+            "parts: [{}, {}, {}]",
+            "inputs.route.entrant.parts[2]",
+            "No run takes part 3",
+        ),
+    ],
+)
+def test_each_run_names_one_of_the_parts_and_every_part_runs(
+    primitives: dict[str, PrimitiveDeclaration], old: str, new: str, path: str, words: str
+) -> None:
+    assert old in SHARED_PART
+    found = _shared_part(primitives, SHARED_PART.replace(old, new))
+
+    assert any(words in message for message in at(found, path)), found.problems
+
+
+def test_a_refused_parts_form_is_the_one_problem_and_still_counts_its_parts(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    """The fourth islands tuple is written answer first; its runs still read
+    text = SHARED_PART.replace("parts: [{}, {}]", "parts: [{title: a}, {title: a}]")
+
+    found = _shared_part(primitives, text)
+
+    assert found.problems
+    assert all(
+        str(problem["path"]).startswith("('inputs', 'route', 'entrant', 'parts'")
+        for problem in found.problems
+    ), found.problems
+
+
+def test_an_input_given_once_is_named_by_no_run(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    text = TOUR_TASK.replace("route: {entrant: {parts: [{}, {}]}}", "route: entrant")
+
+    found = tour(primitives, text)
+
+    assert any("given once, so no run names it" in each for each in at(found, "runs[0].route"))
+
+
+def test_an_input_given_in_parts_is_named_by_the_tests(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    text = TOUR_TASK.replace(", route: 1}", "}").replace(", route: 2}", "}")
+
+    found = tour(primitives, text)
+
+    assert any(
+        "No run takes a part of route" in each for each in at(found, "inputs.route.entrant.parts")
+    )
+
+
+def test_a_test_may_give_its_inputs_in_any_order(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    """The fourth islands test is written answer first; its run still reads
     tests/4.in as input."""
     task = ok(islands(primitives))
 
@@ -594,14 +663,12 @@ def test_a_map_row_fills_each_input_by_its_name(
 @pytest.mark.parametrize(
     ("row", "path", "words"),
     [
-        ("{input: tests/4.in, answr: tests/4.ans}", "repeat[0].tuples[3]", "no value for answer"),
-        ("{input: tests/4.in, answr: tests/4.ans}", "repeat[0].tuples[3].answr", "not one of"),
-        ("[tests/4.in]", "repeat[0].tuples[3]", "has 1 value"),
-        ("tests/4.in", "repeat[0].tuples[3]", "as a list"),
-        ("[tests/4.in, {secret: key}]", "repeat[0].tuples[3][1]", "never in a tuple"),
+        ("{input: tests/4.in, answr: tests/4.ans}", "runs[3]", "no value for answer"),
+        ("[tests/4.in]", "runs[3]", "named settings"),
+        ("{input: tests/4.in, answer: {secret: key}}", "runs[3].answer", "never in a run"),
     ],
 )
-def test_a_tuple_must_give_each_input_of_its_axis(row: str, path: str, words: str) -> None:
+def test_a_run_must_give_each_input_set_for_each_run(row: str, path: str, words: str) -> None:
     text = ISLANDS.replace("{answer: tests/4.ans, input: tests/4.in}", row)
     with pytest.raises(InvalidDefinition) as raised:
         parse_task(text)
@@ -611,78 +678,25 @@ def test_a_tuple_must_give_each_input_of_its_axis(row: str, path: str, words: st
     )
 
 
-def test_a_run_keeps_its_id_and_a_new_key_takes_the_next(
+def test_a_run_id_is_its_keys_hash_so_a_run_keeps_it_in_every_version(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    first = ok(islands(primitives)).runs_file()
-    without_two = ISLANDS.replace("      - [samples/2.in, samples/2.ans]\n", "")
-    second = ok(islands(primitives, without_two, previous=first)).runs_file()
-    added = ISLANDS.replace(
-        "      - [tests/3.in, tests/3.ans]\n",
-        "      - [tests/3.in, tests/3.ans]\n      - [tests/5.in, tests/5.ans]\n",
-    )
-    third = ok(
-        islands(
-            primitives,
-            added,
-            previous=RunsFile.from_bytes(second.to_bytes()),
-            paths=ISLANDS_PATHS | {"tests/5.in", "tests/5.ans"},
-        )
-    )
+    first = ok(islands(primitives))
+    without_two = ISLANDS.replace("  - {input: samples/2.in, answer: samples/2.ans}\n", "")
+    second = ok(islands(primitives, without_two))
 
-    assert [run.id for run in second.runs] == ["r1", "r3", "r4"]
-    assert [run.id for run in third.runs] == ["r1", "r2", "r3", "r5", "r4"]
-    assert third.runs[3].key["input"] == "tests/5.in"
-
-
-def test_the_runs_file_reads_back_as_written(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    written = ok(tour(primitives)).runs_file()
-
-    read = RunsFile.from_bytes(written.to_bytes())
-
-    assert read == written
-    assert read.entrant == {"route": (Type.FILE, 2)}
-    assert [run.early for run in read.runs] == [True, True]
-
-
-@pytest.mark.parametrize(
-    ("path", "value"),
-    [
-        (("ids",), {"a": "r1", "b": "r1"}),
-        (("ids",), {"a": "../r1"}),
-        (("ids",), {"a": 1}),
-        (("runs", 0, "id"), "r 1"),
-        (("runs",), "twice"),
-        (("runs", 0, "early"), "yes"),
-        (("entrant", "route", "type"), "photo"),
-        (("entrant", "route", "parts"), 0),
-        (("entrant", "route", "parts"), True),
-        (("self_reported",), {"score": [1]}),
-    ],
-)
-def test_a_runs_file_that_no_save_writes_does_not_read(
-    primitives: dict[str, PrimitiveDeclaration], path: tuple[str | int, ...], value: object
-) -> None:
-    document = json.loads(ok(tour(primitives)).runs_file().to_bytes())
-    if value == "twice":
-        document["runs"].append(document["runs"][0])
-    else:
-        held = document
-        for part in path[:-1]:
-            held = held[part]
-        held[path[-1]] = value
-
-    with pytest.raises(ValueError, match="does not read"):
-        RunsFile.from_bytes(json.dumps(document).encode())
+    assert [run.id for run in first.runs] == [run_id_of(run.canonical) for run in first.runs]
+    assert ids(second, 1, 2, 3) == ids(first, 1, 3, 4)
 
 
 def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    seeds = ", ".join(str(seed) for seed in range(MOST_RUNS // 2 + 1))
-    found = cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", f"tuples: [{seeds}]"))
+    rows = "".join(f"  - {{env: cartpole, seed: {seed}}}\n" for seed in range(MOST_RUNS + 1))
+    start = CARTPOLE_TASK.index("runs:\n") + len("runs:\n")
+    end = CARTPOLE_TASK.index("scoring:")
+    found = cartpole(primitives, CARTPOLE_TASK[:start] + rows + CARTPOLE_TASK[end:])
 
-    assert at(found, "repeat") == [
-        f"Every combination of these tuples is {2 * (MOST_RUNS // 2 + 1)} runs, and a task can "
-        f"have at most {MOST_RUNS}. Give fewer tuples."
+    assert at(found, "runs") == [
+        f"These are {MOST_RUNS + 1} runs, and a task can have at most {MOST_RUNS}. Give fewer runs."
     ]
 
 
@@ -696,7 +710,7 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         (
             "  time_limit: 2\n",
             "  time_limit: 2\n  input: samples/1.in\n",
-            "repeat[0].inputs[0]",
+            "runs[0].input",
             "already filled at inputs.input",
         ),
         ("  time_limit: 2\n", "", "inputs.time_limit", "Give this input a number"),
@@ -709,28 +723,22 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         ),
         ("default: cpp", "default: rust", "inputs.language.entrant.default", "must be one of"),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, tests/9.ans]",
-            "repeat[0].tuples[2][1]",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: tests/3.in, answer: tests/9.ans}",
+            "runs[2].answer",
             "no file tests/9.ans",
         ),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, tests/]",
-            "repeat[0].tuples[2][1]",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: tests/3.in, answer: tests/}",
+            "runs[2].answer",
             "does not end with /",
         ),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[samples/1.in, samples/1.ans]",
-            "repeat[0].tuples[2]",
-            "same as tuple 1",
-        ),
-        (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, entrant]",
-            "repeat[0].tuples[2][1]",
-            "Either every tuple",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: samples/1.in, answer: samples/1.ans}",
+            "runs[2]",
+            "same as run 1",
         ),
     ],
 )
@@ -741,17 +749,6 @@ def test_each_input_is_filled_once_and_fits(
     found = islands(primitives, ISLANDS.replace(old, new))
 
     assert any(words in message for message in at(found, path)), found.problems
-
-
-def test_an_input_two_axes_fill_is_refused(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    text = CARTPOLE_TASK.replace("  - inputs: [seed]\n", "  - inputs: [env]\n")
-    text = text.replace("tuples: [1, 2, 3]", "tuples: [a, b]")
-
-    found = cartpole(primitives, text)
-
-    assert any(
-        "already filled at repeat[0].inputs[0]" in each for each in at(found, "repeat[1].inputs[0]")
-    )
 
 
 def test_a_task_needs_an_entrant_input(primitives: dict[str, PrimitiveDeclaration]) -> None:
@@ -782,7 +779,11 @@ def test_an_input_raising_a_limit_cannot_be_the_entrants(
 def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    text = CARTPOLE_TASK.replace("  - inputs: [env]\n    tuples: [cartpole, cartpole-wind]\n", "")
+    text = "".join(
+        line.replace("env: cartpole-wind, ", "").replace("env: cartpole, ", "")
+        for line in CARTPOLE_TASK.splitlines(keepends=True)
+        if "env: cartpole-wind, " not in line
+    )
     text = text.replace("  episodes: 100\n", "  episodes: 100\n  env: {secret: gym_key}\n")
     text = text.replace(", windy, all]", ", all]").replace(
         "    windy_runs: {env: cartpole-wind}\n", "    windy_runs: {seed: 1}\n"
@@ -793,8 +794,8 @@ def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
 
     assert "Secrets come with org secrets" in at(held, "inputs.env")[0]
     assert at(given, "inputs.env") == [
-        "env is a secret, and the workflow writes it into text at steps[0].with.args. Give a "
-        "secret whole, to a port of its own."
+        "env is a secret, and the workflow gives it at steps[0].with.args, to a port that "
+        "could pass it on to the entrant's program."
     ]
 
 
@@ -830,7 +831,7 @@ def test_the_entrants_inputs_stay_theirs_once_anyone_has_submitted(
 def test_an_entrant_inputs_type_stays_once_anyone_has_submitted(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    before = RunsFile({}, (), {"code": (Type.FILE, None), "language": (Type.ENUM, None)}, {})
+    before = RunsFile((), {"code": (Type.FILE, None), "language": (Type.ENUM, None)}, {})
 
     found = islands(primitives, previous=before, submitted=True)
 
@@ -869,7 +870,7 @@ def judged(
     manifest: bytes = JUDGE_MANIFEST,
     **kw: Any,
 ) -> RunTaskCheck:
-    files = {"workflow.yaml": JUDGED.encode()}
+    files = {"request.yaml": JUDGED.encode()}
     return check(
         primitives,
         task,
@@ -884,8 +885,8 @@ def judged(
 def test_a_manifest_the_task_gives_is_read_and_its_reports_checked(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    workflow = parse_run_workflow(JUDGED)
-    checked = check_run_workflow(workflow, primitives, WorkflowFiles(frozenset({"workflow.yaml"})))
+    workflow = workflow_of(JUDGED)
+    checked = check_run_workflow(workflow, primitives, WorkflowFiles(frozenset({"request.yaml"})))
 
     assert manifest_files(parse_task(JUDGED_TASK), checked) == {"judge/program.yaml"}
     assert ok(judged(primitives)).values.reads["moves"].columns == {("all", "moves")}
@@ -906,10 +907,10 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/text.yaml]\nscoring:",
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
-    files = {"workflow.yaml": JUDGED.encode()}
+    files = {"request.yaml": JUDGED.encode()}
     found = check(
         primitives,
         task,
@@ -942,14 +943,14 @@ def test_manifest_bounds_agree_for_every_file(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/other.yaml]\nscoring:",
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/other.yaml}\nscoring:",
     )
     found = check(
         primitives,
         task,
         JUDGED,
-        {"workflow.yaml": JUDGED.encode()},
+        {"request.yaml": JUDGED.encode()},
         JUDGED_PATHS | {"judge/other.yaml"},
         manifests={
             "judge/program.yaml": f"reports:\n  moves: {{{first}}}\n".encode(),
@@ -970,14 +971,14 @@ def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refu
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/text.yaml]\nscoring:",
+        "runs:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
     found = check(
         primitives,
         task,
         JUDGED,
-        {"workflow.yaml": JUDGED.encode()},
+        {"request.yaml": JUDGED.encode()},
         JUDGED_PATHS | {"judge/text.yaml"},
         manifests={
             "judge/program.yaml": JUDGE_MANIFEST + b"  note: {}\n",
@@ -1046,19 +1047,19 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {language: cpp}",
             "scoring.groups.st1_tests.language",
-            "filled by the entrant",
+            "given once, so it picks no runs",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {time_limit: 2}",
             "scoring.groups.st1_tests.time_limit",
-            "not repeated",
+            "not set for each run",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {}",
             "scoring.groups.st1_tests",
-            "at least one repeated input",
+            "at least one input set for each run",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
@@ -1246,7 +1247,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "fields: [verdict, passed, score, time_ms]",
             "fields: [verdict, passed, score, time_ms, colour]",
             "scoring.show.after_deadline.runs[0].fields[4]",
-            "A run has no field colour. Give one of its repeated inputs, answer and input",
+            "A run has no field colour. Give one of the inputs set for each run, answer and input",
         ),
         (
             "fields: [verdict, passed, score, time_ms]",
@@ -1288,7 +1289,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "values: [st1, st2, total]",
             "values: [st1, st2, total]\n      inputs: [input]",
             "scoring.show.after_deadline.inputs[0]",
-            "input is repeated, so each run has its own",
+            "input is set for each run, so each run has its own",
         ),
         (
             "values: [st1, st2, total]",
@@ -1333,42 +1334,19 @@ def test_a_name_under_both_later_moments_is_shown_at_whichever_comes_first(
 def test_a_number_is_one_key_however_it_is_written(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    twice = cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", "tuples: [1, 1.0, 3]"))
+    twice = cartpole(
+        primitives, CARTPOLE_TASK.replace("{env: cartpole, seed: 2}", "{env: cartpole, seed: 1.0}")
+    )
     pointed = ok(
-        cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", "tuples: [1.0, 2, 3]"))
+        cartpole(
+            primitives,
+            CARTPOLE_TASK.replace("seed: 1}", "seed: 1.0}"),
+        )
     )
     plain = ok(cartpole(primitives, previous=pointed.runs_file()))
 
-    assert any("same as tuple 1" in message for message in at(twice, "repeat[1].tuples[1]"))
+    assert any("same as run 1" in message for message in at(twice, "runs[1]"))
     assert [run.id for run in plain.runs] == [run.id for run in pointed.runs]
-
-
-def test_an_input_given_from_the_plans_folder_is_refused(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
-    """What Unicon writes there, the runs file's ids and keys among it, is
-    never a run's to read nor `show`'s to serve."""
-    filed = islands(
-        primitives,
-        ISLANDS.replace(
-            "{answer: tests/4.ans, input: tests/4.in}",
-            "{answer: tests/4.ans, input: plans/runs.json}",
-        ),
-        paths=ISLANDS_PATHS | {"plans/runs.json"},
-    )
-    folder = judged(
-        primitives,
-        JUDGED_TASK.replace("judge: judge/", "judge: plans/"),
-    )
-
-    assert at(filed, "repeat[0].tuples[3].input") == [
-        "Unicon writes the files in plans/ itself, so an input cannot be given from there. "
-        "Give another file."
-    ]
-    assert at(folder, "inputs.judge") == [
-        "Unicon writes the files in plans/ itself, so an input cannot be given from there. "
-        "Give another folder."
-    ]
 
 
 def test_a_task_file_called_all_is_no_trouble_since_show_names_no_files(
@@ -1467,8 +1445,8 @@ def test_after_release_is_late_until_a_release(primitives: dict[str, PrimitiveDe
 
     task = ok(islands(primitives, text))
 
-    assert task.early() == {"r1", "r2"}
-    assert task.early(released=True) == {"r1", "r2", "r3"}
+    assert task.early() == set(ids(task, 1, 2))
+    assert task.early(released=True) == set(ids(task, 1, 2, 3))
 
 
 def test_a_run_entry_showing_only_the_runs_inputs_makes_no_run_early(
@@ -1494,7 +1472,8 @@ def test_first_not_passed_during_the_contest_makes_every_run_early(
         "      runs: [{of: first_not_passed, fields: [verdict]}]\n",
     )
 
-    assert ok(islands(primitives, during)).early() == {"r1", "r2", "r3", "r4"}
+    task = ok(islands(primitives, during))
+    assert task.early() == {run.id for run in task.runs}
     assert ok(islands(primitives, later)).early() == frozenset()
 
 
@@ -1508,7 +1487,7 @@ def test_first_not_passed_showing_only_the_runs_input_still_shows_a_result(
 
     # Which run it picks tells which failed first, so every run is early
     # and the submission is not told as waiting for the contest's end.
-    assert task.early() == {"r1", "r2", "r3", "r4"}
+    assert task.early() == {run.id for run in task.runs}
     assert run_showing.later(_scoring(text), task.columns, released=False) is False
 
 
@@ -1704,8 +1683,8 @@ def test_a_release_makes_what_after_release_reads_early(
 ) -> None:
     task = ok(islands(primitives, RELEASING))
 
-    assert task.early() == {"r1", "r2"}
-    assert task.early(released=True) == {"r1", "r2", "r3", "r4"}
+    assert task.early() == set(ids(task, 1, 2))
+    assert task.early(released=True) == {run.id for run in task.runs}
     assert [run.early for run in task.runs_file().runs] == [True, True, False, False]
 
 
@@ -1715,16 +1694,11 @@ def test_the_runs_file_keeps_the_runs_each_value_shown_during_the_contest_reads(
     task = ok(islands(primitives, RELEASING))
 
     assert task.runs_read() == {
-        "sample_score": {"r1", "r2"},
-        "sample_time": {"r1", "r2"},
-        "st2": {"r3", "r4"},
+        "sample_score": set(ids(task, 1, 2)),
+        "sample_time": set(ids(task, 1, 2)),
+        "st2": set(ids(task, 3, 4)),
     }
-    assert task.runs_of("total") == frozenset({"r3", "r4"})
-    written = task.runs_file()
-    assert RunsFile.from_bytes(written.to_bytes()) == written
-    document = json.loads(written.to_bytes())
-    del document["reads"]
-    assert RunsFile.from_bytes(json.dumps(document).encode()).reads == {}
+    assert task.runs_of("total") == frozenset(ids(task, 3, 4))
 
 
 def test_a_value_listed_sooner_than_what_it_reads_is_refused(
@@ -1807,10 +1781,11 @@ def test_a_value_shown_during_the_contest_may_not_read_fewer_of_the_runs_left(
             ("values", "st1"): frozenset({AFTER_DEADLINE}),
         }
     )
+    full = ok(islands(primitives, RELEASING))
     reads = {
-        "sample_score": frozenset({"r1", "r2"}),
-        "st2": frozenset({"r3", "r4", "r9"}),
-        "st1": frozenset({"r1"}),
+        "sample_score": frozenset(ids(full, 1, 2)),
+        "st2": frozenset({*ids(full, 3, 4), "gone"}),
+        "st1": frozenset(ids(full, 1)),
     }
 
     assert fewer_runs([(shown, reads)], fewer) == [
@@ -1823,7 +1798,7 @@ def test_a_value_shown_during_the_contest_may_not_read_fewer_of_the_runs_left(
     ]
     # A run the task no longer has is not counted, nor what was shown
     # after the deadline, nor a release taken back.
-    assert fewer_runs([(unreleased(shown), reads)], ok(islands(primitives, RELEASING))) == []
+    assert fewer_runs([(unreleased(shown), reads)], full) == []
 
 
 # exec: a value a program of the task works out
@@ -1852,7 +1827,7 @@ def test_an_exec_value_names_its_program_its_manifest_and_its_limits(
 ) -> None:
     workflow, files = deployed("unicon/classic@v6")
     checked = check_run_workflow(
-        parse_run_workflow(workflow), primitives, WorkflowFiles(frozenset(files), files)
+        workflow_of(workflow), primitives, WorkflowFiles(frozenset(files), files)
     )
     assert manifest_files(parse_task(MEAN), checked) == {"programs/mean/program.yaml"}
 
@@ -1922,9 +1897,9 @@ def test_a_program_reading_a_self_reported_column_is_self_reported(
 ) -> None:
     assert ok(mean(primitives)).self_reported_values() == frozenset()
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    mean: {block: exec, program: programs/mean/, language: python, "
@@ -2114,7 +2089,7 @@ def test_a_file_only_a_check_names_is_never_shown_even_in_public() -> None:
     assert not shown_now(definition, "samples/1.in")
     assert check_only(definition, "checks/slow/a.cpp")
     assert not check_only(definition, "samples/1.in")
-    # A file the task gives a setting or a tuple is the task's as well.
+    # A file the task gives a setting or a test is the task's as well.
     shared = parse_task((ISLANDS + CHECKS).replace("checks/empty/", "samples/"))
     assert not check_only(shared, "samples/1.in")
 
@@ -2123,9 +2098,9 @@ def test_a_self_reported_value_newly_shown_asks_again(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    claimed: {block: sum, over: {runs: all}, of: {run: [all, best]}}\n",
@@ -2139,9 +2114,3 @@ def test_a_self_reported_value_newly_shown_asks_again(
     asked = self_reported_question(shown, hidden.runs_file())
     assert asked is not None and asked.startswith("claimed reads best,")
     assert "new or newly shown" in asked
-    # A runs file written before what is shown was kept reads as showing
-    # none, so its next save asks once.
-    document = json.loads(shown.runs_file().to_bytes())
-    del document["self_reported_shown"]
-    older = RunsFile.from_bytes(json.dumps(document).encode())
-    assert self_reported_question(shown, older) is not None

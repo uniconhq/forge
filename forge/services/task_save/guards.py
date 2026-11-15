@@ -1,18 +1,19 @@
 import builtins
 from collections.abc import Mapping, Sequence
 from datetime import datetime
+from typing import Any
 
+from forge.domain.ci_files.task_file import forge_writes
 from forge.domain.content import (
     UNTOKENED_FILE,
     UNTOKENED_REMOVAL,
     Edit,
     FileSet,
     WrittenEdit,
-    check_path,
+    check_written_path,
 )
 from forge.domain.definitions import (
     ADMIN_ONLY_FILES,
-    TASK_FILE,
     State,
     TaskDefinition,
     admin_only_changes,
@@ -21,7 +22,6 @@ from forge.domain.definitions import (
 from forge.domain.errors import AdminOnly, InvalidInputs, ReservedPath
 from forge.domain.ids import TaskId
 from forge.domain.leaderboard_task_check import Scored, across, leaderboards_of
-from forge.domain.port_values import is_reserved
 from forge.domain.publication_record import Publication
 from forge.domain.release import in_words
 from forge.domain.roles import contest_id_of, task_scope
@@ -39,8 +39,8 @@ from forge.log import get_logger
 from forge.runtime.context import Context
 from forge.services import entrant_view, names, timelines
 from forge.services.access import Organiser
+from forge.services.planning import _content
 from forge.services.task_save import sources
-from forge.services.task_save.sources import _content
 from forge.services.task_save.writing import _contest
 
 log = get_logger(__name__)
@@ -176,17 +176,11 @@ async def _refuse_admin_only(
     task: TaskId,
     head: FileSet,
     written: Mapping[str, WrittenEdit],
+    before: Mapping[str, Any],
+    after: Mapping[str, Any],
 ) -> None:
     as_ = organiser.identity
-    keys = (
-        admin_only_changes(
-            "task",
-            await _content(ctx, as_, task, TASK_FILE, head, {}),
-            written[TASK_FILE].content,
-        )
-        if TASK_FILE in written
-        else []
-    )
+    keys = admin_only_changes("task", before, after)
     for path in ADMIN_ONLY_FILES:
         if path in written and written[path].content != await _content(
             ctx, as_, task, path, head, {}
@@ -200,12 +194,12 @@ async def _refuse_admin_only(
 
 def _refuse_reserved(written: Mapping[str, Edit]) -> None:
     for path in written:
-        check_path(path)
-    reserved = sorted(path for path in written if is_reserved(path) or path == "environment.lock")
+        check_written_path(path)
+    reserved = sorted(path for path in written if forge_writes(path))
     if reserved:
         raise ReservedPath(
-            "Unicon writes the files in plans/ itself, so a save cannot change them. Save the "
-            "task's other files.",
+            f"Unicon writes {', '.join(reserved)} from the task's settings, not from the "
+            "files a save sends. Save the settings instead.",
             paths=reserved,
         )
 
@@ -222,11 +216,3 @@ def _refuse_untokened_removals(changes: Mapping[str, Edit]) -> None:
             UNTOKENED_REMOVAL,
             errors=[{"input": path, "message": UNTOKENED_FILE} for path in untokened],
         )
-
-
-def _present(head: FileSet, written: Mapping[str, WrittenEdit]) -> set[str]:
-    """Every file of the state a save leaves: the head's and the save's,
-    without the ones it removes.
-    """
-    removed = {path for path, edit in written.items() if edit.content is None}
-    return {*head.tokens, *written} - removed

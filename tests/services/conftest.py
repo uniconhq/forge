@@ -40,13 +40,12 @@ from forge.services import (
     orgs,
     pipelines,
     sessions,
-    task_save,
     tasks,
     uploads,
 )
 from forge.services.access import Organiser
 from forge.services.task_save import Published
-from forge.testing import prepared, seed_classic
+from forge.testing import head_request, prepared, save_task, seed_classic, start_classic
 
 ACME = OrgId("acme")
 SPRING = ContestId("acme/spring")
@@ -84,7 +83,7 @@ def forge_state(fake: FakeForge) -> dict[str, Any]:
     """Everything a create could make or change at the fake forge and CI:
     each org with its roles, labels, service account's place and event push,
     the users, the files of every place, the accounts' credentials at the
-    forge and the CI, the CI's users and the tasks it has activated.
+    forge, and the orgs set up at the CI.
     """
     state = fake.state
     return copy.deepcopy(
@@ -96,9 +95,7 @@ def forge_state(fake: FakeForge) -> dict[str, Any]:
             "users": state.users,
             "places": {key: repo.files for key, repo in state.repos.items()},
             "tokens": state.tokens,
-            "ci_users": fake.ci.ci_users,
-            "ci_tokens": fake.ci.ci_tokens,
-            "activated": fake.ci.activated,
+            "checkout_keys": fake.ci.checkout_keys,
         }
     )
 
@@ -121,19 +118,21 @@ async def write_contest(fake: FakeForge, content: str, contest: ContestId = SPRI
 async def make_task(setup: Setup, acme: Acme, name: str) -> TaskId:
     """Another task of acme/spring, made and not yet saved."""
     await tasks.create(setup, acme.ada, SPRING, name, title=name.title())
-    return task_id_of(Scope("acme", "spring", name))
+    task = task_id_of(Scope("acme", "spring", name))
+    await start_classic(acme.fake, task, name.title())
+    return task
 
 
 async def publish(
     setup: Setup, acme: Acme, task: TaskId, extra: bytes = b"", *, statement: bytes | None = None
 ) -> Published:
-    """The task published by ada's save of its `task.yaml` with `extra` after
+    """The task published by ada's save of its request with `extra` after
     it, confirmed, since a save asks first once the contest has started, and
     the runs its save grades checked. In an open contest, give a starter
     its statement too; a draft keeps its placeholder unless one is given.
     """
     head = await acme.fake.content.list_files(PLATFORM, task)
-    current = await acme.fake.content.read_file(PLATFORM, task, "task.yaml")
+    current = await head_request(setup, task)
     contest = await acme.fake.content.read_file(
         PLATFORM, ContestId(task.rsplit("/", 1)[0]), "contest.yaml"
     )
@@ -141,12 +140,12 @@ async def publish(
         current_statement = await acme.fake.content.read_file(PLATFORM, task, "statement.md")
         if not statement_written(current_statement.content):
             statement = b"Add two numbers.\n"
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         task,
         {
-            "task.yaml": Edit(current.content + extra, head.tokens["task.yaml"]),
+            "task.yaml": Edit(current + extra, head.tokens["task.yaml"]),
             **(
                 {"statement.md": Edit(statement, head.tokens.get("statement.md"))}
                 if statement is not None
@@ -203,8 +202,9 @@ async def spring(setup: Setup, acme: Acme) -> ContestId:
 
 @pytest.fixture
 async def sum_task(setup: Setup, acme: Acme, spring: ContestId) -> TaskId:
-    """The task acme/spring/sum, made and not yet saved."""
+    """The task acme/spring/sum, made a classic task and not yet saved."""
     await tasks.create(setup, acme.ada, spring, "sum", title="Sum of Two")
+    await start_classic(acme.fake, SUM, "Sum of Two")
     acme.fake.reset_calls()
     return SUM
 

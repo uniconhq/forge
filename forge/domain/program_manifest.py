@@ -15,8 +15,9 @@ gives itself: the report folder's files and its own outputs, the one
 form's (`EXEC_OWN_NAMES`) or the programs form's (`PROGRAMS_OWN_NAMES`),
 each a copy of that set in `exec`. So the save refuses what the primitive
 would.
-Only the forge reads the YAML: the primitive is handed the manifest's JSON
-(`ProgramManifest.as_json`), which its `read_manifest` checks again.
+The step helper hands the primitive the file read as forge reads YAML,
+as JSON, which its `read_manifest` checks again, filling in what the file
+leaves out.
 """
 
 import math
@@ -26,7 +27,6 @@ from typing import Annotated, Literal
 
 from pydantic import Field, model_validator
 
-from forge.domain import exact_json
 from forge.domain.blocks.numbers import Better
 from forge.domain.workflow_definition import REPORT_NAME
 from forge.domain.yaml_models import (
@@ -42,7 +42,7 @@ from forge.domain.yaml_models import (
 
 PROGRAM_FILE = "program.yaml"
 MAX_MANIFEST = 256 * 1024
-"""The most bytes a `program.yaml` may hold, as a `workflow.yaml` may."""
+"""The most bytes a `program.yaml` may hold."""
 TOO_LARGE = f"A program.yaml can be at most {MAX_MANIFEST // 1024} KB. Make it smaller."
 EXEC_OWN_NAMES = frozenset(
     {
@@ -127,24 +127,6 @@ class ProgramManifest(Model):
                 )
         problems.raise_any()
         return self
-
-    def as_json(self) -> bytes:
-        """The manifest as the primitive reads it, every key written out:
-        `{"reports": {<name>: {"type": "number", "optional": false,
-        "better": "higher", "at_least": 0, "at_most": 1}}}`, a key left out
-        only where the file gives no direction or bound.
-        """
-        reports = {
-            name: {
-                "type": report.type,
-                "optional": report.optional,
-                **({"better": report.better.value} if report.better is not None else {}),
-                **({"at_least": report.at_least} if report.at_least is not None else {}),
-                **({"at_most": report.at_most} if report.at_most is not None else {}),
-            }
-            for name, report in self.reports.items()
-        }
-        return exact_json.dumps({"reports": reports}).encode()
 
 
 def _written(key: object) -> str:

@@ -1,26 +1,24 @@
-"""What a task's Woodpecker step is handed and hands back through its
-door (SIMPLER-CORE.md 11.6, 11.9, runner's `job.schema.json`), in the words
-the services build it with: the names and limits a job keeps to, where a
-step's uploads go, what an `outputs.json` must be, the pipeline left once
-steps with nothing to do are taken out, and result version 6.
+"""What a task's step hands back in its run (SIMPLER-CORE.md 11.6, 11.9),
+in the words the services read it with: its artifact, what its
+`outputs.json` must be, and result version 6.
 
-**A step's kept outputs** (#623): a boxed step whose file or folder a
-later step of its own pipeline reads keeps its outputs in the workspace,
-under `.unicon/<its Woodpecker name>` (`keep_of`), once they are uploaded,
-and that later step reads them from there, each by the SHA-256 and size
-stored when it was uploaded. The entrant's checkout is in `submission/`
-beside it (#646). Anything else, a step that is not boxed, which runs as the
-grading's user and cannot write the workspace, is read by link.
-
-**A step's uploads** are `outputs.json` and files under `out/`, each path's
-segments never empty, `.` or `..` and holding no control character, kept
-under `results/<grading>/steps/<step>/`, so nothing a primitive or an
-entrant names reaches outside the step's own prefix.
+**A step's artifact**, `out-<step path>`, is a zip of its `outputs.json`
+and its files under `out/`, or of the one file `skipped` for a step left
+with no run. It is read within caps scaled by the step's items: each file
+at most the step's `output_mb`, its files together that for each item,
+and `outputs.json` `OUTPUTS_MB` for each item, and the whole never past
+the deployment's ceiling, zipped or not. It is read from a file, each of its files
+read through once for its hash and size and again as it is kept, never
+held whole. Each name is safe (no
+empty, `.` or `..` segment, no `\\`, none alike but for case), each entry
+a plain file, stored or deflated, read no larger than it says. Its files
+are kept under `results/<grading>/steps/<step>/`, so nothing a primitive
+or an entrant names reaches outside the step's own prefix.
 
 **An `outputs.json`** is read against the primitive contract's
-`outputs_file`, at version 6, then against the step: a batch answers every
-run of the job in its order and nothing else, a step that holds no batch
-answers with `outputs`, every output is one the step declares, of its type,
+`outputs_file`, at version 6, then against the step: a step done per run
+answers with a batch, each run once and only runs the step does, a step
+done once answers with `outputs`, every output is one the step declares, of its type,
 outcome among them, a required one present once accepted, and every file
 or folder it names one the step uploaded, each name in its path one a
 job may place (`NAME`), and no text holding a NUL, which the database
@@ -53,28 +51,28 @@ runs, steps done once and values' numbers under `checks`, its steps named
 as the workflow names them, for its expectations to be read against
 (`run_results.check_failing`).
 
-**A value's program** is no step of any run's: it reads its group's runs
-whole, as a JSON file the forge builds from their stored outputs
-(`runs_file`), each run's id, key, verdict, `passed` and number reports,
-and writes the value's number, which the result keeps under `values`. A
-program that faulted, gave nothing, or ended other than accepted with its
-report is a fault of the grading, named in `error`, never a run's
-verdict.
+**A value's program** is no step of any run's: it runs in the score run
+(`score_of`), reading a grading's runs whole, each run's id, key,
+verdict, `passed` and number reports, and writes the value's number,
+which the score row's result keeps under `values`, and a save's check
+entry too (`with_score`). A program that faulted, gave nothing, or ended
+other than accepted with its report is a fault of the score run, named
+in its `error`, never a run's verdict.
 """
 
+import hashlib
 import re
-from collections.abc import Iterable, Mapping, Sequence
+import stat
+import zipfile
+import zlib
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import timedelta
 from decimal import Decimal
-from typing import Any
+from typing import IO, Any
 
 from forge.domain import exact_json
 from forge.domain.contracts import violation
-from forge.domain.errors import InvalidCallback
 from forge.domain.run_plan import (
-    BOXED,
-    RUN_ENTRY_KB,
     PipelineKind,
     PipelineStep,
     RunPlan,
@@ -83,32 +81,23 @@ from forge.domain.run_plan import (
 from forge.domain.run_workflow import STAFF_OUTPUTS
 from forge.domain.workflow_definition import TEXT_OUTPUTS
 
-JOB_VERSION = 2
-"""The job shape the door answers, runner's `job.schema.json`."""
-CONTRACT_VERSION = 6
-"""The primitive contract every task's step speaks."""
 RESULT_VERSION = 6
 """The result a task's pipeline makes, `result.schema.json`'s version 6."""
 NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 """One segment of a path the job places a file at."""
-UPLOAD_PATH = re.compile(r"outputs\.json|out(/(?!\.\.?(/|$))[^/\x00-\x1f\x7f]+)+")
-OUTPUTS_FILE = "outputs.json"
-OUTPUTS_MAX = 64 * 1024 * 1024
-"""The most bytes an `outputs.json` may hold."""
+UPLOAD_PATH = re.compile(r"out(/(?!\.\.?(/|$))[^/\x00-\x1f\x7f]+)+")
 UPLOADS_MAX = 10_000
 """The most files one step may upload."""
 UPLOAD_PATH_MAX = 1024
 """The most bytes of an upload's path, in UTF-8."""
-LINK_LIFE = timedelta(minutes=15)
-"""How long a presigned link in a job works: minted when the step asks, so
-it has not waited in a queue."""
-BOX_FIRST = 20_000
-BOX_LAST = 64_999
-BOX_BLOCK = 8
-"""A boxed step's box users: a block of `BOX_BLOCK`, enough for exec's programs form's
-most programs, from `BOX_FIRST` to `BOX_LAST`, apart from the users phase
-4.9 gives gradings below `BOX_FIRST`."""
-BOX_BLOCKS = (BOX_LAST - BOX_FIRST + 1) // BOX_BLOCK
+OUTPUTS_FILE = "outputs.json"
+SKIPPED_FILE = "skipped"
+OUTPUTS_MB = 1
+"""What a step's `outputs.json` may take, per item."""
+ENTRY_HEADERS = 2 * UPLOAD_PATH_MAX + 128
+"""The most a zip's headers take per entry: its name twice and the rest."""
+MB = 1024 * 1024
+CHUNK = MB
 OUTCOMES = frozenset(
     {
         "accepted",
@@ -120,20 +109,6 @@ OUTCOMES = frozenset(
         "compile_error",
     }
 )
-KEEP_ROOT = ".unicon"
-"""The workspace folder a step keeps its outputs under (`keep_of`)."""
-REPORT_STEP = "report"
-"""The step Unicon adds to every grading's pipeline, which tells the door
-the pipeline has ended (`workflow_definition.PIPELINE_STEPS`)."""
-STEP_NAME = re.compile(r"[a-z0-9][a-z0-9_-]{0,39}(\.[A-Za-z0-9_-]+)?")
-"""What a Woodpecker step's name may be: `s<n>` by the step's place, `report`
-for the report step, or either with `.<run>` for one run. A step's name
-inside forge is its path and is not limited by this."""
-
-
-def is_step_name(name: str) -> bool:
-    """Whether `name` may name a pipeline step (`STEP_NAME`)."""
-    return STEP_NAME.fullmatch(name) is not None
 
 
 def results_key(grading: object, step: str, path: str) -> str:
@@ -141,10 +116,12 @@ def results_key(grading: object, step: str, path: str) -> str:
     return f"results/{grading}/steps/{step}/{path}"
 
 
-def is_batch(held: PipelineStep) -> bool:
-    """Whether a Woodpecker step is a batch: one holding runs under its
-    workflow step's own name, where a step per run is `<step>.<run>`."""
-    return held.runs is not None and held.name == held.step
+def runs_file(result: Mapping[str, Any]) -> bytes:
+    """The runs file of a grading's result, which a value's program reads:
+    each run's id, key, verdict, `passed` and number reports."""
+    kept = ("id", "key", "verdict", "passed", "reports")
+    runs = [{name: run[name] for name in kept} for run in result["runs"]]
+    return exact_json.dumps({"runs": runs}).encode()
 
 
 def skipped_runs(plan: RunPlan, inputs: Mapping[str, Any]) -> frozenset[str]:
@@ -163,13 +140,20 @@ def skipped_runs(plan: RunPlan, inputs: Mapping[str, Any]) -> frozenset[str]:
 
 
 def step_order(plan: RunPlan, kind: PipelineKind) -> tuple[str, ...]:
-    """The steps a `kind` pipeline reads, in order, a value's program's
-    among them: its own alone. A grading reads nothing of the save's, which
-    holds only the planner's builds and the checks' copies (#655)."""
+    """The steps a `kind` pipeline reads, in order: its own alone. A grading
+    reads nothing of the save's, which holds only the planner's builds and
+    the checks' copies (#655), nor of the score run's, which holds the
+    values' programs."""
     return tuple(dict.fromkeys(held.step for held in plan.pipeline(kind)))
 
 
-def chain_of(plan: RunPlan, order: Sequence[str], run: str, check: int | None = None) -> list[Item]:
+def chain_of(
+    plan: RunPlan,
+    order: Sequence[str],
+    held: Mapping[str, frozenset[str]],
+    run: str,
+    check: int | None = None,
+) -> list[Item]:
     """The items a run goes through, in `order`: each workflow step done
     once, and each done for it; never a value's program's. A grading's run
     goes through no check's copy; check `check`'s run through the steps
@@ -179,7 +163,7 @@ def chain_of(plan: RunPlan, order: Sequence[str], run: str, check: int | None = 
         for step in order
         if plan.steps[step].value is None
         and _of_check(plan.steps[step], check)
-        and (plan.steps[step].once or run in (plan.steps[step].items or {}))
+        and (plan.steps[step].once or run in held.get(step, ()))
     ]
 
 
@@ -202,25 +186,6 @@ def holds(plan: RunPlan, kind: PipelineKind, step: str, run: str | None) -> bool
         held.step == step and (held.runs is None or run in held.runs)
         for held in plan.pipeline(kind)
     )
-
-
-def keep_of(plan: RunPlan, kind: PipelineKind, held: PipelineStep) -> str | None:
-    """Where in the workspace `held` keeps its outputs for the later steps
-    of its `kind` pipeline (#623), `.unicon/<its Woodpecker name>`: only a
-    boxed step's, which runs as root in its container and so may write the
-    workspace the clone left root's, and only when a later step of the
-    pipeline reads a file or folder it outputs. None for any other step."""
-    step = plan.steps[held.step]
-    if step.primitive.partition("@")[0] not in BOXED:
-        return None
-    steps = plan.pipeline(kind)
-    later = steps[steps.index(held) + 1 :]
-    read = any(
-        name == held.step and (output_type(step, output) or ("",))[0] in ("file", "folder")
-        for each in later
-        for name, output in plan.files_read(each).outputs
-    )
-    return f"{KEEP_ROOT}/{plan.woodpecker_name(held.name)}" if read else None
 
 
 def without(steps: Sequence[PipelineStep], left_out: Iterable[str]) -> tuple[PipelineStep, ...]:
@@ -249,50 +214,129 @@ class Upload:
     size: int
 
 
-def read_uploads(body: bytes, *, item_mb: int, items: int) -> dict[str, Upload]:
-    """The files a step says it will upload, `{"files": [{path, sha256,
-    size}]}`. `InvalidCallback` for a path it may not write, one listed
-    twice, no `outputs.json`, more than `UPLOADS_MAX` files, a file over
-    `item_mb` or `OUTPUTS_MAX` for `outputs.json`, or all of them over
-    `item_mb` for each of its `items`.
-    """
+@dataclass(frozen=True, slots=True)
+class StepArtifact:
+    """What a step's artifact holds: its `outputs.json`, read as JSON, and
+    each of its files' hash and size by path, each read again from
+    `archive` with `open`; or only that it was `skipped`."""
+
+    outputs: object = None
+    files: Mapping[str, Upload] = field(default_factory=dict)
+    skipped: bool = False
+    archive: zipfile.ZipFile | None = None
+
+    def open(self, path: str) -> IO[bytes]:
+        """One of its files, to read through."""
+        assert self.archive is not None
+        return self.archive.open(path)
+
+
+def zip_cap(item_mb: int, items: int, ceiling: int | None) -> int:
+    """The most bytes a step's artifact may be, zipped, never past
+    `ceiling`, the deployment's."""
+    found = (item_mb + OUTPUTS_MB) * MB * max(items, 1) + (UPLOADS_MAX + 2) * ENTRY_HEADERS
+    return found if ceiling is None else min(found, ceiling)
+
+
+def read_artifact(
+    file: IO[bytes], *, item_mb: int, items: int, ceiling: int | None
+) -> StepArtifact:
+    """A step's artifact, zipped, in `file`, which it reads from until its
+    files are kept, unpacked never past `ceiling`. `Fault` for one that
+    breaks a rule of the module's."""
     try:
-        document = exact_json.loads(body)
+        archive = zipfile.ZipFile(file)
+    except zipfile.BadZipFile, ValueError, OSError:
+        raise Fault("The step's artifact is not a zip.") from None
+    entries = archive.infolist()
+    if len(entries) > UPLOADS_MAX + 2:
+        raise Fault(f"A step uploads at most {UPLOADS_MAX} files.")
+    written = (item_mb + OUTPUTS_MB) * MB * max(items, 1)
+    if ceiling is not None:
+        written = min(written, ceiling)
+    if sum(entry.file_size for entry in entries) > written:
+        raise Fault("The uploads are over what the step may write.")
+    names: set[str] = set()
+    small: dict[str, bytes] = {}
+    read: dict[str, Upload] = {}
+    for entry in entries:
+        name = _entry_name(entry)
+        if name.casefold() in names:
+            raise Fault(f"The step's artifact holds {name} twice.")
+        names.add(name.casefold())
+        if entry.is_dir():
+            continue
+        if name in (SKIPPED_FILE, OUTPUTS_FILE):
+            parts: list[bytes] = []
+            _entry(archive, entry, name, OUTPUTS_MB * MB * max(items, 1), parts.append)
+            small[name] = b"".join(parts)
+            continue
+        cap = item_mb * MB if name.startswith("out/") else OUTPUTS_MB * MB * max(items, 1)
+        digest = hashlib.sha256()
+        size = _entry(archive, entry, name, cap, digest.update)
+        read[name] = Upload(digest.hexdigest(), size)
+    skipped = small.pop(SKIPPED_FILE, None) is not None
+    outputs = small.pop(OUTPUTS_FILE, None)
+    for path in read:
+        if len(
+            path.encode("utf-8", "surrogatepass")
+        ) > UPLOAD_PATH_MAX or not UPLOAD_PATH.fullmatch(path):
+            raise Fault("A step uploads files under out/ only.")
+    if sum(each.size for each in read.values()) > item_mb * MB * max(items, 1):
+        raise Fault("The uploads are over what the step may write.")
+    if skipped:
+        if outputs is not None or read:
+            raise Fault("A step left with no run uploads nothing else.")
+        return StepArtifact(skipped=True)
+    if outputs is None:
+        raise Fault(f"The step's artifact holds no {OUTPUTS_FILE}.")
+    try:
+        document = exact_json.loads(outputs)
     except UnicodeDecodeError, ValueError, RecursionError:
-        raise InvalidCallback("The upload list is not JSON.") from None
-    listed = document.get("files") if isinstance(document, dict) else None
-    if not isinstance(listed, list) or set(document) != {"files"}:
-        raise InvalidCallback('The upload list is {"files": [...]}.')
-    if len(listed) > UPLOADS_MAX:
-        raise InvalidCallback(f"A step uploads at most {UPLOADS_MAX} files.")
-    found: dict[str, Upload] = {}
-    for entry in listed:
-        if not isinstance(entry, dict) or set(entry) != {"path", "sha256", "size"}:
-            raise InvalidCallback("Each upload is {path, sha256, size}.")
-        path, digest, size = entry["path"], entry["sha256"], entry["size"]
-        if (
-            not isinstance(path, str)
-            or len(path.encode("utf-8", "surrogatepass")) > UPLOAD_PATH_MAX
-            or not UPLOAD_PATH.fullmatch(path)
-            or any("\ud800" <= char <= "\udfff" for char in path)
-        ):
-            raise InvalidCallback("A step uploads outputs.json and files under out/ only.")
-        if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
-            raise InvalidCallback(f"The upload {path} has no SHA-256.")
-        if not isinstance(size, int) or isinstance(size, bool) or size < 0:
-            raise InvalidCallback(f"The upload {path} has no size.")
-        most = OUTPUTS_MAX if path == OUTPUTS_FILE else item_mb * 1024 * 1024
-        if size > most:
-            raise InvalidCallback(f"The upload {path} is over {most} bytes.")
-        if path in found:
-            raise InvalidCallback(f"The upload {path} is listed twice.")
-        found[path] = Upload(digest, size)
-    if OUTPUTS_FILE not in found:
-        raise InvalidCallback("A step always uploads outputs.json.")
-    total = sum(upload.size for path, upload in found.items() if path != OUTPUTS_FILE)
-    if total > item_mb * 1024 * 1024 * max(items, 1):
-        raise InvalidCallback("The uploads are over what the step may write.")
-    return found
+        raise Fault(f"{OUTPUTS_FILE} is not JSON.") from None
+    return StepArtifact(document, read, archive=archive)
+
+
+def _entry_name(entry: zipfile.ZipInfo) -> str:
+    name = entry.filename
+    segments = name.removesuffix("/").split("/") if entry.is_dir() else name.split("/")
+    if (
+        name != entry.orig_filename
+        or "\\" in name
+        or any(segment in ("", ".", "..") for segment in segments)
+    ):
+        raise Fault(f"The step's artifact names {name!r}, which is not a safe path.")
+    return name
+
+
+def _entry(
+    archive: zipfile.ZipFile,
+    entry: zipfile.ZipInfo,
+    name: str,
+    cap: int,
+    each: Callable[[bytes], object],
+) -> int:
+    """One entry's content, handed to `each` in chunks, read no further
+    than `cap` and what it says; its size."""
+    if stat.S_ISLNK(entry.external_attr >> 16):
+        raise Fault(f"The step's artifact holds {name} as a link.")
+    if entry.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) or entry.flag_bits & 1:
+        raise Fault(f"The step's artifact holds {name} neither stored nor deflated.")
+    if entry.file_size > cap:
+        raise Fault(f"The upload {name} is over {cap} bytes.")
+    size = 0
+    try:
+        with archive.open(entry) as opened:
+            while size <= entry.file_size and (
+                chunk := opened.read(min(CHUNK, entry.file_size + 1 - size))
+            ):
+                size += len(chunk)
+                each(chunk)
+    except zipfile.BadZipFile, zlib.error, EOFError, OSError:
+        raise Fault(f"The step's artifact does not read at {name}.") from None
+    if size != entry.file_size:
+        raise Fault(f"The upload {name} is not the size it says.")
+    return size
 
 
 # outputs.json
@@ -314,35 +358,34 @@ class Fault(Exception):
 
 
 def read_outputs(
-    content: bytes,
+    document: object,
     step: RunStep,
-    runs: Sequence[str | None],
-    batch: bool,
+    runs: Collection[str] | None,
     uploads: Mapping[str, Upload],
 ) -> list[ItemOutputs]:
-    """Each item's outputs in `content`, the `outputs.json` of a step that
-    was given the items of `runs`, in order. `Fault` for one that is not
-    the step's outputs, an `error` included."""
-    try:
-        document = exact_json.loads(content)
-    except UnicodeDecodeError, ValueError, RecursionError:
-        raise Fault("outputs.json is not JSON.") from None
+    """Each item's outputs in `document`, the `outputs.json` of a step done
+    once, for none, or for some of `runs`. `Fault` for one that is not the
+    step's outputs, an `error` included."""
     if _holds_nul(document):
         raise Fault("outputs.json holds a NUL character.")
     broken = violation(document, "primitive", "outputs_file")
     if broken is not None:
         raise Fault(f"outputs.json does not keep the contract {broken}")
+    assert isinstance(document, dict)
     if "error" in document:
         raise Fault(f"The step failed: {document['error']}")
-    if batch:
+    if runs is not None:
         given = document.get("batch")
-        if given is None or [entry["run"] for entry in given] != list(runs):
-            raise Fault("outputs.json does not answer the job's runs in their order.")
-        pairs = [(entry["run"], entry["outputs"]) for entry in given]
+        if given is None:
+            raise Fault("outputs.json holds no batch for a step done per run.")
+        answered = [entry["run"] for entry in given]
+        if len(set(answered)) != len(answered) or not set(answered) <= set(runs):
+            raise Fault("outputs.json answers a run the step does not do, or one twice.")
+        pairs: list[tuple[str | None, Any]] = [(entry["run"], entry["outputs"]) for entry in given]
     else:
         if "outputs" not in document:
-            raise Fault("outputs.json holds a batch for a step given no batch.")
-        pairs = [(runs[0], document["outputs"])]
+            raise Fault("outputs.json holds a batch for a step done once.")
+        pairs = [(None, document["outputs"])]
     return [ItemOutputs(run, outputs, _files(step, outputs, uploads)) for run, outputs in pairs]
 
 
@@ -497,8 +540,9 @@ def _graded(
     staff: list[dict[str, Any]] = []
     staffed: set[Item] = set()
     error: str | None = None
+    held = plan.held_runs()
     for run in plan.runs:
-        chain = chain_of(plan, order, run.id, check)
+        chain = chain_of(plan, order, held, run.id, check)
         entry: dict[str, Any] = {"id": run.id, "key": run.key}
         if run.id in skipped:
             runs.append({**entry, "verdict": "skipped", "passed": 0, "reports": {}, "texts": {}})
@@ -604,89 +648,31 @@ def _counted(plan: RunPlan, item: Item, check: int | None) -> bool:
     return found is None if check is None else found is not None and found.index == check
 
 
-def runs_file(
-    plan: RunPlan,
-    kind: PipelineKind,
-    ids: Sequence[str],
-    skipped: frozenset[str],
-    found: Mapping[Item, Found],
-    check: int | None = None,
-) -> bytes | None:
-    """The JSON file a value's program reads in a `kind` pipeline: the runs
-    `ids` names, in that order, each with its id, its key, its verdict,
-    `passed` and its number reports, the reports of steps done once among
-    them, as a fold reads it, and nothing else, so no text and nothing for
-    staff; none while an item a run goes through has given nothing. A
-    number past `MOST_REPORT_CHARACTERS`, and every report of a run whose
-    entry would pass `RUN_ENTRY_KB`, is left out, missing to the program,
-    so what an entrant reports never faults the grading. A check's copy
-    of a program reads that check's runs (`check`).
-    """
-    order = step_order(plan, kind)
-    keys = {run.id: run.key for run in plan.runs}
-    runs: list[dict[str, Any]] = []
-    for run in ids:
-        if run in skipped:
-            runs.append(
-                {"id": run, "key": keys[run], "verdict": "skipped", "passed": 0, "reports": {}}
-            )
-            continue
-        verdict, reached = "accepted", []
-        for item in chain_of(plan, order, run, check):
-            got = found.get(item)
-            if got is None:
-                return None
-            reached.append(item)
-            if got.outputs["outcome"] != "accepted":
-                verdict = got.outputs["outcome"]
-                break
-        reports, _ = _reports(plan, found, reached)
-        entry: dict[str, Any] = {
-            "id": run,
-            "key": keys[run],
-            "verdict": verdict,
-            "passed": 1 if verdict == "accepted" else 0,
-            "reports": {
-                name: number for name, number in reports.items() if _fits_runs_file(number)
-            },
-        }
-        if len(exact_json.dumps(entry, sort_keys=True).encode()) > MOST_RUN_ENTRY:
-            # Too large to hand the program: its reports count as missing.
-            entry["reports"] = {}
-        runs.append(entry)
-    return exact_json.dumps({"runs": runs}, sort_keys=True).encode()
+def score_of(plan: RunPlan, found: Mapping[Item, Found | Faulted]) -> dict[str, Any]:
+    """What a score run gave from what each value's program gave, `found`:
+    each value's number, what staff see of its program, and the first
+    program's fault, none when every one answered."""
+    graded = _graded(plan, "score", frozenset(), found, None)
+    return {key: graded[key] for key in ("values", "staff", "error")}
 
 
-MOST_RUN_ENTRY = RUN_ENTRY_KB * 1024 - 64
-"""The most bytes one run's entry in a runs file takes, room left for the
-file's own brackets and commas, so the file keeps within `RUN_ENTRY_KB` a
-run."""
-MOST_REPORT_CHARACTERS = 100
-"""The longest a number report may be written in a runs file; a longer
-one, an entrant's self-reported number among them, is missing to the
-program, as a number past `MOST_BITS` is to a block."""
-
-
-def _fits_runs_file(number: object) -> bool:
-    """Whether a number report goes into a runs file as it is."""
-    return len(exact_json.dumps(number)) <= MOST_REPORT_CHARACTERS
-
-
-def program_alone(result: Mapping[str, Any]) -> bool:
-    """Whether a result's `error` is a value's program's alone: no run it
-    grades is a `system_error`. `result_of` sets `error` only from a run's
-    chain, where a workflow step's fault, done once or for the run, is the
-    run's verdict, or from a value's program."""
-    return all(run.get("verdict") != "system_error" for run in result.get("runs", ()))
+def with_score(
+    entry: Mapping[str, Any], score: Mapping[str, Any], error: str | None
+) -> dict[str, Any]:
+    """A check's entry in a save's result with its score run's numbers,
+    what staff see of them, and `error`."""
+    return {
+        **entry,
+        "values": dict(score["values"]),
+        "staff": [*entry["staff"], *score["staff"]],
+        "error": error,
+    }
 
 
 def unreported(result: Mapping[str, Any] | None, values: Iterable[str]) -> frozenset[str]:
-    """Those of `values`, each one whose program a row's plan runs, that a
-    row's result with an `error` gives no number: a program that failed,
-    whose value waits for staff."""
-    if result is None or result.get("error") is None:
-        return frozenset()
-    given = result.get("values") or {}
+    """Those of `values` that a score row's result, none while no score row
+    ended, gives no number: still to come, or failed and waiting for staff."""
+    given = (result or {}).get("values") or {}
     return frozenset(name for name in values if name not in given)
 
 

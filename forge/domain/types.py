@@ -1,9 +1,9 @@
-"""The types a value has wherever it appears, a workflow input, a test field,
+"""The types a value has wherever it appears, a workflow input, a run's field,
 a primitive's port or a form field (TASK-FORMAT.md section 0): `text`,
 `number`, `boolean`, `enum`, `file` and `folder`. `outcome` is the one more
 type a primitive's output port may have, and nothing else. A contract 6
 primitive's input port may also be `named_files`, `programs` or `links`
-(`PORT_TYPES`), which no workflow input, test field or form field takes:
+(`PORT_TYPES`), which no workflow input, run's field or form field takes:
 they read only `VALUE_TYPES`.
 
 A declaration of a type is a mapping with `type`, or just the type's name
@@ -35,15 +35,6 @@ by the names a program sees them under, the programs a step runs side by
 side, and the pipes between them."""
 SCALARS = frozenset({Type.TEXT, Type.NUMBER, Type.BOOLEAN, Type.ENUM})
 FILES = frozenset({Type.FILE, Type.FOLDER})
-RETIRED_TYPES = {
-    "code": "This type is no longer used: give a program as a file input, and its language "
-    "as an enum input.",
-    "file[]": "This type is now called folder.",
-    "dataset": "This type is no longer used: use file or folder instead.",
-    "jupyter": "This type is no longer used: use file instead.",
-    "tests": "Tests are no longer an input: the task repeats the workflow over its tests with "
-    "repeat.",
-}
 
 
 def declared(value: object) -> object:
@@ -51,14 +42,3 @@ def declared(value: object) -> object:
     anything else is left as it is for the model to read.
     """
     return {"type": value} if isinstance(value, str) else value
-
-
-def retired_type(value: object) -> bool:
-    """Whether a declaration names a type the format no longer has."""
-    found = value.get("type") if isinstance(value, dict) else value
-    return isinstance(found, str) and found in RETIRED_TYPES
-
-
-def retired_type_message(value: object) -> str:
-    found = value.get("type") if isinstance(value, dict) else value
-    return RETIRED_TYPES.get(str(found), "Unicon does not know this type.")

@@ -1,17 +1,15 @@
-"""The workflow area over Forgejo. A workflow is a repository carrying the
-workflow topic: private, private with read collaborators for shared, or
-public. A version is a tag, and a copy is a new repository made from the
-source tree at a version.
+"""The workflow area over Forgejo. A workflow is a public repository carrying
+the workflow topic. A version is a tag, and a copy is a new repository made
+from the source tree at a version.
 
 Only the platform may create a repository at the forge, so the platform
 makes the workflow's: under the person's own name through the administrator's
 endpoint, which leaves them its owner, or in the org, where the org's three
 role teams already cover every repository, admin and manager with `write`
-and observer with `read`. The platform protects `main` and sets the mark;
-the person writes the first commit, so it is theirs. Changing who may read a
-workflow needs a repository admin, which no organiser's team is, so it is
-done as the platform once the forge has said, to the person's own
-credential, that they may write the workflow.
+and observer with `read`. The platform sets the mark, and `ForgejoContent`'s
+`secure` locks it. Its files and versions are written by the platform once
+the forge has said, to the person's own credential, that they may write the
+workflow, with the person named as each commit's author.
 """
 
 from collections.abc import Mapping
@@ -20,7 +18,6 @@ from typing import Any
 from forge.adapters.git.forgejo.repos import DEFAULT_BRANCH, Repos
 from forge.adapters.git.forgejo.users import Users
 from forge.adapters.ids import (
-    PLATFORM_ORG,
     PROTECTED_PREFIXES,
     WORKFLOW,
     WorkflowRef,
@@ -28,12 +25,11 @@ from forge.adapters.ids import (
 )
 from forge.domain.content import ConflictToken, File, Files, FileSet, WrittenEdit
 from forge.domain.errors import Conflict, Forbidden, NotFound
-from forge.domain.identity import PLATFORM, Identity, Platform, User
+from forge.domain.identity import PLATFORM, AsUser, Identity, Platform, User
 from forge.domain.ids import VersionId, WorkflowId, is_commit
 from forge.domain.uploads import Door
-from forge.domain.workflows import Visibility, Workflow
+from forge.domain.workflows import Workflow
 
-READ = "read"
 WORKFLOW_TOPIC = "unicon-workflow"
 
 
@@ -55,8 +51,6 @@ class ForgejoWorkflows:
         filters: list[dict[str, Any]] = [{}]
         if scope == "mine":
             filters = [{"uid": int((await self._users.me(as_))["id"]), "exclusive": "true"}]
-        elif scope == "public":
-            filters = [{"is_private": "false"}]
         elif scope == "orgs":
             orgs = await self._users.orgs_of(as_)
             if org is not None:
@@ -109,56 +103,23 @@ class ForgejoWorkflows:
         await self._require_writer(as_, parse_workflow(workflow))
 
     async def create_workflow(
-        self, as_: Identity, owner: str, name: str, files: Files, visibility: Visibility
+        self, as_: Identity, owner: str, name: str, files: Files
     ) -> WorkflowId:
         ref = WorkflowRef(owner, name)
+        author = await self._users.find(as_.user_id) if isinstance(as_, AsUser) else None
         try:
             await self._repos.create(
-                as_, ref.owner, ref.repo, files, private=visibility is not Visibility.PUBLIC
+                PLATFORM, ref.owner, ref.repo, files, private=False, author=author
             )
         except Conflict:
             # Only the platform makes repositories, so one of the name without
             # the mark is a create that stopped before the end: it is finished,
             # so the name it holds opens as the workflow it was to be.
             if not _is_workflow(await self._repos.record(ref.owner, ref.repo)):
-                await self._finish(ref)
+                await self._repos.mark(ref.owner, ref.repo, WORKFLOW_TOPIC)
             raise
-        await self._finish(ref)
-        return ref.id
-
-    async def _finish(self, ref: WorkflowRef) -> None:
-        await self._repos.protect_branch(ref.owner, ref.repo)
         await self._repos.mark(ref.owner, ref.repo, WORKFLOW_TOPIC)
-
-    async def set_workflow_visibility(
-        self, as_: Identity, workflow: WorkflowId, visibility: Visibility
-    ) -> None:
-        ref = parse_workflow(workflow)
-        await self._require_writer(as_, ref)
-        await self._repos.set_private(
-            ref.owner, ref.repo, private=visibility is not Visibility.PUBLIC
-        )
-
-    async def share_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        ref = parse_workflow(workflow)
-        await self._require_writer(as_, ref)
-        username = await self._users.username_of(user_id)
-        await self._repos.add_collaborator(ref.owner, ref.repo, username, permission=READ)
-
-    async def unshare_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        ref = parse_workflow(workflow)
-        await self._require_writer(as_, ref)
-        username = await self._users.username_of(user_id)
-        await self._repos.remove_collaborator(ref.owner, ref.repo, username)
-
-    async def workflow_readers(self, as_: Identity, workflow: WorkflowId) -> tuple[User, ...]:
-        ref = parse_workflow(workflow)
-        await self._require_writer(as_, ref)
-        readers = await self._repos.collaborators(ref.owner, ref.repo)
-        return tuple(
-            User(id=int(reader["id"]), username=str(reader["login"]))
-            for reader in sorted(readers, key=lambda reader: str(reader["login"]).lower())
-        )
+        return ref.id
 
     async def create_workflow_version(
         self, as_: Identity, workflow: WorkflowId, version: str, at: VersionId | None = None
@@ -166,9 +127,9 @@ class ForgejoWorkflows:
         if version.startswith(PROTECTED_PREFIXES):
             raise Forbidden(f"{version} is reserved for protected versions")
         ref = parse_workflow(workflow)
-        await self._require_mark(as_, ref)
+        await self._require_writer(as_, ref)
         await self._repos.create_version(
-            as_, ref.owner, ref.repo, version, str(at) if at is not None else DEFAULT_BRANCH
+            PLATFORM, ref.owner, ref.repo, version, str(at) if at is not None else DEFAULT_BRANCH
         )
 
     async def read_workflow_draft(
@@ -191,6 +152,14 @@ class ForgejoWorkflows:
         ref = parse_workflow(workflow)
         await self._require_mark(as_, ref)
         return VersionId(await self._repos.require_version(as_, ref.owner, ref.repo, version))
+
+    async def versions_at(
+        self, as_: Identity, workflow: WorkflowId, at: VersionId
+    ) -> tuple[str, ...]:
+        ref = parse_workflow(workflow)
+        await self._require_mark(as_, ref)
+        tags = await self._repos.tags(as_, ref.owner, ref.repo)
+        return tuple(str(tag["name"]) for tag in tags if tag["commit"]["sha"] == str(at))
 
     async def read_workflow_at(
         self, as_: Identity, workflow: WorkflowId, at: VersionId, path: str
@@ -219,9 +188,14 @@ class ForgejoWorkflows:
         message: str,
     ) -> File:
         ref = parse_workflow(workflow)
-        await self._require_mark(as_, ref)
         version = await self._repos.commit_files(
-            as_, ref.owner, ref.repo, {path: content}, expected={path: expected}, message=message
+            PLATFORM,
+            ref.owner,
+            ref.repo,
+            {path: content},
+            expected={path: expected},
+            message=message,
+            author=await self._author(as_, ref),
         )
         return await self._repos.read_file(as_, ref.owner, ref.repo, path, at=str(version))
 
@@ -234,14 +208,14 @@ class ForgejoWorkflows:
         message: str,
     ) -> VersionId:
         ref = parse_workflow(workflow)
-        await self._require_mark(as_, ref)
         return await self._repos.commit_files(
-            as_,
+            PLATFORM,
             ref.owner,
             ref.repo,
             {path: edit.content for path, edit in changes.items()},
             expected={path: edit.token for path, edit in changes.items()},
             message=message,
+            author=await self._author(as_, ref),
         )
 
     async def read_workflow_media(
@@ -274,11 +248,7 @@ class ForgejoWorkflows:
 
     async def search_public_workflows(self, query: str) -> tuple[Workflow, ...]:
         found = await self._repos.marked(WORKFLOW_TOPIC)
-        public = [
-            repo
-            for repo in found
-            if _is_workflow(repo) and not repo.get("private") and query in str(repo["name"])
-        ]
+        public = [repo for repo in found if _is_workflow(repo) and query in str(repo["name"])]
         return tuple([await self._workflow(repo) for repo in public])
 
     async def star_workflow(self, as_: Identity, workflow: WorkflowId) -> None:
@@ -293,7 +263,7 @@ class ForgejoWorkflows:
         await self._require_mark(as_, origin)
         at = await self._repos.require_version(as_, origin.owner, origin.repo, version)
         files = await self._repos.files_at(as_, origin.owner, origin.repo, at)
-        return await self.create_workflow(as_, owner, name, files, Visibility.PRIVATE)
+        return await self.create_workflow(as_, owner, name, files)
 
     async def describe_workflow(self, as_: Identity, workflow: WorkflowId) -> Workflow:
         ref = parse_workflow(workflow)
@@ -301,40 +271,29 @@ class ForgejoWorkflows:
 
     async def workflows_readable_by(self, as_: Identity) -> tuple[Workflow, ...]:
         """Found by the mark, so the cost follows the workflows, not every
-        repository `as_` reaches: the private ones `as_` sees, which they
-        reach as owner, collaborator or through an org's team, and the public
-        ones of `as_`, of each org they belong to, and the platform's.
+        repository `as_` reaches: those of `as_` and of each org they belong
+        to.
         """
-        private = await self._repos.marked(WORKFLOW_TOPIC, as_, is_private="true")
-        public: list[dict[str, Any]] = []
+        found: list[dict[str, Any]] = []
         for owner_id in await self._owners_of(as_):
-            public.extend(
-                await self._repos.marked(
-                    WORKFLOW_TOPIC, as_, uid=owner_id, exclusive="true", is_private="false"
-                )
+            found.extend(
+                await self._repos.marked(WORKFLOW_TOPIC, as_, uid=owner_id, exclusive="true")
             )
         seen: set[str] = set()
-        found: list[Workflow] = []
-        for repo in [*private, *public]:
+        workflows: list[Workflow] = []
+        for repo in found:
             key = str(repo["full_name"])
             if key in seen or not _is_workflow(repo):
                 continue
             seen.add(key)
-            if repo["owner"]["login"] == PLATFORM_ORG and repo.get("private"):
-                continue
-            found.append(await self._workflow(repo))
-        return tuple(found)
+            workflows.append(await self._workflow(repo))
+        return tuple(workflows)
 
     async def _owners_of(self, as_: Identity) -> list[int]:
-        """The forge's numbers for `as_`, each org they belong to, and the
-        platform's org, whose public workflows they reach.
-        """
-        owners = [await self._repos.org_id(PLATFORM_ORG)]
-        if isinstance(as_, Platform):
-            return owners
+        """The forge's numbers for `as_` and each org they belong to."""
         me = await self._users.me(as_)
         orgs = await self._users.orgs_of(as_)
-        return [int(me["id"]), *(int(org["id"]) for org in orgs), *owners]
+        return [int(me["id"]), *(int(org["id"]) for org in orgs)]
 
     async def _require_mark(self, as_: Identity, ref: WorkflowRef) -> dict[str, Any]:
         """The workflow's repository as `as_` sees it; `NotFound` for one they
@@ -354,6 +313,13 @@ class ForgejoWorkflows:
         if not isinstance(as_, Platform) and not (record.get("permissions") or {}).get("push"):
             raise Forbidden(f"the caller may not change {ref.owner}/{ref.repo}")
 
+    async def _author(self, as_: Identity, ref: WorkflowRef) -> User | None:
+        """`as_` as the author of a change the platform writes for them, once
+        `_require_writer` lets them; none for the platform.
+        """
+        await self._require_writer(as_, ref)
+        return await self._users.find(as_.user_id) if isinstance(as_, AsUser) else None
+
     async def workflows_owned_by(self, user_id: int) -> tuple[Workflow, ...]:
         username = await self._users.username_of(user_id)
         owned = [repo for repo in await self._repos.owned_by(username) if _is_workflow(repo)]
@@ -367,17 +333,10 @@ class ForgejoWorkflows:
             key=str(repo["id"]),
             owner=owner,
             name=name,
-            visibility=await self._visibility(repo),
             stars=int(repo.get("stars_count") or 0),
             versions=tuple(await self._repos.versions(PLATFORM, owner, str(repo["name"]))),
             description=str(repo.get("description") or ""),
         )
-
-    async def _visibility(self, repo: dict[str, Any]) -> Visibility:
-        if not repo.get("private"):
-            return Visibility.PUBLIC
-        readers = await self._repos.collaborators(str(repo["owner"]["login"]), str(repo["name"]))
-        return Visibility.SHARED if readers else Visibility.PRIVATE
 
 
 def _require_commit(at: VersionId) -> None:

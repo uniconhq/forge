@@ -12,14 +12,13 @@ from forge.adapters.git.fake.state import Repo, State, token_of
 from forge.adapters.git.fake.uploads import FakeUploads, repo_of
 from forge.adapters.ids import (
     CONTEST,
-    DISPATCH_FILES,
-    DISPATCH_REPO,
-    PUBLISHED_PREFIX,
+    EVERY_TAG,
     TASK,
     ContestRef,
     TaskRef,
     location,
     parse_contest,
+    parse_workflow,
 )
 from forge.domain.content import (
     Change,
@@ -36,7 +35,7 @@ from forge.domain.ids import ContestId, OrgId, TaskId, VersionId
 from forge.domain.roles import Role, Scope
 from forge.domain.uploads import Door
 from forge.port.content import ContentPlace
-from forge.port.uploads import TaskPlace
+from forge.port.uploads import TaskPlace, WorkflowPlace
 
 TASK_DEPTH = 2
 """How many slashes a task's id holds: `<org>/<contest>/<task>`."""
@@ -66,17 +65,12 @@ class FakeContent:
         )
         return ref.id
 
-    async def create_dispatch(self, org: OrgId) -> None:
-        self._state.record("create_dispatch", PLATFORM, org=org)
-        self._state.check_up()
-        try:
-            self._state.create_repo(PLATFORM, org, DISPATCH_REPO, DISPATCH_FILES)
-        except Conflict:
-            return
-
-    async def secure(self, place: ContentPlace) -> int:
+    async def secure(self, place: ContentPlace | WorkflowPlace) -> int:
         self._state.record("secure", PLATFORM, place=place)
         self._state.check_up()
+        if isinstance(place, WorkflowPlace):
+            ref = parse_workflow(place.workflow)
+            return _every_ref(self._state.repo(ref.owner, ref.repo))
         repo = self._state.repo(*location(place))
         assert repo.scope is not None
         put_back = 0
@@ -84,16 +78,9 @@ class FakeContent:
             if scope not in repo.teams:
                 repo.teams.add(scope)
                 put_back += len(Role)
-        if not repo.rewrites_refused:
-            repo.rewrites_refused = True
-            put_back += 1
-        if not repo.platform_only:
-            repo.platform_only = True
-            put_back += 1
-        if repo.scope.task is not None and PUBLISHED_PREFIX not in repo.reserved:
-            repo.reserved.add(PUBLISHED_PREFIX)
-            put_back += 1
-        return put_back
+        if repo.scope.task is None:
+            return put_back + _locked(repo)
+        return put_back + _every_ref(repo) + _actions_on(repo)
 
     async def delete_place(self, place: ContentPlace) -> None:
         self._state.record("delete_place", PLATFORM, place=place)
@@ -368,3 +355,25 @@ def _last_change(repo: Repo, path: str) -> VersionId:
         if path in repo.touched.get(change.version, set())
     )
     return next(changed, VersionId(repo.head))
+
+
+def _locked(repo: Repo) -> int:
+    """How many of history kept and files the platform's alone `secure` put back."""
+    put_back = (not repo.rewrites_refused) + (not repo.platform_only)
+    repo.rewrites_refused = repo.platform_only = True
+    return put_back
+
+
+def _every_ref(repo: Repo) -> int:
+    """How many of every branch, the default one among them, and every tag
+    the platform's alone `secure` put back."""
+    put_back = (not repo.every_branch_platform_only) + (EVERY_TAG not in repo.reserved)
+    repo.every_branch_platform_only = repo.rewrites_refused = repo.platform_only = True
+    repo.reserved.add(EVERY_TAG)
+    return put_back
+
+
+def _actions_on(repo: Repo) -> int:
+    put_back = not repo.actions
+    repo.actions = True
+    return put_back

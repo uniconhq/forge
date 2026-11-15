@@ -31,10 +31,11 @@ from forge.domain.identity import PLATFORM, User
 from forge.domain.ids import TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.sessions import Session
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
-from forge.domain.yaml_models import InvalidDefinition, path_text
+from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.runtime.setup import Setup
 from forge.services import (
     contest_home,
@@ -44,12 +45,11 @@ from forge.services import (
     identity,
     marks,
     submissions,
-    task_save,
 )
 from forge.services.access import Organiser
 from forge.services.task_save import Draft, Published
 from forge.services.task_save.records import Preparing
-from forge.testing import FakeClock, prepared
+from forge.testing import FakeClock, head_request, prepared, request_text, save_task
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -76,7 +76,7 @@ leaderboards:
 """
 """A leaderboard reading which of sum's submissions an entrant marks."""
 
-PASSED = b"    passed: {block: sum, over: {runs: all}, of: {run: [all, passed]}}\n"
+PASSED = {"block": "sum", "over": {"runs": "all"}, "of": {"run": ["all", "passed"]}}
 """A value of sum's counting its runs passed, shown once the task closes."""
 
 
@@ -85,8 +85,8 @@ def _result(verdict: str) -> dict[str, Any]:
         "schema_version": 6,
         "runs": [
             {
-                "id": "r1",
-                "key": {"input": "tests/1.in", "answer": "tests/1.ans"},
+                "id": run_id_of(canonical({"input": "1.in", "answer": "1.ans"})),
+                "key": {"input": "1.in", "answer": "1.ans"},
                 "verdict": verdict,
                 "passed": 1 if verdict == "accepted" else 0,
                 "reports": {},
@@ -105,15 +105,11 @@ def contest(extra: str = "", entry: str = "") -> str:
     return RUNNING.format(visibility="everyone") + entry + extra
 
 
-async def _task_yaml(acme: Acme, task: TaskId) -> bytes:
-    return (await acme.fake.content.read_file(PLATFORM, task, "task.yaml")).content
-
-
 async def _save(
     setup: Setup, acme: Acme, task: TaskId, files_: Mapping[str, bytes]
 ) -> Published | Draft | Preparing:
     head = await acme.fake.content.list_files(PLATFORM, task)
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         task,
@@ -126,16 +122,10 @@ async def _save(
 
 async def _passed_after_deadline(setup: Setup, acme: Acme, task: TaskId) -> Published:
     """sum with a value `passed` it shows once it closes."""
-    current = (
-        (await _task_yaml(acme, task))
-        .replace(b"  values:\n", b"  values:\n" + PASSED)
-        .replace(
-            b"        - {of: all, fields: [verdict, passed]}\n",
-            b"        - {of: all, fields: [verdict, passed]}\n"
-            b"    after_deadline:\n      values: [passed]\n",
-        )
-    )
-    saved = await _save(setup, acme, task, {"task.yaml": current})
+    request = load_mapping("task.yaml", await head_request(setup, task))
+    request["scoring"]["values"]["passed"] = PASSED
+    request["scoring"]["show"]["after_deadline"] = {"values": ["passed"]}
+    saved = await _save(setup, acme, task, {"task.yaml": request_text(request)})
     assert isinstance(saved, Published), saved
     await checked(setup, task)
     return saved

@@ -8,6 +8,7 @@ from forge.adapters.git.fake.uploads import FakeUploads
 from forge.adapters.ids import (
     PLATFORM_ORG,
     PRIMITIVE,
+    PROTECTED_PREFIXES,
     WORKFLOW,
     WorkflowRef,
     parse_workflow,
@@ -15,11 +16,11 @@ from forge.adapters.ids import (
 )
 from forge.domain.content import ConflictToken, File, Files, FileSet, WrittenEdit
 from forge.domain.errors import Conflict, Forbidden, NotFound, Rejected
-from forge.domain.identity import PLATFORM, Identity, User
+from forge.domain.identity import PLATFORM, Identity
 from forge.domain.ids import PrimitiveId, VersionId, WorkflowId
 from forge.domain.roles import Role, Scope
 from forge.domain.uploads import Door
-from forge.domain.workflows import Primitive, Visibility, Workflow
+from forge.domain.workflows import Primitive, Workflow
 
 DECLARATION = "primitive.yaml"
 
@@ -33,7 +34,7 @@ class FakeWorkflows:
     async def require_workflow_write(self, as_: Identity, workflow: WorkflowId) -> None:
         self._state.record("require_workflow_write", as_, workflow=workflow)
         self._state.check_up()
-        self._state.require_write(as_, self._repo(workflow))
+        self._state.require_write(as_, self._repo(workflow), code=False)
 
     async def all_workflows(self) -> tuple[Workflow, ...]:
         self._state.record("all_workflows", PLATFORM)
@@ -72,7 +73,6 @@ class FakeWorkflows:
             if (user_id is None or self._state.may_read(user_id, repo))
             and (scope != "mine" or repo.owner == username)
             and (scope != "orgs" or repo.owner in orgs)
-            and (scope != "public" or not repo.private)
         ]
         if q:
             candidates = [
@@ -111,13 +111,13 @@ class FakeWorkflows:
         self._repo(workflow).description = description
 
     async def create_workflow(
-        self, as_: Identity, owner: str, name: str, files: Files, visibility: Visibility
+        self, as_: Identity, owner: str, name: str, files: Files
     ) -> WorkflowId:
         """Made as the platform in the owner's name, as Forgejo does: a
         person's own they own, and an org's the org's roles reach. The files
-        are then written as `as_`, who must be able to write there.
+        are written as the platform with `as_` as their author.
         """
-        self._state.record("create_workflow", as_, owner=owner, name=name, visibility=visibility)
+        self._state.record("create_workflow", as_, owner=owner, name=name)
         ref = WorkflowRef(owner, name)
         scope = Scope(owner) if owner in self._state.orgs else None
         try:
@@ -129,41 +129,12 @@ class FakeWorkflows:
             # the end, which Forgejo's create finishes.
             existing = self._state.repo(owner, ref.repo)
             if existing.marked is None:
-                existing.rewrites_refused = True
                 existing.marked = WORKFLOW
             raise
-        repo.private = visibility is not Visibility.PUBLIC
-        repo.rewrites_refused = True
+        repo.private = False
         if files:
-            self._state.require_write(as_, repo)
             self._state.commit(repo, files, "Create", self._state.author(as_))
         return ref.id
-
-    async def set_workflow_visibility(
-        self, as_: Identity, workflow: WorkflowId, visibility: Visibility
-    ) -> None:
-        self._state.record("set_workflow_visibility", as_, workflow=workflow, visibility=visibility)
-        repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
-        repo.private = visibility is not Visibility.PUBLIC
-
-    async def share_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        self._state.record("share_workflow", as_, workflow=workflow, user_id=user_id)
-        repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
-        repo.readers.add(user_id)
-
-    async def unshare_workflow(self, as_: Identity, workflow: WorkflowId, user_id: int) -> None:
-        self._state.record("unshare_workflow", as_, workflow=workflow, user_id=user_id)
-        repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
-        repo.readers.discard(user_id)
-
-    async def workflow_readers(self, as_: Identity, workflow: WorkflowId) -> tuple[User, ...]:
-        self._state.record("workflow_readers", as_, workflow=workflow)
-        repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
-        return tuple(self._state.user(user_id) for user_id in sorted(repo.readers))
 
     async def create_workflow_version(
         self, as_: Identity, workflow: WorkflowId, version: str, at: VersionId | None = None
@@ -171,11 +142,13 @@ class FakeWorkflows:
         self._state.record(
             "create_workflow_version", as_, workflow=workflow, version=version, at=at
         )
+        if version.startswith(PROTECTED_PREFIXES):
+            raise Forbidden(f"{version} is reserved for protected versions")
         repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
+        self._author(as_, repo)
         if at is not None and at not in repo.snapshots:
             raise NotFound(f"{workflow} has no commit {at}")
-        self._state.create_version(as_, repo, version, at=at)
+        self._state.create_version(PLATFORM, repo, version, at=at)
 
     async def read_workflow_draft(
         self, as_: Identity, workflow: WorkflowId, path: str
@@ -210,6 +183,14 @@ class FakeWorkflows:
             raise NotFound(f"{workflow} has no version {version}")
         return VersionId(repo.versions[version])
 
+    async def versions_at(
+        self, as_: Identity, workflow: WorkflowId, at: VersionId
+    ) -> tuple[str, ...]:
+        self._state.record("versions_at", as_, workflow=workflow, at=at)
+        repo = self._repo(workflow)
+        self._state.require_read(as_, repo)
+        return tuple(name for name, sha in repo.versions.items() if sha == at)
+
     async def read_workflow_at(
         self, as_: Identity, workflow: WorkflowId, at: VersionId, path: str
     ) -> File:
@@ -234,10 +215,10 @@ class FakeWorkflows:
         self._state.record("write_workflow_file", as_, workflow=workflow, path=path)
         self._state.check_up()
         repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
+        author = self._author(as_, repo)
         if repo.tokens.get(path) != expected:
             raise Conflict(f"{path} in {workflow} has changed since it was read")
-        self._state.commit(repo, {path: content}, message, self._state.author(as_))
+        self._state.commit(repo, {path: content}, message, author)
         return File(path=path, content=content, token=repo.tokens[path])
 
     async def write_workflow_files(
@@ -251,16 +232,13 @@ class FakeWorkflows:
         self._state.record("write_workflow_files", as_, workflow=workflow)
         self._state.check_up()
         repo = self._repo(workflow)
-        self._state.require_write(as_, repo)
+        author = self._author(as_, repo)
         for path, edit in changes.items():
             if repo.tokens.get(path) != edit.token:
                 raise Conflict(f"{path} in {workflow} has changed since it was read")
         return VersionId(
             self._state.commit(
-                repo,
-                {path: edit.content for path, edit in changes.items()},
-                message,
-                self._state.author(as_),
+                repo, {path: edit.content for path, edit in changes.items()}, message, author
             )
         )
 
@@ -324,7 +302,7 @@ class FakeWorkflows:
         return tuple(
             _workflow(repo)
             for repo in self._state.repos.values()
-            if repo.marked == WORKFLOW and not repo.private and query in repo.name
+            if repo.marked == WORKFLOW and query in repo.name
         )
 
     async def star_workflow(self, as_: Identity, workflow: WorkflowId) -> None:
@@ -344,7 +322,7 @@ class FakeWorkflows:
         origin = self._repo(source)
         self._state.require_read(as_, origin)
         files = dict(self._state.version_files(origin, version))
-        return await self.create_workflow(as_, owner, name, files, Visibility.PRIVATE)
+        return await self.create_workflow(as_, owner, name, files)
 
     async def workflows_owned_by(self, user_id: int) -> tuple[Workflow, ...]:
         self._state.record("workflows_owned_by", PLATFORM, user_id=user_id)
@@ -371,20 +349,12 @@ class FakeWorkflows:
         user_id = self._state.author(as_)
 
         def reached(repo: Repo) -> bool:
-            if repo.owner == PLATFORM_ORG:
-                return not repo.private
+            # The person's own and their orgs'; anyone else's is the
+            # marketplace's.
             if user_id is None:
                 return True
-            if not repo.private:
-                # A public one is reached when it is the person's own or an
-                # org's they belong to; anyone else's is the marketplace's.
-                return repo.owner.lower() == self._state.username(
-                    user_id
-                ).lower() or self._state.holds(user_id, repo, Role.OBSERVER)
-            return (
-                user_id in repo.readers
-                or self._state.may_write(user_id, repo)
-                or self._state.holds(user_id, repo, Role.OBSERVER)
+            return repo.owner.lower() == self._state.username(user_id).lower() or self._state.holds(
+                user_id, repo, Role.OBSERVER
             )
 
         return tuple(
@@ -397,6 +367,13 @@ class FakeWorkflows:
         self._state.record("workflow_key", PLATFORM, workflow=workflow)
         self._state.check_up()
         return str(self._repo(workflow).id)
+
+    def _author(self, as_: Identity, repo: Repo) -> int | None:
+        """`as_` as the author of a change the platform writes for them, once
+        they may write the workflow; none for the platform.
+        """
+        self._state.require_write(as_, repo, code=False)
+        return self._state.author(as_)
 
     def _repo(self, workflow: WorkflowId) -> Repo:
         """The workflow's repository, which carries the workflow mark;
@@ -452,19 +429,12 @@ class FakePrimitives:
 
 
 def _workflow(repo: Repo) -> Workflow:
-    if not repo.private:
-        visibility = Visibility.PUBLIC
-    elif repo.readers:
-        visibility = Visibility.SHARED
-    else:
-        visibility = Visibility.PRIVATE
     name = repo.name.removesuffix(f".{WORKFLOW}")
     return Workflow(
         id=WorkflowRef(repo.owner, name).id,
         key=str(repo.id),
         owner=repo.owner,
         name=name,
-        visibility=visibility,
         stars=len(repo.stars),
         versions=tuple(repo.versions),
         description=repo.description,

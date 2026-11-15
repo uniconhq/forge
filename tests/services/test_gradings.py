@@ -1,16 +1,15 @@
 """A grading from its queued row to its result, over a real Postgres and the
-fake. The submit that makes a grading, one per submission, starts its
-pipeline once it commits, once, as the org account, on the org's dispatch
-place, made and activated first when the CI does not know it, pinned to the
-platform pool; a start that fails ends the grading in a system error saying
-why. A run no machine took reads as a system error, and so does one whose
-run the CI has lost, found by asking the CI when the grading is read, a few
-times a minute at most, while one still waiting in its queue is left alone;
-its contestant is told it is delayed while it has no result, and is told
-its last result while it has one. The organiser cancels, retries and
-rejudges, a stuck grading included, whose old run is cancelled, and a
-failed or cancelled attempt never takes a result away; and the operator's
-reconcile gives a submission without gradings its rows.
+fake. The submit that makes a grading, one per submission, starts its run
+once it commits, once, as the org account, on a machine its size; a start
+that fails ends the grading in a system error saying why. A read only
+reads: the sweep alone asks the CI, once a task, and settles a grading that
+never started, whose run no machine took, or whose run ended without a
+report, while one still waiting in its queue is left alone, and so is
+every one while the CI does not answer; its contestant is told it is
+delayed while it has no result, and is told its last result while it has
+one. The organiser cancels, retries and rejudges, and a failed or cancelled
+attempt never takes a result away; and the operator's reconcile gives a
+submission without gradings its rows.
 """
 
 import asyncio
@@ -23,7 +22,6 @@ from typing import Any
 import pytest
 from sqlalchemy import delete, select, update
 
-from forge.adapters.ci.fake import dispatch_of, token_in
 from forge.db.tables import Grading
 from forge.domain.content import Edit
 from forge.domain.errors import (
@@ -37,27 +35,28 @@ from forge.domain.errors import (
 )
 from forge.domain.grading import (
     CANCEL_REASON_MAX,
-    LOST,
-    LOST_CHECK_AFTER,
+    GRADE_FILE,
     MACHINE_WAIT,
     NEVER_BEGAN,
     NEVER_STARTED,
-    OVERDUE,
     START_WAIT,
+    Dispatch,
     GradingStatus,
-    PipelineRun,
-    RunState,
+    Run,
+    RunInput,
 )
 from forge.domain.identity import PLATFORM, AsOrgAccount, User
-from forge.domain.ids import OrgId, RunId, TaskId
+from forge.domain.ids import RunId, TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
+from forge.domain.yaml_models import load_mapping
 from forge.runtime.setup import Setup
-from forge.services import gradings, org_accounts, reconcile, submissions, task_save
+from forge.services import gradings, reconcile, submissions
 from forge.services.access import Organiser
-from forge.testing import FakeClock
+from forge.testing import FakeClock, head_request, request_text, save_task
 from tests.services.conftest import (
     Acme,
     Entered,
@@ -71,12 +70,14 @@ from tests.services.conftest import (
 KEY = "key-0001-aaaa"
 SOURCE = b"print(sum(map(int, input().split())))\n"
 SUM = Scope("acme", "spring", "sum")
+SUM_RUN = run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
+"""The id of sum's one run."""
 RESULT = {
     "schema_version": 6,
     "runs": [
         {
-            "id": "r1",
-            "key": {"input": "tests/1.in", "answer": "tests/1.ans"},
+            "id": SUM_RUN,
+            "key": {"input": "1.in", "answer": "1.ans"},
             "verdict": "accepted",
             "passed": 1,
             "reports": {},
@@ -177,43 +178,30 @@ def _held(acme: Acme, scope: Scope, role: Role) -> Organiser:
     )
 
 
-async def test_a_submit_starts_one_pipeline_as_the_org_account_on_the_platform_pool(
+async def test_a_submit_starts_one_run_as_the_org_account_on_a_machine_its_size(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
 
     after = await _row(setup, row.id)
     assert after.status == GradingStatus.DISPATCHED
-    assert after.run_id is not None
-    assert (after.dispatched_at, after.deadline_at) == (clock.now(), None)
-    [started] = acme.fake.calls_to("start_pipeline")
+    assert after.run_id is not None and after.run_number is not None
+    assert after.dispatched_at == clock.now()
+    [started] = acme.fake.calls_to("start")
     assert isinstance(started.identity, AsOrgAccount)
     assert started.identity.org == "acme"
     [publication] = await acme.fake.workspaces.list_publications(entered.task)
-    variables = started.arguments["variables"]
-    assert variables["UNICON_GRADING_ID"] == str(row.id)
-    assert variables["UNICON_COMPUTE"] == "pool:platform"
-    assert variables["UNICON_PUBLICATION_COMMIT"] == publication.version
-    assert variables["UNICON_SUBMISSION_COMMIT"] == row.submission_version
+    assert started.arguments == {
+        "grading": row.id,
+        "publication": publication.id,
+        "workflow": GRADE_FILE,
+        "exec_slot": "small",
+    }
+    run = acme.fake.ci.runs[RunId(after.run_id)]
+    assert run.dispatch.submission_version == row.submission_version
 
 
-async def test_a_start_the_ci_does_not_know_the_dispatch_place_of_activates_it_and_starts(
-    setup: Setup, acme: Acme, entered: Entered
-) -> None:
-    """The CI's database restored from before the org's first grading: the
-    next start makes and activates the dispatch place again, once.
-    """
-    acme.fake.ci.activated.clear()
-
-    row = await _submit(setup, acme, entered)
-
-    assert (await _row(setup, row.id)).status == GradingStatus.DISPATCHED
-    assert dispatch_of("acme") in acme.fake.ci.activated
-    assert len(acme.fake.calls_to("activate_dispatch")) == 1
-    assert len(acme.fake.calls_to("start_pipeline")) == 2
-
-
-async def test_two_starts_at_once_leave_one_run_and_cancel_the_other(
+async def test_two_starts_at_once_leave_the_grading_on_one_run(
     setup: Setup,
     acme: Acme,
     entered: Entered,
@@ -222,18 +210,19 @@ async def test_two_starts_at_once_leave_one_run_and_cancel_the_other(
 ) -> None:
     """The first start is held inside its call to the CI, which holds no
     lock, so a second starts a run too; whichever records its run second
-    finds the grading dispatched and cancels its own.
+    finds the grading dispatched and leaves it, the other run's report
+    refused.
     """
     row = await _submit(setup, acme, entered)
     starting, release = asyncio.Event(), asyncio.Event()
-    start = acme.fake.grading.start_pipeline
+    start = acme.fake.grading.start
 
-    async def held_start(as_: AsOrgAccount, run: PipelineRun) -> RunId:
+    async def held_start(as_: AsOrgAccount, row: Dispatch, run: RunInput) -> Run:
         starting.set()
         await release.wait()
-        return await start(as_, run)
+        return await start(as_, row, run)
 
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", held_start)
+    monkeypatch.setattr(acme.fake.grading, "start", held_start)
     first = asyncio.create_task(unstarted(setup, row))
     await asyncio.wait_for(starting.wait(), timeout=10)
     second = asyncio.create_task(unstarted(setup, row))
@@ -242,12 +231,8 @@ async def test_two_starts_at_once_leave_one_run_and_cancel_the_other(
 
     after = await _row(setup, row.id)
     assert after.status == GradingStatus.DISPATCHED
-    assert len(acme.fake.calls_to("start_pipeline")) == 2
-    assert [
-        made
-        for made, run in acme.fake.ci.runs.items()
-        if run.variables["UNICON_GRADING_ID"] == str(row.id) and not run.cancelled
-    ] == [RunId(str(after.run_id))]
+    assert len(acme.fake.calls_to("start")) == 2
+    assert RunId(str(after.run_id)) in acme.fake.ci.runs
 
 
 @pytest.mark.parametrize(
@@ -266,9 +251,9 @@ async def test_a_start_that_fails_is_a_system_error_saying_why_and_a_retry_start
     trouble: str,
     reason: str,
 ) -> None:
-    original = acme.fake.grading.start_pipeline
+    original = acme.fake.grading.start
 
-    async def down(*args: Any, **kwargs: Any) -> RunId:
+    async def down(*args: Any, **kwargs: Any) -> Run:
         raise Unavailable("the CI went away")
 
     match trouble:
@@ -277,9 +262,9 @@ async def test_a_start_that_fails_is_a_system_error_saying_why_and_a_retry_start
         case "answer_lost":
             acme.fake.ci.lose_start_answer = True
         case _:
-            monkeypatch.setattr(acme.fake.grading, "start_pipeline", down)
+            monkeypatch.setattr(acme.fake.grading, "start", down)
     row = await _submit(setup, acme, entered)
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", original)
+    monkeypatch.setattr(acme.fake.grading, "start", original)
 
     assert (row.status, row.error, row.run_id) == (GradingStatus.SYSTEM_ERROR, reason, None)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
@@ -294,7 +279,6 @@ async def test_staff_cancel_only_a_grading_in_system_error_and_say_why(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
-    run = RunId(str((await _row(setup, row.id)).run_id))
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     with pytest.raises(WrongStatus) as waiting:
         await gradings.cancel(setup, manager, row.id, REASON)
@@ -304,6 +288,7 @@ async def test_staff_cancel_only_a_grading_in_system_error_and_say_why(
         with pytest.raises(InvalidReason):
             await gradings.cancel(setup, manager, row.id, unsaid)
     clock.advance(MACHINE_WAIT)
+    await gradings.sweep(setup)
 
     cancelled = await gradings.cancel(setup, manager, row.id, f"  {REASON}\n")
 
@@ -312,7 +297,6 @@ async def test_staff_cancel_only_a_grading_in_system_error_and_say_why(
         NEVER_BEGAN,
         REASON,
     )
-    assert acme.fake.ci.runs[run].cancelled is True
     with pytest.raises(WrongStatus) as refused:
         await gradings.cancel(setup, manager, row.id, REASON)
     assert refused.value.extra == {"current": "cancelled"}
@@ -357,14 +341,14 @@ async def test_a_cancelled_submission_reads_as_cancelled_and_frees_its_place_und
 
 
 async def _limit_to_one(setup: Setup, acme: Acme, entered: Entered) -> None:
-    current = await acme.fake.content.read_file(PLATFORM, entered.task, "task.yaml")
-    limited = current.content.replace(b"scoring:", b"submissions: {max: 1}\nscoring:")
+    request = load_mapping("task.yaml", await head_request(setup, entered.task))
+    request["submissions"] = {"max": 1}
     head = await acme.fake.content.list_files(PLATFORM, entered.task)
-    await task_save.save(
+    await save_task(
         setup,
         acme.ada,
         entered.task,
-        {"task.yaml": Edit(limited, head.tokens["task.yaml"])},
+        {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])},
         confirm=True,
     )
     await checked(setup, entered.task)
@@ -510,27 +494,27 @@ async def test_a_staff_retry_after_a_failed_one_keeps_the_last_result_meanwhile(
     assert told is not None and (told.attempt, told.status) == (1, SubmissionState.GRADED)
 
 
-async def test_a_lost_regrade_leaves_the_last_result_and_a_retry_ends_it_saying_why(
+async def test_a_lost_regrade_settled_by_the_sweep_leaves_the_last_result(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     row = await _submit(setup, acme, entered)
     await _graded(setup, row.id)
     retried = await gradings.retry(setup, manager, row.id)
-    run = RunId(str((await _row(setup, retried.id)).run_id))
-    acme.fake.ci.runs[run].ci_state = RunState.LOST
-    clock.advance(LOST_CHECK_AFTER)
+    clock.advance(MACHINE_WAIT)
+
+    await gradings.sweep(setup)
 
     told = (await submissions.one(setup, entered.session, entered.task, 1)).grading
     assert told is not None and (told.attempt, told.status) == (1, SubmissionState.GRADED)
     (latest,) = [found for found in await _listed(setup, manager, entered.task) if found.latest]
-    assert (latest.status, latest.error, latest.last_good) == (GradingStatus.SYSTEM_ERROR, LOST, 1)
-
-    await gradings.retry(setup, manager, retried.id)
-
-    _, lost, _ = await _rows(setup)
-    assert (lost.status, lost.error) == (GradingStatus.SYSTEM_ERROR, LOST)
-    assert acme.fake.ci.runs[run].cancelled is True
+    assert (latest.status, latest.error, latest.last_good) == (
+        GradingStatus.SYSTEM_ERROR,
+        NEVER_BEGAN,
+        1,
+    )
+    again = await gradings.retry(setup, manager, retried.id)
+    assert again.attempt == 3
 
 
 async def test_a_broken_attempt_keeps_its_last_result_whatever_the_contests_settings(
@@ -600,7 +584,7 @@ async def test_a_rejudge_grades_every_submission_again_against_the_current_publi
     await _graded(setup, first.id)
     clock.advance(timedelta(seconds=31))
     second = await _submit(setup, acme, entered, key="key-0002-bbbb")
-    republished = await publish(setup, acme, entered.task, b"\n")
+    republished = await publish(setup, acme, entered.task, statement=b"Add the two numbers.\n")
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
 
     rejudged = await gradings.rejudge(setup, manager, entered.task)
@@ -618,11 +602,10 @@ async def test_a_rejudge_grades_every_submission_again_against_the_current_publi
         (2, 2, GradingStatus.DISPATCHED),
     ]
     assert {row.publication_id for row in rows if row.attempt == 2} == {republished.publication}
-    # A cancelled run is restarted too (#631).
-    assert [row.restarts for row in rows if row.attempt == 2] == [rows[0].run_id, rows[2].run_id]
-    assert [
-        acme.fake.ci.runs[RunId(str(row.run_id))].parent for row in rows if row.attempt == 2
-    ] == [rows[0].run_id, rows[2].run_id]
+    # Each new attempt starts a run of its own.
+    assert {row.run_id for row in rows if row.attempt == 2}.isdisjoint(
+        {rows[0].run_id, rows[2].run_id}
+    )
     assert rows[0].result == RESULT
     again = await gradings.rejudge(setup, manager, entered.task)
     assert (again.queued, again.left_running) == (0, 2)
@@ -656,20 +639,23 @@ async def test_the_reconcile_gives_a_submission_without_gradings_its_rows_and_st
     assert len(await _rows(setup)) == 1
 
 
-async def test_a_grading_whose_run_was_never_started_reads_as_a_system_error(
+async def test_a_grading_whose_run_was_never_started_is_settled_by_the_sweep(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock, unstarted: Start
 ) -> None:
     row = await _submit(setup, acme, entered)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     clock.advance(START_WAIT)
 
+    (waiting,) = await _listed(setup, manager, entered.task)
+    await gradings.sweep(setup)
     (late,) = await _listed(setup, manager, entered.task)
     retried = await gradings.retry(setup, manager, row.id)
     await unstarted(setup, row)
 
+    assert waiting.status == GradingStatus.QUEUED
     assert (late.status, late.error) == (GradingStatus.SYSTEM_ERROR, NEVER_STARTED)
     assert retried.attempt == 2
-    assert acme.fake.calls_to("start_pipeline") == []
+    assert acme.fake.calls_to("start") == []
 
 
 async def test_a_grading_whose_turn_comes_late_in_a_long_batch_is_started_all_the_same(
@@ -682,192 +668,81 @@ async def test_a_grading_whose_turn_comes_late_in_a_long_batch_is_started_all_th
 
     after = await _row(setup, row.id)
     assert after.status == GradingStatus.DISPATCHED
-    assert len(acme.fake.calls_to("start_pipeline")) == 1
+    assert len(acme.fake.calls_to("start")) == 1
 
 
-async def test_a_run_no_machine_took_reads_as_a_system_error(
+async def test_a_run_no_machine_took_is_settled_by_the_sweep_not_by_a_read(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     clock.advance(MACHINE_WAIT)
 
-    (late,) = await _listed(setup, manager, entered.task)
-
-    assert (late.status, late.error) == (GradingStatus.SYSTEM_ERROR, NEVER_BEGAN)
-    assert (await _row(setup, row.id)).status == GradingStatus.DISPATCHED
-
-
-async def test_a_start_the_ci_refuses_signs_the_org_account_in_again_and_starts(
-    setup: Setup, acme: Acme, entered: Entered
-) -> None:
-    async with setup.unit_of_work() as ctx:
-        lost = await org_accounts.identity(ctx, OrgId("acme"))
-    acme.fake.ci.revoked_ci_tokens.add(token_in(lost.ci_state))
-
-    row = await _submit(setup, acme, entered)
-
-    after = await _row(setup, row.id)
-    assert after.status == GradingStatus.DISPATCHED
-    assert len(acme.fake.calls_to("start_pipeline")) == 2
-    assert len(acme.fake.calls_to("refresh")) == 1
-
-
-async def test_a_run_still_waiting_in_the_queue_is_left_alone_however_long(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    row = await _submit(setup, acme, entered)
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    clock.advance(LOST_CHECK_AFTER - timedelta(seconds=1))
+    (read,) = await _listed(setup, manager, entered.task)
     await submissions.one(setup, entered.session, entered.task, 1)
     assert acme.fake.calls_to("run_state") == []
-    clock.advance(timedelta(minutes=20))
+    await gradings.sweep(setup)
 
-    result = (await submissions.one(setup, entered.session, entered.task, 1)).grading
-    assert result is not None
-    (listed,) = await _listed(setup, manager, entered.task)
-
-    assert result.status == SubmissionState.GRADING
-    assert (listed.status, listed.error) == (GradingStatus.DISPATCHED, None)
-    assert (await _row(setup, row.id)).status == GradingStatus.DISPATCHED
+    assert (read.status, read.error) == (GradingStatus.DISPATCHED, None)
+    after = await _row(setup, row.id)
+    assert (after.status, after.error) == (GradingStatus.SYSTEM_ERROR, NEVER_BEGAN)
+    told = (await submissions.one(setup, entered.session, entered.task, 1)).grading
+    assert told is not None and told.status == SubmissionState.DELAYED
 
 
-async def test_a_run_the_ci_lost_reads_as_a_system_error_saying_so_and_nothing_is_written(
+async def test_a_run_still_waiting_in_the_queue_is_left_alone_until_its_wait_ends(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
-    run = RunId(str((await _row(setup, row.id)).run_id))
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    acme.fake.ci.runs[run].ci_state = RunState.LOST
-    clock.advance(LOST_CHECK_AFTER)
+    clock.advance(MACHINE_WAIT - timedelta(seconds=1))
+
+    await gradings.sweep(setup)
 
     result = (await submissions.one(setup, entered.session, entered.task, 1)).grading
-    assert result is not None
-    (listed,) = await _listed(setup, manager, entered.task)
-
-    # Its contestant is told it is delayed, and nothing more.
-    assert result.status == SubmissionState.DELAYED
-    assert (listed.status, listed.error) == (GradingStatus.SYSTEM_ERROR, LOST)
+    assert result is not None and result.status == SubmissionState.GRADING
     after = await _row(setup, row.id)
     assert (after.status, after.error) == (GradingStatus.DISPATCHED, None)
 
 
-async def test_the_ci_is_asked_about_a_run_at_most_once_while_its_answer_is_kept(
+async def test_the_sweep_asks_the_ci_once_a_row_about_its_one_run(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
-    await _submit(setup, acme, entered)
-    clock.advance(LOST_CHECK_AFTER)
+    first = await _submit(setup, acme, entered)
+    clock.advance(timedelta(seconds=31))
+    second = await _submit(setup, acme, entered, key="key-0002-bbbb")
 
-    for _ in range(5):
-        await submissions.one(setup, entered.session, entered.task, 1)
-        clock.advance(timedelta(seconds=2))
-    assert len(acme.fake.calls_to("run_state")) == 1
-    clock.advance(gradings.RUN_STATE_KEPT)
-    await submissions.one(setup, entered.session, entered.task, 1)
+    await gradings.sweep(setup)
 
-    assert len(acme.fake.calls_to("run_state")) == 2
+    asked = [each.arguments["run"] for each in acme.fake.calls_to("run_state")]
+    assert sorted(asked) == sorted([str(first.run_id), str(second.run_id)])
 
 
 async def test_a_ci_that_does_not_say_where_a_run_is_loses_nothing(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    await _submit(setup, acme, entered)
-    clock.advance(LOST_CHECK_AFTER)
-
-    async def silent(run: RunId) -> RunState:
-        raise Unavailable("The CI did not answer.")
-
-    monkeypatch.setattr(acme.fake.grading, "run_state", silent)
-
-    result = (await submissions.one(setup, entered.session, entered.task, 1)).grading
-    assert result is not None
-    assert result.status == SubmissionState.GRADING
-
-
-async def test_a_retry_of_a_lost_grading_ends_it_saying_why_and_cancels_its_run(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
-    run = RunId(str((await _row(setup, row.id)).run_id))
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    acme.fake.ci.runs[run].ci_state = RunState.LOST
-    clock.advance(LOST_CHECK_AFTER)
-
-    retried = await gradings.retry(setup, manager, row.id)
-
-    old, new = await _rows(setup)
-    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, LOST)
-    assert acme.fake.ci.runs[run].cancelled is True
-    assert (new.id, new.attempt, new.status) == (retried.id, 2, GradingStatus.DISPATCHED)
-    assert new.run_id != run
-
-
-async def test_a_retry_of_a_run_past_its_deadline_cancels_the_run_still_at_the_ci(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    row = await _submit(setup, acme, entered)
-    run = RunId(str(row.run_id))
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    deadline = clock.now() + timedelta(minutes=5)
-    await _set(setup, row.id, status=GradingStatus.RUNNING, deadline_at=deadline)
-    clock.set(deadline)
-
-    await gradings.retry(setup, manager, row.id)
-
-    old, _ = await _rows(setup)
-    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, OVERDUE)
-    assert acme.fake.ci.runs[run].cancelled is True
-
-
-async def test_an_organiser_cancels_a_grading_that_reads_as_stuck(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
-) -> None:
-    row = await _submit(setup, acme, entered)
-    run = RunId(str((await _row(setup, row.id)).run_id))
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     clock.advance(MACHINE_WAIT)
+    acme.fake.unavailable = True
 
-    cancelled = await gradings.cancel(setup, manager, row.id, REASON)
+    await gradings.sweep(setup)
 
-    assert cancelled.status == GradingStatus.CANCELLED
-    assert acme.fake.ci.runs[run].cancelled is True
+    acme.fake.unavailable = False
+    assert (await _row(setup, row.id)).status == GradingStatus.DISPATCHED
+    result = (await submissions.one(setup, entered.session, entered.task, 1)).grading
+    assert result is not None and result.status == SubmissionState.GRADING
 
 
-async def test_a_run_that_ended_before_its_steps_began_reads_as_lost_and_retries(
-    setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
+async def test_a_run_cancelled_before_its_steps_began_is_settled_and_retried_by_staff(
+    setup: Setup, acme: Acme, entered: Entered
 ) -> None:
     row = await _submit(setup, acme, entered)
-    run = RunId(str((await _row(setup, row.id)).run_id))
+    acme.fake.ci.end(RunId(str((await _row(setup, row.id)).run_id)), "cancelled")
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    acme.fake.ci.runs[run].ci_state = RunState.FINISHED
-    clock.advance(LOST_CHECK_AFTER)
 
+    await gradings.sweep(setup)
     (listed,) = await _listed(setup, manager, entered.task)
     retried = await gradings.retry(setup, manager, row.id)
 
-    assert (listed.status, listed.error) == (GradingStatus.SYSTEM_ERROR, LOST)
-    old, new = await _rows(setup)
-    assert (old.status, old.error) == (GradingStatus.SYSTEM_ERROR, LOST)
+    assert (listed.status, listed.error) == (GradingStatus.SYSTEM_ERROR, NEVER_BEGAN)
+    _, new = await _rows(setup)
     assert (new.id, new.status) == (retried.id, GradingStatus.DISPATCHED)
-
-
-async def test_a_cancel_the_ci_refuses_still_cancels_the_grading(
-    setup: Setup,
-    acme: Acme,
-    entered: Entered,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    row = await _submit(setup, acme, entered)
-    manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
-    clock.advance(MACHINE_WAIT)
-
-    async def refused(*args: object, **kwargs: object) -> None:
-        raise Unavailable("the CI is away")
-
-    monkeypatch.setattr(acme.fake.grading, "cancel_run", refused)
-
-    cancelled = await gradings.cancel(setup, manager, row.id, REASON)
-
-    assert cancelled.status == GradingStatus.CANCELLED
-    assert (await _row(setup, row.id)).status == GradingStatus.CANCELLED

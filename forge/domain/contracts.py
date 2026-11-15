@@ -13,7 +13,7 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
 
-CONTRACTS = ("plan", "result", "primitive", "submission")
+CONTRACTS = ("result", "primitive", "submission")
 MESSAGE_LIMIT = 300
 
 

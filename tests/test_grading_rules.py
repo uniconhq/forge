@@ -1,25 +1,22 @@
 """The rules a grading run keeps to, without a database: the package's copy of
 the runner's contract files is the runner's own and checks what it should,
-and the run's clock agrees with the CI's; and which delayed submissions an
-entrant still has room for under a task's `submissions.max`, the earliest
-first.
+and a pipeline's wall clock is its steps' limits with a margin; and which
+delayed submissions an entrant still has room for under a task's
+`submissions.max`, the earliest first.
 """
 
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 
 import pytest
 
 from forge.domain.contracts import CONTRACTS, schema_text, violation
 from forge.domain.grading import (
     BASE_WALL,
-    REPORT_ALLOWANCE,
-    RUN_TIMEOUT,
     STEP_OVERHEAD,
     WALL_CEILING,
     Place,
     room,
-    run_deadline,
     wall_of,
 )
 from tests.conftest import sibling
@@ -31,7 +28,7 @@ def test_the_contract_files_are_the_runners_own(contract: str) -> None:
     assert schema_text(contract) == published.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("contract", ["result", "plan", "submission"])
+@pytest.mark.parametrize("contract", ["result", "submission"])
 def test_the_runners_examples_keep_the_contracts(contract: str) -> None:
     example = json.loads(sibling("runner", "examples", f"{contract}-v6.json").read_text("utf-8"))
     assert violation(example, contract) is None
@@ -66,12 +63,6 @@ def test_the_wall_clock_is_the_steps_limits_with_a_margin_for_each() -> None:
     assert wall_of([1]) == 1 + 60 + 15
     assert (timedelta(seconds=60), timedelta(seconds=15)) == (BASE_WALL, STEP_OVERHEAD)
     assert timedelta(minutes=25) == WALL_CEILING
-    assert WALL_CEILING + REPORT_ALLOWANCE < RUN_TIMEOUT
-
-
-def test_a_runs_deadline_is_its_wall_clock_and_the_time_kept_for_reporting() -> None:
-    fetched = datetime(2026, 9, 26, 12, 0, tzinfo=UTC)
-    assert run_deadline(fetched, 100) == fetched + timedelta(seconds=100) + REPORT_ALLOWANCE
 
 
 HOLDS, DELAYED, NONE = Place.HOLDS, Place.DELAYED, Place.NONE

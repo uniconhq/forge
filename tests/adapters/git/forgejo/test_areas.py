@@ -1,5 +1,5 @@
-"""The requests each area makes of Forgejo and Woodpecker: the shapes that a
-live forge accepts, asserted without one.
+"""The requests each area makes of Forgejo: the shapes that a live forge
+accepts, asserted without one.
 """
 
 import base64
@@ -10,9 +10,8 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pytest
 
-from forge.adapters.ci.woodpecker.ci_state import WoodpeckerState, written
 from forge.adapters.git.forgejo import ForgejoForge
-from forge.domain.content import ConflictToken
+from forge.domain.content import ConflictToken, WrittenEdit
 from forge.domain.errors import (
     Conflict,
     Forbidden,
@@ -27,7 +26,7 @@ from forge.domain.names import EntrantOwner, OrgProfile
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.threads import ThreadKind
 from forge.domain.uploads import pointer_text
-from forge.domain.workflows import Visibility
+from forge.port.uploads import WorkflowPlace
 from tests.adapters.conftest import CONFIG, Recorder, ok
 
 U7 = EntrantOwner(uuid.UUID(int=7)).segment
@@ -35,9 +34,7 @@ U8 = EntrantOwner(uuid.UUID(int=8)).segment
 """The workspace segments of the entrants these tests name by number."""
 
 
-ACME = AsOrgAccount(
-    "acme", forge_token="forge-acme", ci_state=written(WoodpeckerState(4, "ci-acme", None))
-)
+ACME = AsOrgAccount("acme", forge_token="forge-acme")
 
 USER = {"id": 7, "login": "ada", "full_name": "Ada", "email": None, "avatar_url": None}
 
@@ -105,7 +102,7 @@ async def test_a_workspace_is_attached_to_the_contest_roles(
     assert recorder.calls().count("POST /api/v1/orgs/acme/repos") == 2
     assert set(recorder.headers("POST", "/api/v1/orgs/acme/repos")) == {"token admin"}
     assert recorder.sent("POST", f"/api/v1/repos/acme/spring.{U8}.desk/branch_protections") == [
-        {"branch_name": "main", "enable_push": True, "block_on_rejected_reviews": False}
+        {"rule_name": "main", "enable_push": True, "block_on_rejected_reviews": False}
     ]
 
 
@@ -313,6 +310,53 @@ async def test_a_branch_protected_by_another_maker_meanwhile_counts_as_protected
     await forgejo.workspaces.open_submission_place(workspace, TaskId("acme/spring/sum"), [8])
 
     assert f"PUT {repo}/collaborators/bob" in recorder.calls()
+
+
+@pytest.mark.parametrize(
+    ("refused", "found", "put_back"),
+    [
+        (ok({"message": "Tag protection already exist"}, 403), ["platform-account"], 0),
+        (ok({"message": "duplicate key"}, 500), ["platform-account"], 0),
+        (ok({"message": "Tag protection already exist"}, 403), ["someone"], 1),
+    ],
+    ids=["refused", "made-at-once", "put-right"],
+)
+async def test_a_tag_reservation_another_maker_put_there_meanwhile_counts_as_found(
+    forgejo: ForgejoForge,
+    recorder: Recorder,
+    refused: httpx.Response,
+    found: list[str],
+    put_back: int,
+) -> None:
+    repo = "/api/v1/repos/ada/classic.workflow"
+    recorder.on("GET", f"{repo}/branch_protections/**", ok({}, 404))
+    recorder.on(
+        "GET",
+        f"{repo}/tag_protections",
+        ok([]),
+        ok([{"id": 7, "name_pattern": "*", "whitelist_usernames": found}]),
+    )
+    recorder.on("POST", f"{repo}/tag_protections", refused)
+
+    made = await forgejo.content.secure(WorkflowPlace(WorkflowId("ada/classic")))
+
+    assert made == 1 + put_back
+    assert (
+        recorder.sent("PATCH", f"{repo}/tag_protections/7")
+        == [{"name_pattern": "*", "whitelist_usernames": ["platform-account"]}] * put_back
+    )
+
+
+async def test_a_tag_reservation_that_fails_with_none_made_meanwhile_still_fails(
+    forgejo: ForgejoForge, recorder: Recorder
+) -> None:
+    repo = "/api/v1/repos/ada/classic.workflow"
+    recorder.on("GET", f"{repo}/branch_protections/**", ok({}, 404))
+    recorder.on("GET", f"{repo}/tag_protections", ok([]), ok([]))
+    recorder.on("POST", f"{repo}/tag_protections", ok({"message": "database is down"}, 500))
+
+    with pytest.raises(Unavailable):
+        await forgejo.content.secure(WorkflowPlace(WorkflowId("ada/classic")))
 
 
 async def test_a_protection_that_fails_with_none_made_meanwhile_still_fails(
@@ -583,7 +627,7 @@ async def test_roles_are_read_in_one_listing_of_the_users_teams_as_the_user(
     assert "sudo" not in str(recorder.seen[0].url)
 
 
-async def test_an_org_is_created_limited_with_its_four_teams_and_labels(
+async def test_an_org_is_created_public_with_its_four_teams_and_labels(
     forgejo: ForgejoForge, recorder: Recorder
 ) -> None:
     recorder.on("POST", "/api/v1/orgs/acme/teams", ok({"id": 1}))
@@ -593,7 +637,7 @@ async def test_an_org_is_created_limited_with_its_four_teams_and_labels(
     await forgejo.orgs.create_roles(OrgId("acme"))
     await forgejo.orgs.create_thread_labels(OrgId("acme"))
 
-    assert recorder.sent("POST", "/api/v1/orgs")[0]["visibility"] == "limited"
+    assert recorder.sent("POST", "/api/v1/orgs")[0]["visibility"] == "public"
     teams = [body["name"] for body in recorder.sent("POST", "/api/v1/orgs/acme/teams")]
     assert teams == ["acme-admin", "acme-manager", "acme-observer", "acme-ci"]
     assert all(
@@ -1133,12 +1177,13 @@ async def test_a_task_is_made_bare_and_secured_with_what_is_missing(
     for team in (1, 2, 4, 5, 6):
         recorder.on("GET", f"/api/v1/teams/{team}/repos/acme/spring.sum.task", ok({}, 404))
     recorder.on("GET", "/api/v1/teams/3/repos/acme/spring.sum.task", ok({"id": 9}))
-    recorder.on("GET", f"{repo}/branch_protections/main", ok({"branch_name": "main"}))
+    recorder.on("GET", f"{repo}/branch_protections/**", ok({}, 404))
     recorder.on(
         "GET",
         f"{repo}/tag_protections",
-        ok([{"id": 7, "name_pattern": "published/*", "whitelist_usernames": ["someone"]}]),
+        ok([{"id": 7, "name_pattern": "*", "whitelist_usernames": ["someone"]}]),
     )
+    recorder.on("GET", repo, ok({"has_actions": False}))
 
     task = await forgejo.content.create_task(
         ContestId("acme/spring"), "sum", {"task.yaml": b"name: Sum\n"}
@@ -1152,14 +1197,17 @@ async def test_a_task_is_made_bare_and_secured_with_what_is_missing(
     assert attached == [
         f"PUT /api/v1/teams/{team}/repos/acme/spring.sum.task" for team in (1, 2, 4, 5, 6)
     ]
-    assert f"POST {repo}/branch_protections" not in recorder.calls()
-    # A protection that lets any writer push is put right: the platform's
-    # account alone pushes or merges, repository admins included (#443).
-    assert recorder.sent("PATCH", f"{repo}/branch_protections/main") == [PLATFORM_ONLY]
-    assert recorder.sent("PATCH", f"{repo}/tag_protections/7") == [
-        {"name_pattern": "published/*", "whitelist_usernames": ["platform-account"]}
+    # Every branch, the default one among them, and every tag is the
+    # platform's alone, so nobody pushes a workflow of their own (P12, P30).
+    assert f"GET {repo}/branch_protections/main" not in recorder.calls()
+    assert recorder.sent("POST", f"{repo}/branch_protections") == [
+        {"rule_name": "**", **PLATFORM_ONLY}
     ]
-    assert put_back == 7
+    assert recorder.sent("PATCH", f"{repo}/tag_protections/7") == [
+        {"name_pattern": "*", "whitelist_usernames": ["platform-account"]}
+    ]
+    assert recorder.sent("PATCH", repo) == [{"has_actions": True}]
+    assert put_back == 8
 
 
 PLATFORM_ONLY = {
@@ -1172,7 +1220,7 @@ PLATFORM_ONLY = {
     "apply_to_admins": True,
     "block_on_rejected_reviews": False,
 }
-"""A contest's or a task's default branch, which the platform alone writes."""
+"""A protected branch, which the platform alone writes."""
 
 
 def _contest_teams_attached(recorder: Recorder) -> None:
@@ -1207,7 +1255,7 @@ async def test_a_new_place_is_protected_for_the_platform_alone(
     await forgejo.content.secure(ContestId("acme/spring"))
 
     assert recorder.sent("POST", f"{repo}/branch_protections") == [
-        {"branch_name": "main", **PLATFORM_ONLY}
+        {"rule_name": "main", **PLATFORM_ONLY}
     ]
 
 
@@ -1490,31 +1538,29 @@ async def test_a_write_the_host_refuses_as_moved_is_read_again_and_repeated(
     assert recorder.sent("POST", f"{repo}/tags")[0]["target"] == "c-2"
 
 
-async def test_a_workflow_under_a_person_is_made_by_the_platform_and_written_by_them(
+async def test_a_workflow_under_a_person_is_made_and_written_by_the_platform_in_their_name(
     forgejo: ForgejoForge, recorder: Recorder
 ) -> None:
+    repo = "/api/v1/repos/ada/classic.workflow"
     recorder.on("GET", "/api/v1/orgs/ada", ok({"message": "no such org"}, 404))
-    recorder.on("GET", "/api/v1/repos/ada/classic.workflow/branches/main", ok({}, 404))
-    recorder.on("GET", "/api/v1/repos/ada/classic.workflow/branch_protections/main", ok({}, 404))
-    recorder.on("POST", "/api/v1/repos/ada/classic.workflow/contents", ok({"commit": {"sha": "c"}}))
+    recorder.on("GET", f"{repo}/branches/main", ok({}, 404))
+    recorder.on("POST", f"{repo}/contents", ok({"commit": {"sha": "c"}}))
+    recorder.on("GET", "/api/v1/users/search", ok({"data": [USER]}))
     ada = AsUser(7, _credential())
 
     workflow = await forgejo.workflows.create_workflow(
-        ada, "ada", "classic", {"workflow.yaml": b"steps: []"}, Visibility.PRIVATE
+        ada, "ada", "classic", {"workflow.yaml": b"steps: []"}
     )
 
     assert workflow == "ada/classic"
     assert recorder.headers("POST", "/api/v1/admin/users/ada/repos") == ["token admin"]
+    assert recorder.sent("POST", "/api/v1/admin/users/ada/repos")[0]["private"] is False
     assert "POST /api/v1/user/repos" not in recorder.calls()
-    assert recorder.headers("POST", "/api/v1/repos/ada/classic.workflow/contents") == [
-        "Bearer access"
-    ]
-    assert recorder.headers("POST", "/api/v1/repos/ada/classic.workflow/branch_protections") == [
-        "token admin"
-    ]
-    assert recorder.headers("PUT", "/api/v1/repos/ada/classic.workflow/topics/unicon-workflow") == [
-        "token admin"
-    ]
+    assert recorder.headers("POST", f"{repo}/contents") == ["token admin"]
+    (sent,) = recorder.sent("POST", f"{repo}/contents")
+    assert sent["author"] == {"name": "Ada", "email": "ada@noreply.forge.test"}
+    assert f"POST {repo}/branch_protections" not in recorder.calls()
+    assert recorder.headers("PUT", f"{repo}/topics/unicon-workflow") == ["token admin"]
 
 
 async def test_a_create_whose_repository_another_maker_filled_first_writes_nothing(
@@ -1522,6 +1568,7 @@ async def test_a_create_whose_repository_another_maker_filled_first_writes_nothi
 ) -> None:
     repo = "/api/v1/repos/acme/grading.workflow"
     recorder.on("GET", "/api/v1/orgs/acme", ok({"username": "acme"}))
+    recorder.on("GET", "/api/v1/users/search", ok({"data": [USER]}))
     recorder.on("GET", f"{repo}/branches/main", ok({"name": "main"}))
     recorder.on("GET", repo, ok({"name": "grading.workflow", "topics": ["unicon-workflow"]}))
     recorder.on(
@@ -1536,40 +1583,32 @@ async def test_a_create_whose_repository_another_maker_filled_first_writes_nothi
             "acme",
             "grading",
             {"workflow.yaml": b"steps: []"},
-            Visibility.PRIVATE,
         )
 
     assert f"POST {repo}/contents" not in recorder.calls()
 
 
-async def test_an_org_workflow_is_made_and_marked_by_the_platform_and_written_by_its_manager(
+async def test_an_org_workflow_is_made_marked_and_written_by_the_platform(
     forgejo: ForgejoForge, recorder: Recorder
 ) -> None:
     repo = "/api/v1/repos/acme/grading.workflow"
     recorder.on("GET", "/api/v1/orgs/acme", ok({"username": "acme"}))
     recorder.on("GET", f"{repo}/branches/main", ok({}, 404))
-    recorder.on("GET", f"{repo}/branch_protections/main", ok({}, 404))
     recorder.on("POST", f"{repo}/contents", ok({"commit": {"sha": "c"}}))
+    recorder.on("GET", "/api/v1/users/search", ok({"data": [USER]}))
 
     workflow = await forgejo.workflows.create_workflow(
-        AsUser(7, _credential()),
-        "acme",
-        "grading",
-        {"workflow.yaml": b"steps: []"},
-        Visibility.PRIVATE,
+        AsUser(7, _credential()), "acme", "grading", {"workflow.yaml": b"steps: []"}
     )
 
     assert workflow == "acme/grading"
     assert recorder.headers("POST", "/api/v1/orgs/acme/repos") == ["token admin"]
-    assert recorder.sent("POST", "/api/v1/orgs/acme/repos")[0]["private"] is True
-    assert recorder.headers("POST", f"{repo}/contents") == ["Bearer access"]
-    assert recorder.headers("POST", f"{repo}/branch_protections") == ["token admin"]
+    assert recorder.sent("POST", "/api/v1/orgs/acme/repos")[0]["private"] is False
+    assert recorder.headers("POST", f"{repo}/contents") == ["token admin"]
     assert recorder.headers("PUT", f"{repo}/topics/unicon-workflow") == ["token admin"]
 
 
-async def test_who_reads_a_workflow_changes_as_the_platform_for_someone_who_may_write_it(
-    forgejo: ForgejoForge, recorder: Recorder
-) -> None:
+def _workflow_repo(recorder: Recorder, push: bool) -> str:
     repo = "/api/v1/repos/acme/grading.workflow"
     recorder.on(
         "GET",
@@ -1578,50 +1617,69 @@ async def test_who_reads_a_workflow_changes_as_the_platform_for_someone_who_may_
             {
                 "name": "grading.workflow",
                 "topics": ["unicon-workflow"],
-                "permissions": {"admin": False, "push": True, "pull": True},
+                "permissions": {"admin": False, "push": push, "pull": True},
             }
         ),
     )
-    recorder.on("GET", "/api/v1/users/search", ok({"data": [{**USER, "id": 9, "login": "eve"}]}))
+    return repo
+
+
+async def test_a_workflows_files_and_versions_are_written_as_the_platform_for_its_writer(
+    forgejo: ForgejoForge, recorder: Recorder
+) -> None:
+    repo = _workflow_repo(recorder, push=True)
+    recorder.on("GET", "/api/v1/users/search", ok({"data": [USER]}))
+    recorder.on("POST", f"{repo}/contents", ok({"commit": {"sha": "c"}}))
     manager = AsUser(7, _credential())
     workflow = WorkflowId("acme/grading")
 
-    await forgejo.workflows.set_workflow_visibility(manager, workflow, Visibility.PUBLIC)
-    await forgejo.workflows.share_workflow(manager, workflow, 9)
-    await forgejo.workflows.unshare_workflow(manager, workflow, 9)
+    await forgejo.workflows.write_workflow_files(
+        manager, workflow, {"workflow.yaml": WrittenEdit(b"steps: []", None)}, message="Edit"
+    )
+    await forgejo.workflows.create_workflow_version(manager, workflow, "v1", VersionId("c" * 40))
 
-    assert recorder.headers("GET", repo) == ["Bearer access"] * 3
-    assert recorder.headers("PATCH", repo) == ["token admin"]
-    assert recorder.sent("PATCH", repo) == [{"private": False}]
-    assert recorder.headers("PUT", f"{repo}/collaborators/eve") == ["token admin"]
-    assert recorder.sent("PUT", f"{repo}/collaborators/eve") == [{"permission": "read"}]
-    assert recorder.headers("DELETE", f"{repo}/collaborators/eve") == ["token admin"]
+    assert recorder.headers("GET", repo) == ["Bearer access"] * 2
+    assert recorder.headers("POST", f"{repo}/contents") == ["token admin"]
+    (sent,) = recorder.sent("POST", f"{repo}/contents")
+    assert sent["author"] == {"name": "Ada", "email": "ada@noreply.forge.test"}
+    assert recorder.headers("POST", f"{repo}/tags") == ["token admin"]
+    assert recorder.sent("POST", f"{repo}/tags") == [{"tag_name": "v1", "target": "c" * 40}]
 
 
-async def test_someone_who_only_reads_a_workflow_changes_nobodys_access_to_it(
+async def test_someone_who_only_reads_a_workflow_writes_nothing_to_it(
     forgejo: ForgejoForge, recorder: Recorder
 ) -> None:
-    repo = "/api/v1/repos/acme/grading.workflow"
-    recorder.on(
-        "GET",
-        repo,
-        ok(
-            {
-                "name": "grading.workflow",
-                "topics": ["unicon-workflow"],
-                "permissions": {"admin": False, "push": False, "pull": True},
-            }
-        ),
-    )
+    _workflow_repo(recorder, push=False)
     observer = AsUser(8, _credential())
     workflow = WorkflowId("acme/grading")
 
     with pytest.raises(Forbidden):
-        await forgejo.workflows.set_workflow_visibility(observer, workflow, Visibility.PUBLIC)
+        await forgejo.workflows.write_workflow_files(
+            observer, workflow, {"workflow.yaml": WrittenEdit(b"x", None)}, message="Edit"
+        )
     with pytest.raises(Forbidden):
-        await forgejo.workflows.share_workflow(observer, workflow, 9)
+        await forgejo.workflows.create_workflow_version(observer, workflow, "v1")
 
     assert [call for call in recorder.calls() if not call.startswith("GET ")] == []
+
+
+async def test_a_workflow_is_locked_for_the_platform_with_every_branch_and_version(
+    forgejo: ForgejoForge, recorder: Recorder
+) -> None:
+    repo = "/api/v1/repos/ada/classic.workflow"
+    recorder.on("GET", f"{repo}/branch_protections/**", ok({}, 404))
+
+    put_back = await forgejo.content.secure(WorkflowPlace(WorkflowId("ada/classic")))
+
+    assert put_back == 2
+    assert recorder.sent("POST", f"{repo}/branch_protections") == [
+        {"rule_name": "**", **PLATFORM_ONLY}
+    ]
+    assert recorder.sent("POST", f"{repo}/tag_protections") == [
+        {"name_pattern": "*", "whitelist_usernames": ["platform-account"]}
+    ]
+    assert f"GET {repo}" not in recorder.calls()
+    assert "PUT /api/v1/teams" not in " ".join(recorder.calls())
 
 
 async def test_a_spent_refresh_is_forbidden_and_a_wrong_registration_is_misconfigured(
@@ -1914,7 +1972,7 @@ async def test_anyones_roles_are_read_in_one_listing_the_platform_asks_for_them(
     assert listing.url.params["sudo"] == "bob"
 
 
-async def test_an_account_is_created_given_a_password_and_a_token(
+async def test_an_account_is_created_and_given_a_token(
     forgejo: ForgejoForge, recorder: Recorder
 ) -> None:
     recorder.on("POST", "/api/v1/admin/users", ok(SERVICE_ACCOUNT, 201))
@@ -1928,29 +1986,21 @@ async def test_an_account_is_created_given_a_password_and_a_token(
         "a@unicon.invalid",
         "pw-1",
         must_change_password=False,
-        visibility="private",
     )
-    await forgejo.ci_host.set_password(9, "pw-2")
     found = await forgejo.identity.find_user_by_username("unicon-ci-acme")
     token = await forgejo.identity.mint_token(
-        "unicon-ci-acme", "pw-2", name="unicon", scopes=["read:user"]
+        "unicon-ci-acme", "pw-1", name="unicon", scopes=["read:user"]
     )
 
     assert created.id == found.id == 9
     assert token == "forge-token"
     (sent,) = recorder.sent("POST", "/api/v1/admin/users")
-    assert (sent["visibility"], sent["must_change_password"], sent["password"]) == (
-        "private",
-        False,
-        "pw-1",
-    )
-    (patched,) = recorder.sent("PATCH", "/api/v1/admin/users/unicon-ci-acme")
-    assert (patched["password"], patched["must_change_password"]) == ("pw-2", False)
+    assert (sent["must_change_password"], sent["password"]) == (False, "pw-1")
     assert "DELETE /api/v1/users/unicon-ci-acme/tokens/3" in recorder.calls()
     assert recorder.sent("POST", "/api/v1/users/unicon-ci-acme/tokens") == [
         {"name": "unicon", "scopes": ["read:user"]}
     ]
-    basic = base64.b64encode(b"unicon-ci-acme:pw-2").decode()
+    basic = base64.b64encode(b"unicon-ci-acme:pw-1").decode()
     assert recorder.headers("POST", "/api/v1/users/unicon-ci-acme/tokens") == [f"Basic {basic}"]
 
 
@@ -2374,7 +2424,7 @@ async def test_workflow_search_filters_one_page_and_keeps_its_next_page(
     )
     recorder.on("GET", "/api/v1/repos/bob/special.workflow/tags", ok([{"name": "v1"}]))
     found, following = await forgejo.workflows.search_workflows(
-        ada, q=query, scope="public", page=1, limit=20
+        ada, q=query, scope=None, page=1, limit=20
     )
     assert [(each.owner, each.name, each.description, each.key) for each in found] == [
         ("bob", "special", "Find a needle", "91")
@@ -2382,6 +2432,6 @@ async def test_workflow_search_filters_one_page_and_keeps_its_next_page(
     assert following == 2
     request = next(each for each in recorder.seen if each.url.path == "/api/v1/repos/search")
     assert request.url.params["includeDesc"] == "true"
-    assert request.url.params["is_private"] == "false"
+    assert "is_private" not in request.url.params
     assert request.url.params["q"] == (query or "unicon-workflow")
     assert request.url.params.get("topic") == ("true" if not query else None)

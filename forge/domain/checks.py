@@ -3,7 +3,7 @@ submissions graded at the task's save, each with what it must get.
 
 A check's `submit` gives every input the entrant gives, by the same name: a
 file or a folder by its path in the task, an input given in parts as a list
-of one per part in tuple order, and any other its value. An input the
+of one per part in part order, and any other its value. An input the
 entrant may leave to its form's default may be left out, and takes it.
 `expect` is a `verdict` every run must get, a number or text for each of
 the scoring's values named, or both. Each is checked at the save
@@ -74,11 +74,17 @@ class EntrantGiven(Protocol):
 @dataclass(frozen=True, slots=True)
 class Given:
     """One entrant input as a check gives it: the task paths of a file or
-    folder input, one per part for an input given in parts, else its
-    value, or one per part."""
+    folder input, a folder's ending in `/`, one per part for an input given
+    in `parts`, else its value, or one per part."""
 
     paths: tuple[str, ...] = ()
     values: tuple[object, ...] = ()
+    parts: bool = False
+
+    def written(self) -> object:
+        """As the check's call passes it: a list for an input in parts."""
+        found = self.paths or self.values
+        return list(found) if self.parts else found[0]
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +104,10 @@ class TaskCheck:
         given = self.given[name]
         at = 0 if number is None else number - 1
         return given.paths[at] if given.paths else given.values[at]
+
+    def submit(self) -> dict[str, object]:
+        """What the check gives each entrant input, as its call passes it."""
+        return {name: given.written() for name, given in self.given.items()}
 
 
 def copy_of(index: int, step: str) -> str:
@@ -160,8 +170,8 @@ def _given(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> Given |
     raws = raw if wanted.parts is not None else [raw]
     if wanted.parts is not None and (not isinstance(raw, list) or len(raw) != wanted.parts):
         return (
-            f"This input is given in {wanted.parts} parts, one per tuple, so give a list "
-            f"of {wanted.parts}, in tuple order."
+            f"This input is given in {wanted.parts} parts, so give a list "
+            f"of {wanted.parts}, in part order."
         )
     assert isinstance(raws, list)
     read: list[object] = []
@@ -170,9 +180,10 @@ def _given(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> Given |
         if problem is not None:
             return problem
         read.append(value)
+    parts = wanted.parts is not None
     if wanted.type in FILES:
-        return Given(paths=tuple(str(each) for each in read))
-    return Given(values=tuple(read))
+        return Given(paths=tuple(str(each) for each in read), parts=parts)
+    return Given(values=tuple(read), parts=parts)
 
 
 def _one(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> tuple[object, str | None]:
@@ -290,7 +301,7 @@ def check_paths(checks: Sequence[TaskCheck]) -> frozenset[str]:
 
 def check_only(definition: TaskDefinition, path: str) -> bool:
     """Whether only a check of the task names the file at `path`: some
-    check gives a file or folder that holds it, and no setting, tuple or
+    check gives a file or folder that holds it, and no setting, test or
     value's program of the task names it. Such a file is never shown."""
     given = [
         part
@@ -305,15 +316,11 @@ def check_only(definition: TaskDefinition, path: str) -> bool:
 
 
 def _task_named(definition: TaskDefinition) -> list[str]:
-    """Every text the task's settings, tuples and programs give, each of
+    """Every text the task's settings, runs and programs give, each of
     which may name a task file."""
     found = [value for value in definition.inputs.values() if isinstance(value, str)]
-    for axis in definition.repeat:
-        for row in axis.tuples:
-            cells = (
-                row.values() if isinstance(row, dict) else row if isinstance(row, list) else [row]
-            )
-            found += [cell for cell in cells if isinstance(cell, str)]
+    for row in definition.runs:
+        found += [cell for cell in row.values() if isinstance(cell, str)]
     found += _texts(definition.scoring.values)
     return found
 

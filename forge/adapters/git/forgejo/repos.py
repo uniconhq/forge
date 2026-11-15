@@ -8,10 +8,11 @@ personal quota and no team may create under an org. So every repository is
 made by the platform account, under an org it owns or, through the
 administrator's endpoint, under the person who asked for it, who owns it
 from then on. What goes into it is written as the caller the service
-names: the platform, with the organiser as author, for a contest's and a
-task's files, and the contestant for a submission. What needs a
-repository admin, the protection, the mark, visibility and collaborators,
-is done as the platform too, since no organiser's team is one.
+names: the platform, with the person who saved as author, for a contest's,
+a task's and a workflow's files, and the contestant for a submission. What
+needs a repository admin, the protection, the mark, the CI's switch and
+collaborators, is done as the platform too, since no organiser's team is
+one.
 """
 
 import base64
@@ -20,10 +21,10 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote, urlparse
 
-from forge.adapters.git.forgejo.http import (
+from forge.adapters.forgejo_http import Http
+from forge.adapters.http import (
     MAX_PAGES,
     PAGE_SIZE,
-    Http,
     file_path,
     json_of,
     list_of,
@@ -92,10 +93,18 @@ class Repos:
         )
 
     async def create(
-        self, as_: Identity, owner: str, name: str, files: Files, *, private: bool
+        self,
+        as_: Identity,
+        owner: str,
+        name: str,
+        files: Files,
+        *,
+        private: bool,
+        author: User | None = None,
     ) -> None:
         """Make a repository under an org, or under the person `owner` names,
-        as the platform, with its first commit written as `as_`. A repository
+        as the platform, with its first commit written as `as_`, `author`
+        named as its author when given (`_identity`). A repository
         of that name with no commit yet is one an earlier try made and did
         not fill, since only the platform makes repositories, so the files
         are written into it; one with commits is `Conflict`. The first commit
@@ -128,9 +137,11 @@ class Repos:
             if not files or await self._existing(PLATFORM, owner, name) is not None:
                 raise Conflict(f"{owner}/{name} is there already") from None
         if files:
-            await self._write_first(as_, owner, name, files)
+            await self._write_first(as_, owner, name, files, author)
 
-    async def _write_first(self, as_: Identity, owner: str, name: str, files: Files) -> None:
+    async def _write_first(
+        self, as_: Identity, owner: str, name: str, files: Files, author: User | None
+    ) -> None:
         """The repository's first commit, which makes its default branch:
         `Conflict` when the branch is there already, whoever made it.
         """
@@ -149,6 +160,7 @@ class Repos:
                 "new_branch": DEFAULT_BRANCH,
                 "message": CREATE_MESSAGE,
                 "files": operations,
+                **_identity(author, self._no_reply),
             },
         )
 
@@ -163,54 +175,51 @@ class Repos:
         except NotFound:
             return
 
-    async def protect_branch(self, owner: str, name: str, *, platform_only: bool = False) -> bool:
-        """Protect the default branch, which is what refuses a force-push to
-        it, so nothing written can be rewritten, and say whether that had to
-        be put back. Forgejo has no switch for force-pushes: a protected
-        branch refuses them all. Forgejo refuses a second protection of the
-        branch, so one another maker put there meanwhile counts as there, and
-        is read as one found. Two made at the same moment, as an entrant's
-        first upload and the place made ahead for them, can have the loser
-        answered with a 500 rather than the refusal; it is read again too,
-        and the failure stands only when there is still none.
+    async def protect_branch(
+        self, owner: str, name: str, *, platform_only: bool = False, rule: str = DEFAULT_BRANCH
+    ) -> bool:
+        """Protect the branches `rule` names, the default branch unless told
+        otherwise, which is what refuses a force-push to them, so nothing
+        written can be rewritten, and say whether that had to be put back.
+        Forgejo has no switch for force-pushes: a protected branch refuses
+        them all. Forgejo refuses a second protection of the rule, so one
+        another maker put there meanwhile counts as there, and is read as one
+        found. Two made at the same moment, as an entrant's first upload and
+        the place made ahead for them, can have the loser answered with a 500
+        rather than the refusal; it is read again too, and the failure stands
+        only when there is still none.
 
         `platform_only` lets the platform's account alone push or merge to
-        the branch, repository admins included (#443): whoever else may write
-        the repository, through its git, its pages or its API, is refused
-        there. A protection found that lets anyone else is put back.
+        the branches, repository admins included (#443): whoever else may
+        write the repository, through its git, its pages or its API, is
+        refused there. A protection found that lets anyone else is put back.
         """
         path = f"/api/v1/repos/{segment(owner)}/{segment(name)}/branch_protections"
+        found_at = f"{path}/{segment(rule)}"
         wanted = self._branch_rules(platform_only)
         try:
-            found = json_of(await self._http.call(PLATFORM, "GET", f"{path}/{DEFAULT_BRANCH}"))
+            found = json_of(await self._http.call(PLATFORM, "GET", found_at))
         except NotFound:
             try:
-                await self._http.call(
-                    PLATFORM,
-                    "POST",
-                    path,
-                    json={"branch_name": DEFAULT_BRANCH, **wanted},
-                )
+                await self._http.call(PLATFORM, "POST", path, json={"rule_name": rule, **wanted})
             except Forbidden, Conflict:
-                found = json_of(await self._http.call(PLATFORM, "GET", f"{path}/{DEFAULT_BRANCH}"))
+                found = json_of(await self._http.call(PLATFORM, "GET", found_at))
             except Unavailable as exc:
                 try:
-                    found = json_of(
-                        await self._http.call(PLATFORM, "GET", f"{path}/{DEFAULT_BRANCH}")
-                    )
+                    found = json_of(await self._http.call(PLATFORM, "GET", found_at))
                 except NotFound:
                     raise exc from None
             else:
                 return True
         if not platform_only or all(found.get(key) == value for key, value in wanted.items()):
             return False
-        await self._http.call(PLATFORM, "PATCH", f"{path}/{DEFAULT_BRANCH}", json=wanted)
+        await self._http.call(PLATFORM, "PATCH", found_at, json=wanted)
         return True
 
     def _branch_rules(self, platform_only: bool) -> dict[str, Any]:
-        """What the default branch's protection says: pushes refused to
-        nobody with write, or, `platform_only`, to everyone but the
-        platform's account, merges and repository admins included.
+        """What a branch protection says: pushes refused to nobody with
+        write, or, `platform_only`, to everyone but the platform's account,
+        merges and repository admins included.
         """
         if not platform_only:
             return {"enable_push": True, "block_on_rejected_reviews": False}
@@ -600,27 +609,34 @@ class Repos:
 
     async def reserve_versions(self, owner: str, name: str, prefix: str) -> bool:
         """Reserve versions under `prefix` for the platform account, and say
-        whether that had to be put back.
+        whether that had to be put back. One another maker put there
+        meanwhile, as an entrant's first upload and the place made ahead for
+        them, counts as found, as in `protect_branch`.
         """
         path = f"/api/v1/repos/{segment(owner)}/{segment(name)}/tag_protections"
         pattern = f"{prefix}*"
         allowed = [self._platform_account]
-        for protection in list_of(await self._http.call(PLATFORM, "GET", path)):
-            if protection.get("name_pattern") != pattern:
-                continue
-            if list(protection.get("whitelist_usernames") or []) == allowed:
-                return False
-            await self._http.call(
-                PLATFORM,
-                "PATCH",
-                f"{path}/{protection['id']}",
-                json={"name_pattern": pattern, "whitelist_usernames": allowed},
-            )
-            return True
-        await self._http.call(
-            PLATFORM, "POST", path, json={"name_pattern": pattern, "whitelist_usernames": allowed}
-        )
+        wanted = {"name_pattern": pattern, "whitelist_usernames": allowed}
+        found = await self._tag_protection(path, pattern)
+        if found is None:
+            try:
+                await self._http.call(PLATFORM, "POST", path, json=wanted)
+            except (Forbidden, Conflict, Unavailable) as exc:
+                found = await self._tag_protection(path, pattern)
+                if found is None:
+                    raise exc from None
+            else:
+                return True
+        if list(found.get("whitelist_usernames") or []) == allowed:
+            return False
+        await self._http.call(PLATFORM, "PATCH", f"{path}/{found['id']}", json=wanted)
         return True
+
+    async def _tag_protection(self, path: str, pattern: str) -> dict[str, Any] | None:
+        for protection in list_of(await self._http.call(PLATFORM, "GET", path)):
+            if protection.get("name_pattern") == pattern:
+                return protection
+        return None
 
     async def require_write(self, as_: Identity, owner: str, name: str) -> None:
         """Refuse as `Forbidden` unless the forge says, to `as_`'s own
@@ -678,13 +694,19 @@ class Repos:
             PLATFORM, f"/api/v1/repos/{segment(owner)}/{segment(name)}/collaborators"
         )
 
-    async def set_private(self, owner: str, name: str, private: bool) -> None:
+    async def actions_on(self, owner: str, name: str) -> bool:
+        """Turn the CI on for the repository, and say whether that had to be
+        put back.
+        """
+        if (await self.record(owner, name)).get("has_actions"):
+            return False
         await self._http.call(
             PLATFORM,
             "PATCH",
             f"/api/v1/repos/{segment(owner)}/{segment(name)}",
-            json={"private": private},
+            json={"has_actions": True},
         )
+        return True
 
     async def mark(self, owner: str, name: str, topic: str) -> None:
         await self._http.call(

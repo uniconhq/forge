@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from urllib.parse import urlencode
 
-from forge.adapters.git.forgejo.http import Http
+from forge.adapters.forgejo_http import Http
 from forge.domain.errors import Forbidden, Misconfigured, Rejected
 from forge.domain.identity import Credential, User
 from forge.port.identity import SignedIn

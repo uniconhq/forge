@@ -9,7 +9,13 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from forge.domain.clock import FakeClock
-from forge.domain.content import ConflictToken, FileSet, check_path, path_problem
+from forge.domain.content import (
+    ConflictToken,
+    FileSet,
+    check_path,
+    check_written_path,
+    path_problem,
+)
 from forge.domain.contracts import _validator
 from forge.domain.errors import InvalidName, InvalidPath, NotFound
 from forge.domain.ids import ContestId, TaskId, VersionId
@@ -162,12 +168,24 @@ def test_a_plain_relative_path_passes(path: str) -> None:
         "a%2e",
         "a:b",
         "a\nb",
+        "tests/[1].in",
+        "!tests/1.in",
     ],
 )
 def test_a_path_that_could_leave_the_place_or_mean_something_else_is_refused(path: str) -> None:
     with pytest.raises(InvalidPath) as refused:
         check_path(path)
     assert refused.value.extra == {"path": path}
+
+
+@pytest.mark.parametrize(
+    "path", [".forgejo/workflows/a.yml", ".gitea/workflows/a.yml", ".github/workflows/a.yml"]
+)
+def test_a_written_path_in_a_folder_the_ci_reads_is_refused(path: str) -> None:
+    assert check_path(path) == path
+    with pytest.raises(InvalidPath):
+        check_written_path(path)
+    assert check_written_path(f"data/{path}") == f"data/{path}"
 
 
 @pytest.mark.parametrize(
@@ -178,6 +196,8 @@ def test_a_path_that_could_leave_the_place_or_mean_something_else_is_refused(pat
         ("data/\t1.in", "The path cannot hold a control character, such as a tab or a new line."),
         ("data/1\x7f", "The path cannot hold a control character, such as a tab or a new line."),
         ("a//b", "The path cannot have empty, . or .. parts."),
+        ("tests/[1].in", "The path cannot hold [ or start with !, which Git reads as a pattern."),
+        ("!tests/1.in", "The path cannot hold [ or start with !, which Git reads as a pattern."),
     ],
 )
 def test_a_task_path_and_a_workflow_path_keep_one_rule(path: str, message: str) -> None:

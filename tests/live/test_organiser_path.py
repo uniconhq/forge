@@ -1,18 +1,17 @@
-"""The organiser's and the contestant's whole path against the real Forgejo
-and Woodpecker, over a `Setup` built on `ForgejoForge` and the test Postgres.
-A person asks for an org and the poller makes it, its service account and
-that account's sign-in at the CI included; as the org's admin they ask for a
+"""The organiser's and the contestant's whole path against the real Forgejo,
+over a `Setup` built on `ForgejoForge`, the fake CI and the test Postgres.
+A person asks for an org and the poller makes it, its service account
+included; as the org's admin they ask for a
 contest and a task and the poller makes those; they save the starter
-`task.yaml` with one change and the statement written, and it is
-published, its plan committed in the
-same commit; a bad save is a draft
-with its errors and no new tag. Once that publication's check has passed,
-the contest is published and running,
-a second person registers and is approved, the poller opens their desk and a
+request with one change and the statement written, and it is published
+once its toolchains are prepared, forge's workflow files built again with
+them; a bad save is a draft with its errors and no new tag. Once that
+publication's check has passed, the contest is published and running, a
+second person registers and is approved, the poller opens their desk and a
 place for the published task that they write, they read the contest's home
 and the task's statement, a visitor reads the same statement, a task
 published afterwards gets its place, and removing the contestant takes their
-access away and keeps the repositories. Everything made at both services is
+access away and keeps the repositories. Everything made at the forge is
 removed afterwards.
 """
 
@@ -26,15 +25,14 @@ from sqlalchemy import update
 
 from forge.db.tables import Grading
 from forge.domain.content import Edit
-from forge.domain.environment import LOCK_PATH
-from forge.domain.errors import NotFound
 from forge.domain.grading import GradingStatus
+from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, OrgId, TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.registration import Status
 from forge.domain.roles import Role, Scope
 from forge.domain.sessions import Session
-from forge.domain.yaml_models import path_text
+from forge.domain.yaml_models import load_mapping, path_text
 from forge.runtime.setup import Setup
 from forge.services import (
     access,
@@ -46,36 +44,28 @@ from forge.services import (
     orgs,
     pipelines,
     sessions,
-    task_save,
     tasks,
 )
 from forge.services.task_save import Draft, Preparing, preparing
+from forge.testing import head_request, request_text, save_task
 from tests.live.conftest import (
     LIVE,
     credential_of,
     delete_org,
     delete_user,
     make_user,
-    needs_ci,
 )
 
-pytestmark = [*LIVE, needs_ci]
+pytestmark = LIVE
 
 
 @pytest.fixture
-def org(admin: httpx.Client, ci: httpx.Client, stamp: str) -> Iterator[str]:
-    """The org's name; everything the test makes under it, at the forge and at
-    the CI, is removed afterwards.
+def org(admin: httpx.Client, stamp: str) -> Iterator[str]:
+    """The org's name; everything the test makes under it is removed
+    afterwards.
     """
     name = f"live-path-{stamp}"
     yield name
-    found = ci.get(f"/api/repos/lookup/{name}/unicon-dispatch")
-    if found.status_code == 200:
-        ci.delete(f"/api/repos/{found.json()['id']}", params={"remove": "true"})
-    found = ci.get(f"/api/orgs/lookup/{name}")
-    if found.status_code == 200 and found.json().get("id"):
-        ci.delete(f"/api/orgs/{found.json()['id']}")
-    ci.delete(f"/api/users/unicon-ci-{name}")
     delete_org(admin, name)
     delete_user(admin, f"unicon-ci-{name}")
 
@@ -121,10 +111,8 @@ async def _checked(setup: Setup, task: TaskId) -> None:
     """Each save row of `task` ended `done` with every run accepted, as its
     save pipeline would, and the publication it checks taken over. A
     publication whose plan checks at the save is not the task's until then,
-    and a contest will not open on it. The stack's CI asks the stack's own
-    platform what a run is, and this one runs beside it on its own
-    database, so the run is never started here; the browser tests check a
-    save for real."""
+    and a contest will not open on it. The CI here is the fake, so no run
+    reports; the browser tests check a save for real."""
     async with setup.unit_of_work() as ctx:
         await ctx.db.execute(
             update(Grading)
@@ -162,18 +150,17 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
         tasks.ListedTask(task, "sum", may_manage=True),
     )
 
-    starter = await files.read(live_setup, organiser, task, "task.yaml")
-    statement = await files.read(live_setup, organiser, task, "statement.md")
+    head = await live_setup.forge.content.list_files(PLATFORM, task)
+    request = load_mapping("task.yaml", await head_request(live_setup, task))
+    request["inputs"]["time_limit"] = 3
     # A contest opens only with every task's statement written (C5).
-    saved = await task_save.save(
+    saved = await save_task(
         live_setup,
         organiser,
         task,
         {
-            "task.yaml": Edit(
-                starter.content.replace(b"time_limit: 2", b"time_limit: 3"), starter.token
-            ),
-            "statement.md": Edit(b"Add two numbers.\n", statement.token),
+            "task.yaml": Edit(request_text(request), head.tokens["task.yaml"]),
+            "statement.md": Edit(b"Add two numbers.\n", head.tokens["statement.md"]),
         },
     )
 
@@ -188,30 +175,27 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
     repo = f"/api/v1/repos/{org}/spring.sum.task"
     tags = {tag["name"]: tag for tag in admin.get(f"{repo}/tags").json()}
     assert set(tags) == {"published/1"}
-    # The save commits the organiser's files, the preparation the lock, and
-    # the publication the plans, each as the organiser.
-    commits = [admin.get(f"{repo}/git/commits/{tags['published/1']['commit']['sha']}").json()]
-    for _ in range(2):
-        (parent,) = commits[-1]["parents"]
-        commits.append(admin.get(f"{repo}/git/commits/{parent['sha']}").json())
-    assert [commit["author"]["login"] for commit in commits] == [person["login"]] * 3
+    # The save commits the organiser's files and forge's built from them,
+    # the preparation forge's built again with the lock, each as the
+    # organiser, and the publication tags the latter.
+    built = [".forgejo/workflows/grade.yml", ".forgejo/workflows/save.yml"]
+    prepared_at = admin.get(f"{repo}/git/commits/{tags['published/1']['commit']['sha']}").json()
+    (parent,) = prepared_at["parents"]
+    commits = [prepared_at, admin.get(f"{repo}/git/commits/{parent['sha']}").json()]
+    assert [commit["author"]["login"] for commit in commits] == [person["login"]] * 2
     assert [sorted(entry["filename"] for entry in commit["files"]) for commit in commits] == [
-        ["plans/plan.json", "plans/runs.json"],
-        [LOCK_PATH],
-        ["statement.md", "task.yaml"],
+        built,
+        [*built, "statement.md"],
     ]
     assert commits[-1]["sha"] == saved.version
-    plan = admin.get(f"{repo}/contents/plans/plan.json").json()
-    assert plan["last_commit_sha"] == tags["published/1"]["commit"]["sha"]
 
-    current = await files.read(live_setup, organiser, task, "task.yaml")
-    broken = await files.write(
+    head = await live_setup.forge.content.list_files(PLATFORM, task)
+    request["workflow"] = "unicon/classic@v9"
+    broken = await save_task(
         live_setup,
         organiser,
         task,
-        "task.yaml",
-        current.content.replace(b"unicon/classic@v6", b"unicon/classic@v9"),
-        current.token,
+        {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])},
     )
 
     assert isinstance(broken, Draft)
@@ -221,8 +205,6 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
     assert (state.draft, state.errors) == (True, broken.errors)
     assert state.latest is not None
     assert state.latest.number == 1
-    with pytest.raises(NotFound):
-        await files.read(live_setup, organiser, task, "plans/final.json")
 
     await _checked(live_setup, task)
     settings = await files.read(live_setup, organiser, contest, "contest.yaml")

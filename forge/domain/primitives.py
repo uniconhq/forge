@@ -410,6 +410,7 @@ class PrimitiveDeclaration(Model):
     title: Line | None = None
     description: Line | None = None
     image: Image
+    command: tuple[Annotated[str, Field(min_length=1)], ...] = Field(min_length=1)
     batch: Flag = False
     network: Flag = False
     cache: Flag = False
@@ -560,6 +561,7 @@ class PrimitiveDeclaration(Model):
         payload: dict[str, object] = {
             "schema_version": self.schema_version,
             "image": self.image,
+            "command": self.command,
             "limits": form.limits,
             "limits_from": form.limits_from,
             "inputs": form.inputs,

@@ -1,13 +1,16 @@
-"""What a task's step is handed and hands back, without its door: the
-upload list a step may send, what its `outputs.json` must be, the
-pipeline left once steps with nothing to do are taken out, result version 6
-built from a fake set of outputs, a step's token, the name Forgejo keeps a
-large file under, and the fake store's links.
+"""What a task's step hands back: its artifact, read within its caps and
+only when safe, what its `outputs.json` must be, the pipeline left once steps with nothing to do are
+taken out, result version 6 built from a fake set of outputs, and the fake
+store's links.
 """
 
 import hashlib
+import io
 import json
+import stat
+import struct
 import uuid
+import zipfile
 from collections.abc import Mapping
 from datetime import timedelta
 from decimal import Decimal
@@ -16,37 +19,34 @@ from typing import Any
 import pytest
 
 from forge.adapters.objects.fake import FakeObjects
-from forge.adapters.objects.s3 import lfs_object
-from forge.domain import step_data
 from forge.domain.clock import FakeClock
 from forge.domain.contracts import violation
-from forge.domain.errors import Forbidden, InvalidCallback, NotFound, Rejected
-from forge.domain.grading import step_token
+from forge.domain.errors import Forbidden, NotFound
 from forge.domain.plan_basics import RESULT_MAX
-from forge.domain.run_plan import RunEntry, RunPlan
+from forge.domain.run_plan import PipelineStep, RunEntry, RunPlan
+from forge.domain.run_task import canonical
+from forge.domain.run_task.show_rules import run_id_of
 from forge.domain.step_data import (
-    OUTPUTS_MAX,
     UPLOADS_MAX,
     Fault,
     Faulted,
     Found,
     Item,
+    StepArtifact,
     Upload,
     all_accepted,
     chain_of,
-    is_step_name,
-    keep_of,
-    program_alone,
+    read_artifact,
     read_outputs,
-    read_uploads,
     result_of,
     results_key,
-    runs_file,
+    score_of,
     step_order,
     unreported,
+    with_score,
     without,
+    zip_cap,
 )
-from forge.port.objects import Stored
 from tests.test_run_plan import planned
 from tests.test_run_task import (
     ISLANDS,
@@ -67,7 +67,7 @@ def _planned(task: str, paths: frozenset[str], **kw: Any) -> RunPlan:
         "unicon/exec@v4": mirrored("exec"),
     }
     _, files = deployed("unicon/classic@v6")
-    found = planned(primitives, task, files["workflow.yaml"].decode(), files, paths, **kw)
+    found = planned(primitives, task, files["request.yaml"].decode(), files, paths, **kw)
     assert found.plan is not None, found.problems
     return found.plan
 
@@ -82,86 +82,116 @@ def mean() -> RunPlan:
     return _planned(MEAN, MEAN_PATHS, manifests={"programs/mean/program.yaml": MEAN_MANIFEST})
 
 
-def _listed(*entries: tuple[str, int]) -> bytes:
-    files = [{"path": path, "sha256": SHA, "size": size} for path, size in entries]
-    return json.dumps({"files": files}).encode()
+def _zipped(*entries: tuple[str, bytes], method: int = zipfile.ZIP_DEFLATED) -> bytes:
+    found = io.BytesIO()
+    with zipfile.ZipFile(found, "w", method) as archive:
+        for name, content in entries:
+            archive.writestr(name, content)
+    return found.getvalue()
 
 
-# Uploads
+def _link(name: str) -> bytes:
+    found = io.BytesIO()
+    with zipfile.ZipFile(found, "w") as archive:
+        entry = zipfile.ZipInfo(name)
+        entry.external_attr = (stat.S_IFLNK | 0o777) << 16
+        archive.writestr(entry, "/etc/passwd")
+    return found.getvalue()
 
 
-def test_a_step_lists_outputs_json_and_files_under_out() -> None:
-    found = read_uploads(_listed(("outputs.json", 10), ("out/r1/output", 3)), item_mb=1, items=1)
+def _lying(content: bytes) -> bytes:
+    """A stored zip of `out/x` whose central directory says it is a byte
+    shorter than it is."""
+    found = bytearray(_zipped(("out/x", content), method=zipfile.ZIP_STORED))
+    at = found.index(b"PK\x01\x02") + 24
+    found[at : at + 4] = struct.pack("<I", len(content) - 1)
+    return bytes(found)
 
-    assert found == {"outputs.json": Upload(SHA, 10), "out/r1/output": Upload(SHA, 3)}
+
+def _read(content: bytes, *, item_mb: int = 1, items: int = 1) -> StepArtifact:
+    return read_artifact(io.BytesIO(content), item_mb=item_mb, items=items, ceiling=CEILING)
+
+
+OUTPUTS = ("outputs.json", b'{"schema_version": 6, "outputs": {"outcome": "accepted"}}')
+MB = 1024 * 1024
+CEILING = 2048 * MB
+
+
+# Artifacts
+
+
+def test_an_artifact_gives_its_outputs_and_files_under_out() -> None:
+    found = _read(_zipped(OUTPUTS, ("out/r1/output", b"3\n")))
+
+    assert found.outputs == {"schema_version": 6, "outputs": {"outcome": "accepted"}}
+    assert found.files == {"out/r1/output": Upload(hashlib.sha256(b"3\n").hexdigest(), 2)}
+    with found.open("out/r1/output") as opened:
+        assert opened.read() == b"3\n"
     assert results_key(GRADING, "solution", "out/r1/output") == (
         f"results/{GRADING}/steps/solution/out/r1/output"
     )
 
 
+def test_a_step_left_with_no_run_uploads_skipped_alone() -> None:
+    assert _read(_zipped(("skipped", b""))).skipped
+    with pytest.raises(Fault):
+        _read(_zipped(("skipped", b""), OUTPUTS))
+
+
 @pytest.mark.parametrize(
-    ("body", "item_mb", "items"),
+    "content",
     [
-        (b"not json", 1, 1),
-        (b'{"files": {}}', 1, 1),
-        (b'{"files": [], "more": 1}', 1, 1),
-        (_listed(("out/x", 1)), 1, 1),
-        (_listed(("outputs.json", 1), ("outputs.json", 1)), 1, 1),
-        (_listed(("outputs.json", OUTPUTS_MAX + 1)), 1, 1),
-        (_listed(("outputs.json", 1), ("out/x", 1024 * 1024 + 1)), 1, 1),
-        (_listed(("outputs.json", 1), ("out/x", 1024 * 1024), ("out/y", 1024 * 1024)), 1, 1),
-        (_listed(("outputs.json", 1), ("out/x", -1)), 1, 1),
-        (_listed(("outputs.json", 1), *[(f"out/{n}", 0) for n in range(UPLOADS_MAX)]), 1, 1),
-        (_listed(("outputs.json", 1), ("out/" + "x" * 1024, 0)), 1, 1),
-        (_listed(("outputs.json", 1), ("out/" + "\u00e9" * 511, 0)), 1, 1),
-        (_listed(("outputs.json", 1), ("out/\ud800", 0)), 1, 1),
-        (
-            json.dumps(
-                {"files": [{"path": "outputs.json", "sha256": "A" * 64, "size": 1}]}
-            ).encode(),
-            1,
-            1,
+        pytest.param(b"not a zip", id="not_a_zip"),
+        pytest.param(_zipped(("out/x", b"1")), id="no_outputs"),
+        pytest.param(_zipped(("outputs.json", b"{not json")), id="outputs_not_json"),
+        pytest.param(_zipped(OUTPUTS, ("in/x", b"1")), id="outside_out"),
+        pytest.param(_zipped(OUTPUTS, ("out/../outputs.json", b"1")), id="dot_dot"),
+        pytest.param(_zipped(OUTPUTS, ("out/./x", b"1")), id="dot"),
+        pytest.param(_zipped(OUTPUTS, ("out//x", b"1")), id="empty_segment"),
+        pytest.param(_zipped(OUTPUTS, ("/out/x", b"1")), id="absolute"),
+        pytest.param(_zipped(OUTPUTS, ("out\\x", b"1")), id="backslash"),
+        pytest.param(_zipped(OUTPUTS, ("out/a\nb", b"1")), id="control"),
+        pytest.param(_zipped(OUTPUTS, ("out/" + "x" * 1024, b"1")), id="long_path"),
+        pytest.param(_zipped(OUTPUTS, ("out/x", b"1"), ("out/X", b"2")), id="alike_but_case"),
+        pytest.param(_zipped(OUTPUTS, ("out/x", b"1" * (MB + 1))), id="file_over_cap"),
+        pytest.param(_zipped(OUTPUTS, ("out/x", b"1" * MB), ("out/y", b"1")), id="files_over_cap"),
+        pytest.param(_zipped(OUTPUTS, ("out/x", b"1"), method=zipfile.ZIP_BZIP2), id="bzip2"),
+        pytest.param(
+            _zipped(OUTPUTS, *[(f"out/{n}", b"") for n in range(UPLOADS_MAX + 2)]), id="too_many"
         ),
-        (
-            json.dumps({"files": [{"path": "outputs.json", "sha256": SHA, "size": True}]}).encode(),
-            1,
-            1,
-        ),
+        pytest.param(_link("out/x"), id="link"),
+        pytest.param(_lying(b"1234"), id="lying_size"),
     ],
 )
-def test_an_upload_list_out_of_bounds_is_refused(body: bytes, item_mb: int, items: int) -> None:
-    with pytest.raises(InvalidCallback):
-        read_uploads(body, item_mb=item_mb, items=items)
-
-
-def test_a_step_name_is_a_step_id_alone_or_with_a_run() -> None:
-    assert all(is_step_name(name) for name in ("compile", "solution.r1", "report", "a-b_c.R_2-x"))
-    assert not any(
-        is_step_name(name)
-        for name in (
-            "",
-            "Compile",
-            "-x",
-            "a\x00b",
-            "../x",
-            "a.b.c",
-            "a/b",
-            "x" * 41,
-            "a.r\n",
-        )
-    )
+def test_an_artifact_out_of_bounds_or_not_safe_is_the_steps_fault(content: bytes) -> None:
+    with pytest.raises(Fault):
+        _read(content)
 
 
 def test_a_batch_may_write_what_each_of_its_items_may() -> None:
-    body = _listed(("outputs.json", 1), ("out/x", 1024 * 1024), ("out/y", 1024 * 1024))
+    content = _zipped(OUTPUTS, ("out/x", b"1" * MB), ("out/y", b"1" * MB))
 
-    assert len(read_uploads(body, item_mb=1, items=2)) == 3
+    assert len(_read(content, items=2).files) == 2
+    assert zip_cap(1, 2, CEILING) > 2 * MB
+
+
+def test_an_artifact_is_never_past_the_deployments_ceiling_however_many_items() -> None:
+    """64 MB for each of 1,000 runs passes every cap per item, but not the
+    ceiling, zipped or unpacked; with none, only the caps per item hold."""
+    assert zip_cap(64, 1000, CEILING) == CEILING
+    assert zip_cap(64, 1000, None) > CEILING
+    entry = zipfile.ZipInfo("out/x")
+    entry.file_size = CEILING + 1
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(zipfile.ZipFile, "infolist", lambda self: [entry])
+        with pytest.raises(Fault, match="over what the step may write"):
+            _read(_zipped(OUTPUTS), item_mb=64, items=1000)
 
 
 # outputs.json
 
 
-def _batch(*runs: str, **outputs: Any) -> bytes:
+def _batch(*runs: str, **outputs: Any) -> dict[str, Any]:
     entries = [
         {
             "run": run,
@@ -169,64 +199,62 @@ def _batch(*runs: str, **outputs: Any) -> bytes:
         }
         for run in runs
     ]
-    return json.dumps({"schema_version": 6, "batch": entries}).encode()
+    return {"schema_version": 6, "batch": entries}
 
 
-def test_a_batch_answers_its_runs_in_order(islands: RunPlan) -> None:
+def test_a_batch_answers_some_of_its_runs(islands: RunPlan) -> None:
     uploads = {"out/r1": Upload(SHA, 1), "out/r2": Upload(SHA, 2)}
-    content = json.dumps(
-        {
-            "schema_version": 6,
-            "batch": [
-                {
-                    "run": run,
-                    "outputs": {
-                        "outcome": "accepted",
-                        "output": {"file": f"out/{run}"},
-                        "memory_kb": 1,
-                        "time_ms": 1,
-                        "log": "",
-                    },
-                }
-                for run in ("r1", "r2")
-            ],
-        }
-    ).encode()
+    document = {
+        "schema_version": 6,
+        "batch": [
+            {
+                "run": run,
+                "outputs": {
+                    "outcome": "accepted",
+                    "output": {"file": f"out/{run}"},
+                    "memory_kb": 1,
+                    "time_ms": 1,
+                    "log": "",
+                },
+            }
+            for run in ("r2", "r1")
+        ],
+    }
 
-    found = read_outputs(content, islands.steps["solution"], ["r1", "r2"], True, uploads)
+    found = read_outputs(document, islands.steps["solution"], ["r1", "r2", "r3"], uploads)
 
     assert [(item.run, item.files) for item in found] == [
-        ("r1", {"out/r1": Upload(SHA, 1)}),
         ("r2", {"out/r2": Upload(SHA, 2)}),
+        ("r1", {"out/r1": Upload(SHA, 1)}),
     ]
 
 
 @pytest.mark.parametrize(
-    ("content", "fault"),
+    ("document", "fault"),
     [
-        (b"{", "not JSON"),
-        (b'{"schema_version": 5, "outputs": {"outcome": "accepted"}}', "6 was expected"),
-        (b'{"schema_version": 6, "error": "No isolate."}', "The step failed: No isolate."),
-        (b'{"schema_version": 6, "verdict": "accepted"}', "contract"),
-        (_batch("r2", "r1", outcome="wrong_answer"), "in their order"),
-        (_batch("r1", outcome="wrong_answer"), "in their order"),
+        ("not an object", "contract"),
+        ({"schema_version": 5, "outputs": {"outcome": "accepted"}}, "contract"),
+        ({"schema_version": 6, "error": "No isolate."}, "The step failed: No isolate."),
+        ({"schema_version": 6, "verdict": "accepted"}, "contract"),
+        (_batch("r1", "r1", outcome="wrong_answer"), "one twice"),
+        (_batch("r3", outcome="wrong_answer"), "does not do"),
         (_batch("r1", "r2", outcome="great"), "no outcome"),
         (_batch("r1", "r2", outcome="accepted"), "leave out output"),
         (_batch("r1", "r2", output={"file": "out/missing"}), "did not upload"),
         (_batch("r1", "r2", output={"file": "in/x"}), "not a file"),
         (_batch("r1", "r2", outcome="wrong_answer", score=1), "declares no output score"),
         (_batch("r1", "r2", outcome="wrong_answer", memory_kb="a lot"), "not a number"),
-        (b'{"schema_version": 6, "outputs": {"outcome": "accepted"}}', "in their order"),
+        ({"schema_version": 6, "outputs": {"outcome": "accepted"}}, "no batch"),
         (_batch("r1", "r2", outcome="wrong_answer", message="a \x00 byte"), "NUL"),
-        (b'{"schema_version": 6, "outputs": {"outcome\\u0000": "accepted"}}', "NUL"),
-        (b'{"schema_version": 6, "error": "a \\u0000 byte"}', "NUL"),
+        ({"schema_version": 6, "outputs": {"outcome\x00": "accepted"}}, "NUL"),
+        ({"schema_version": 6, "error": "a \x00 byte"}, "NUL"),
     ],
 )
 def test_an_outputs_json_that_is_not_the_steps_outputs_is_a_fault(
-    islands: RunPlan, content: bytes, fault: str
+    islands: RunPlan, document: object, fault: str
 ) -> None:
     with pytest.raises(Fault, match=fault):
-        read_outputs(content, islands.steps["solution"], ["r1", "r2"], True, {})
+        read_outputs(document, islands.steps["solution"], ["r1", "r2"], {})
 
 
 def test_a_file_an_output_names_must_be_one_a_job_can_place(islands: RunPlan) -> None:
@@ -236,8 +264,8 @@ def test_a_file_an_output_names_must_be_one_a_job_can_place(islands: RunPlan) ->
     }
 
     def read(**outputs: Any) -> list[Any]:
-        content = _batch("r1", outcome="wrong_answer", **outputs)
-        return read_outputs(content, islands.steps["solution"], ["r1"], True, uploads)
+        document = _batch("r1", outcome="wrong_answer", **outputs)
+        return read_outputs(document, islands.steps["solution"], ["r1"], uploads)
 
     with pytest.raises(Fault, match="'out/my file', which a job cannot place"):
         read(output={"file": "out/my file"})
@@ -262,28 +290,6 @@ def test_a_step_with_nothing_to_do_is_left_out_and_the_rest_keep_their_order(
     assert without(early, ["solution", "compare"]) == ()
 
 
-def test_only_a_boxed_step_a_later_step_reads_keeps_its_outputs(islands: RunPlan) -> None:
-    """#623: solution, boxed and read by compare, keeps under its
-    Woodpecker name; compare, read by nothing after it, keeps nothing; and
-    a step that is not boxed, which cannot write the workspace, keeps
-    nothing however it is read."""
-    solution, compare = islands.pipeline("grading")
-    linked = islands.model_copy(
-        update={
-            "steps": islands.steps
-            | {
-                "solution": islands.steps["solution"].model_copy(
-                    update={"primitive": "acme/link@v1"}
-                )
-            }
-        }
-    )
-
-    assert keep_of(islands, "grading", solution) == f".unicon/{islands.woodpecker_name('solution')}"
-    assert keep_of(islands, "grading", compare) is None
-    assert keep_of(linked, "grading", solution) is None
-
-
 # Result version 6
 
 
@@ -291,7 +297,11 @@ def _found(outcome: str = "accepted", **outputs: Any) -> Found:
     return Found(str(uuid.uuid4()), {"outcome": outcome, **outputs})
 
 
-EVERY = ("r1", "r2", "r3", "r4")
+def _id(test: str) -> str:
+    return run_id_of(canonical({"input": f"{test}.in", "answer": f"{test}.ans"}))
+
+
+EVERY = R1, R2, R3, R4 = tuple(map(_id, ["samples/1", "samples/2", "tests/3", "tests/4"]))
 
 
 def _graded(
@@ -299,12 +309,13 @@ def _graded(
 ) -> dict[Item, Found | Faulted]:
     """Every run of islands but `skip` graded, each accepted, the samples
     scoring 1 in 12 ms and the tests 0 in 20 ms, but what `changes` gives,
-    as `<step>_<run>`: none takes the item out."""
+    as `<step>_<run>`, the run by its place as r1 to r4: none takes the
+    item out."""
     found: dict[Item, Found | Faulted | None] = {("build-compare", None): _found(log="")}
     for run in EVERY:
         if run in skip:
             continue
-        sample = run in ("r1", "r2")
+        sample = run in (R1, R2)
         found[("solution", run)] = _found(
             memory_kb=1500, time_ms=12 if sample else 20, output={"file": "out/o"}, log="built"
         )
@@ -318,7 +329,7 @@ def _graded(
         )
     for name, value in changes.items():
         step, _, run = name.partition("_")
-        found[(step, run or None)] = value
+        found[(step, EVERY[int(run[1:]) - 1] if run else None)] = value
     return {item: value for item, value in found.items() if value is not None}
 
 
@@ -329,14 +340,14 @@ def test_a_result_gives_each_run_its_verdict_and_reports(islands: RunPlan) -> No
 
     assert violation(result, "result", "result_v6") is None
     assert [(run["id"], run["verdict"], run["passed"]) for run in result["runs"]] == [
-        ("r1", "accepted", 1),
-        ("r2", "wrong_answer", 0),
-        ("r3", "accepted", 1),
-        ("r4", "accepted", 1),
+        (R1, "accepted", 1),
+        (R2, "wrong_answer", 0),
+        (R3, "accepted", 1),
+        (R4, "accepted", 1),
     ]
     assert result["runs"][0]["reports"] == {"memory_kb": 1500, "score": 1, "time_ms": 12}
     assert result["runs"][1]["reports"] == {"memory_kb": 1500, "time_ms": 12}
-    log = found[("solution", "r1")]
+    log = found[("solution", R1)]
     assert isinstance(log, Found)
     assert result["once"]["texts"] == {"log": {"output": log.id, "name": "log"}}
     # Each batch step that compiles, the checker too, gives its outcome once.
@@ -346,15 +357,15 @@ def test_a_result_gives_each_run_its_verdict_and_reports(islands: RunPlan) -> No
 
 
 def test_a_skipped_run_and_a_fault_are_verdicts(islands: RunPlan) -> None:
-    found = _graded(("r1",), solution_r2=Faulted("The step solution faulted: no JSON."))
+    found = _graded((R1,), solution_r2=Faulted("The step solution faulted: no JSON."))
 
-    result = result_of(islands, "grading", frozenset({"r1"}), found)
+    result = result_of(islands, "grading", frozenset({R1}), found)
 
     assert [(run["id"], run["verdict"]) for run in result["runs"]] == [
-        ("r1", "skipped"),
-        ("r2", "system_error"),
-        ("r3", "accepted"),
-        ("r4", "accepted"),
+        (R1, "skipped"),
+        (R2, "system_error"),
+        (R3, "accepted"),
+        (R4, "accepted"),
     ]
     assert result["error"] == "The step solution faulted: no JSON."
     assert violation(result, "result", "result_v6") is None
@@ -365,11 +376,11 @@ def test_a_step_that_gave_nothing_is_a_system_error_but_a_stop_before_it_is_not(
 ) -> None:
     missing = result_of(islands, "grading", frozenset(), _graded(compare_r1=None))
     stopped = _graded(
-        **{f"solution_{run}": _found("compile_error", log="error") for run in EVERY},
-        **{f"compare_{run}": None for run in EVERY},
+        **{f"solution_r{n}": _found("compile_error", log="error") for n in range(1, 5)},
+        **{f"compare_r{n}": None for n in range(1, 5)},
     )
 
-    assert missing["error"] == "The step compare gave nothing for the run r1."
+    assert missing["error"] == f"The step compare gave nothing for the run {R1}."
     result = result_of(islands, "grading", frozenset(), stopped)
     assert [run["verdict"] for run in result["runs"]] == ["compile_error"] * 4
     assert result["error"] is None
@@ -383,7 +394,7 @@ def test_staff_texts_are_kept_once_per_item_this_pipeline_did(islands: RunPlan) 
     [staff] = result["staff"]
     assert (staff["step"], staff["run"], staff["staff_message"]["name"]) == (
         "compare",
-        "r1",
+        R1,
         "staff_message",
     )
     assert result_of(islands, "save", frozenset(), found)["staff"] == []
@@ -399,10 +410,13 @@ def test_a_compile_error_from_a_batch_step_is_every_runs_verdict_and_told_once(
     never in a run's own texts."""
     first = _found("compile_error", log="error: expected ';'")
     found = _graded(
-        **{f"solution_{run}": _found("compile_error", log="error: expected ';'") for run in EVERY},
-        **{f"compare_{run}": None for run in EVERY},
+        **{
+            f"solution_r{n}": _found("compile_error", log="error: expected ';'")
+            for n in range(1, 5)
+        },
+        **{f"compare_r{n}": None for n in range(1, 5)},
     )
-    found[("solution", "r1")] = first
+    found[("solution", R1)] = first
 
     result = result_of(islands, "grading", frozenset(), found)
 
@@ -436,15 +450,21 @@ def test_a_64_kb_text_on_a_thousand_runs_stays_under_the_cap(islands: RunPlan) -
     runs = tuple(
         RunEntry(id=f"r{n}", key={"input": f"tests/{n}.in"}, early=True) for n in range(1000)
     )
-    steps = {
-        name: step.model_copy(
-            update={"items": {run.id: next(iter((step.items or {}).values())) for run in runs}}
+    first: dict[str, PipelineStep] = {}
+    for held in islands.pipeline("grading"):
+        first.setdefault(held.step, held)
+    grading = tuple(
+        held.model_copy(
+            update={
+                "name": step,
+                "runs": None if held.runs is None else tuple(run.id for run in runs),
+            }
         )
-        if not step.once
-        else step
-        for name, step in islands.steps.items()
-    }
-    plan = islands.model_copy(update={"runs": runs, "steps": steps})
+        for step, held in first.items()
+    )
+    plan = islands.model_copy(
+        update={"runs": runs, "pipelines": {**islands.pipelines, "grading": grading}}
+    )
     text = "x" * 64 * 1024
     found: dict[Item, Found | Faulted] = {("build-compare", None): _found(log="")}
     for run in runs:
@@ -457,48 +477,17 @@ def test_a_64_kb_text_on_a_thousand_runs_stays_under_the_cap(islands: RunPlan) -
     assert result["runs"][999]["message"]["name"] == "message"
 
 
-# The token, the large-file store and the fake store
+# The fake store
 
 
-def test_a_steps_token_names_its_grading_attempt_and_step() -> None:
-    key = b"\x01" * 32
-    token = step_token(key, GRADING, 1, "compare")
-
-    assert token == step_token(key, GRADING, 1, "compare")
-    assert "=" not in token and len(token) == 43
-    others = {
-        step_token(key, uuid.uuid4(), 1, "compare"),
-        step_token(key, GRADING, 2, "compare"),
-        step_token(key, GRADING, 1, "solution"),
-        step_token(b"\x02" * 32, GRADING, 1, "compare"),
-    }
-    assert token not in others and len(others) == 4
-
-
-def test_a_large_file_is_named_as_forgejo_names_it() -> None:
-    digest = hashlib.sha256(b"3\n").hexdigest()
-
-    assert lfs_object(digest) == f"lfs/{digest[:2]}/{digest[2:4]}/{digest[4:]}"
-    for wrong in ("../" + digest[3:], digest.upper(), digest[:-1], digest + "/x"):
-        with pytest.raises(ValueError):
-            lfs_object(wrong)
-
-
-def test_the_fake_stores_links_allow_one_method_on_one_object_for_a_while() -> None:
+async def test_the_fake_stores_links_allow_reading_one_object_for_a_while() -> None:
     clock = FakeClock()
     store = FakeObjects(clock)
-    put = store.put_url("results/a", expires_in=timedelta(minutes=15))
-    store.put(put, b"a")
+    await store.write("results/a", io.BytesIO(b"a"))
     store.objects["results/b"] = b"b"
     get = store.get_url("results/a", expires_in=timedelta(minutes=15))
-    digest = hashlib.sha256(b"large").hexdigest()
-    store.lfs[digest] = b"large"
-    large = store.lfs_get_url(digest, expires_in=timedelta(minutes=15))
 
-    assert store.get(get) == b"a" and store.get(large) == b"large"
-    assert "/forgejo-lfs/lfs/" in large
-    with pytest.raises(Forbidden):
-        store.get(put)
+    assert store.get(get) == b"a"
     with pytest.raises(Forbidden):
         store.put(get, b"replaced")
     with pytest.raises(Forbidden):
@@ -508,22 +497,6 @@ def test_the_fake_stores_links_allow_one_method_on_one_object_for_a_while() -> N
     clock.advance(timedelta(minutes=15, seconds=1))
     with pytest.raises(Forbidden):
         store.get(get)
-
-
-async def test_the_fake_stores_put_signed_for_a_checksum_writes_only_those_bytes() -> None:
-    store = FakeObjects(FakeClock())
-    digest = hashlib.sha256(b"a").hexdigest()
-    put = store.put_url("results/a", expires_in=timedelta(minutes=15), sha256=digest)
-
-    with pytest.raises(Rejected):
-        store.put(put, b"b")
-    with pytest.raises(NotFound):
-        await store.head("results/a")
-    store.put(put, b"a")
-    store.put(put, b"a")
-    assert await store.head("results/a") == Stored(1, digest)
-    store.put(store.put_url("results/a", expires_in=timedelta(minutes=15)), b"bb")
-    assert await store.head("results/a") == Stored(2, None)
 
 
 def _with_mean(
@@ -545,19 +518,22 @@ def _with_mean(
     return found
 
 
-def test_a_values_program_is_no_step_of_a_runs_and_its_number_goes_in_values(
+def test_a_values_program_runs_in_the_score_run_and_its_number_goes_in_values(
     mean: RunPlan,
 ) -> None:
     order = step_order(mean, "grading")
 
-    assert "exec-mean" in order and "build-mean" not in order
-    assert chain_of(mean, order, "r3") == [
-        ("solution", "r3"),
-        ("compare", "r3"),
+    assert "exec-mean" not in order and "build-mean" not in order
+    assert step_order(mean, "score") == ("exec-mean",)
+    assert chain_of(mean, order, mean.held_runs(), R3) == [
+        ("solution", R3),
+        ("compare", R3),
     ]
     result = result_of(mean, "grading", frozenset(), _with_mean())
+    assert "values" not in result
+    score = score_of(mean, _with_mean())
+    assert (score["values"], score["error"]) == ({"mean": Decimal("0.5")}, None)
     assert violation(result, "result", "result_v6") is None
-    assert result["values"] == {"mean": Decimal("0.5")}
     assert [run["id"] for run in result["runs"]] == list(EVERY)
     assert result["error"] is None
 
@@ -571,59 +547,13 @@ def test_a_values_program_is_no_step_of_a_runs_and_its_number_goes_in_values(
         (_found(memory_kb=1, time_ms=3), "The step exec-mean gave nothing."),
     ],
 )
-def test_a_program_that_faulted_or_gave_no_number_is_the_gradings_error_not_a_verdict(
+def test_a_program_that_faulted_or_gave_no_number_is_the_score_runs_error(
     mean: RunPlan, program: Found | Faulted | None, error: str
 ) -> None:
-    result = result_of(mean, "grading", frozenset(), _with_mean({("exec-mean", None): program}))
+    score = score_of(mean, _with_mean({("exec-mean", None): program}))
 
-    assert "values" not in result
-    assert result["error"] == error
-    assert {run["verdict"] for run in result["runs"]} == {"accepted"}
-
-
-def test_the_runs_file_holds_each_runs_id_key_verdict_passed_and_numbers_alone(
-    mean: RunPlan,
-) -> None:
-    found = _with_mean({("compare", "r2"): _found("wrong_answer", message="No.", log="")})
-    present = {item: got for item, got in found.items() if isinstance(got, Found)}
-
-    written = runs_file(mean, "grading", ["r1", "r2", "r3", "r4"], frozenset({"r4"}), present)
-
-    assert written is not None
-    assert json.loads(written) == {
-        "runs": [
-            {
-                "id": "r1",
-                "key": {"answer": "samples/1.ans", "input": "samples/1.in"},
-                "passed": 1,
-                "reports": {"memory_kb": 1500, "score": 1, "time_ms": 12},
-                "verdict": "accepted",
-            },
-            {
-                "id": "r2",
-                "key": {"answer": "samples/2.ans", "input": "samples/2.in"},
-                "passed": 0,
-                "reports": {"memory_kb": 1500, "time_ms": 12},
-                "verdict": "wrong_answer",
-            },
-            {
-                "id": "r3",
-                "key": {"answer": "tests/3.ans", "input": "tests/3.in"},
-                "passed": 1,
-                "reports": {"memory_kb": 1500, "score": 0, "time_ms": 20},
-                "verdict": "accepted",
-            },
-            {
-                "id": "r4",
-                "key": {"answer": "tests/4.ans", "input": "tests/4.in"},
-                "passed": 0,
-                "reports": {},
-                "verdict": "skipped",
-            },
-        ]
-    }
-    without_r3 = {item: got for item, got in present.items() if item != ("compare", "r3")}
-    assert runs_file(mean, "grading", ["r3"], frozenset(), without_r3) is None
+    assert score["values"] == {}
+    assert score["error"] == error
 
 
 def test_a_save_check_needs_every_step_done_once_accepted() -> None:
@@ -635,32 +565,22 @@ def test_a_save_check_needs_every_step_done_once_accepted() -> None:
     assert not all_accepted(None)
 
 
-def test_a_number_too_long_for_the_runs_file_is_missing_to_the_program(
-    mean: RunPlan, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    huge = Decimal("1" * 200)
-    found = _with_mean({("compare", "r1"): _found(memory_kb=1, time_ms=1, score=huge, log="")})
-    present = {item: got for item, got in found.items() if isinstance(got, Found)}
-
-    written = runs_file(mean, "grading", ["r1", "r2"], frozenset(), present)
-
-    assert written is not None
-    first, second = json.loads(written)["runs"]
-    # The entrant's huge number is left out; the run's other reports stay.
-    assert first["reports"] == {"memory_kb": 1500, "time_ms": 12}
-    assert second["reports"] == {"memory_kb": 1500, "score": 1, "time_ms": 12}
-    monkeypatch.setattr(step_data, "MOST_RUN_ENTRY", 120)
-    cut = runs_file(mean, "grading", ["r1", "r2"], frozenset(), present)
-    assert cut is not None
-    assert [run["reports"] for run in json.loads(cut)["runs"]] == [{}, {}]
-    assert [run["verdict"] for run in json.loads(cut)["runs"]] == ["accepted", "accepted"]
-
-
-def test_a_fault_of_a_values_program_alone_is_told_apart_from_a_runs() -> None:
+def test_a_value_its_program_gave_no_number_waits() -> None:
     accepted = {"runs": [{"verdict": "accepted"}, {"verdict": "wrong_answer"}], "error": "x"}
 
-    assert program_alone(accepted)
-    assert not program_alone({"runs": [{"verdict": "system_error"}], "error": "x"})
     assert unreported({**accepted, "values": {"a": 1}}, ["a", "b"]) == {"b"}
-    assert unreported({"runs": [], "error": None}, ["a"]) == frozenset()
-    assert unreported(None, ["a"]) == frozenset()
+    assert unreported({"runs": [], "error": None}, ["a"]) == {"a"}
+    assert unreported(None, ["a"]) == {"a"}
+
+
+def test_a_checks_entry_takes_its_score_runs_numbers_and_staff_lines() -> None:
+    graded = {"step": "solution", "run": "r1", "log": {}}
+    program = {"step": "exec-mean", "run": None}
+    entry = {"staff": [graded], "error": None}
+    score = {"values": {"mean": 1}, "staff": [program], "error": None}
+
+    assert with_score(entry, score, "faulted") == {
+        "staff": [graded, program],
+        "values": {"mean": 1},
+        "error": "faulted",
+    }

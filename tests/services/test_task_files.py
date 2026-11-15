@@ -14,13 +14,20 @@ from typing import Any
 import pytest
 
 from forge.domain.content import Edit, EntryKind, Uploaded, UploadInfo
-from forge.domain.errors import Forbidden, InvalidInputs, UploadLimit, UploadNotReady
-from forge.domain.ids import TaskId
+from forge.domain.errors import (
+    Forbidden,
+    InvalidInputs,
+    InvalidPath,
+    UploadLimit,
+    UploadNotReady,
+)
+from forge.domain.ids import ContestId, TaskId
 from forge.domain.roles import Role, Scope
 from forge.domain.uploads import EMPTY_FILE, UploadStatus, pointer_text
 from forge.port.uploads import TaskPlace
 from forge.runtime.setup import Setup
-from forge.services import files, roles, task_save, uploads
+from forge.services import files, part_uploads, roles, task_save, uploads
+from forge.testing import save_task
 from tests.services.conftest import Acme, Entered, organiser, signed_in
 
 DATA = b"a dataset, pretend it is large\n" * 32
@@ -247,13 +254,34 @@ async def test_a_file_of_rules_about_files_is_refused_wherever_it_is_typed(
             await files.write(setup, acme.ada, entered.task, path, b"* filter=lfs\n", None)
 
 
+@pytest.mark.parametrize("folder", [".forgejo", ".gitea", ".github"])
+async def test_a_file_where_the_ci_reads_workflows_is_refused_however_it_is_named(
+    setup: Setup, acme: Acme, entered: Entered, folder: str
+) -> None:
+    path = f"{folder}/workflows/run.yml"
+    written = b"on: push\n"
+    with pytest.raises(InvalidPath):
+        await save_task(setup, acme.ada, entered.task, {path: Edit(written, None)})
+    with pytest.raises(InvalidPath):
+        await files.write(setup, acme.ada, entered.task, path, written, None)
+    with pytest.raises(InvalidPath):
+        await files.write(setup, acme.ada, ContestId("acme/spring"), path, written, None)
+    with pytest.raises(InvalidPath):
+        await _slot(setup, acme, entered.task, path)
+    with pytest.raises(InvalidPath):
+        await part_uploads.start_task(
+            setup, acme.ada, entered.task, path=path, digest=_digest(DATA), size=len(DATA)
+        )
+    assert acme.fake.calls_to("save_files") == acme.fake.calls_to("write_file") == []
+
+
 async def test_typed_content_that_would_read_as_a_pointer_is_refused(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:
     forged = pointer_text("a" * 64, 4096)
 
     with pytest.raises(InvalidInputs):
-        await task_save.save(setup, acme.ada, entered.task, {"data/forged.bin": Edit(forged, None)})
+        await save_task(setup, acme.ada, entered.task, {"data/forged.bin": Edit(forged, None)})
 
 
 async def test_a_pointer_to_an_object_the_task_holds_may_be_written_back(
@@ -290,7 +318,7 @@ async def test_an_edit_naming_an_upload_that_is_not_the_savers_is_refused(
     import uuid as _uuid
 
     with pytest.raises(InvalidInputs):
-        await task_save.save(
+        await save_task(
             setup,
             acme.ada,
             entered.task,

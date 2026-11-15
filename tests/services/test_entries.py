@@ -49,8 +49,8 @@ from tests.services.test_pipelines import (
     _values,
 )
 from tests.services.test_regrades import _held
+from tests.services.test_run_read import CODE, _built, _report, _save, _step
 from tests.services.test_run_task_saves import TASKS
-from tests.services.test_steps import CODE, _built, _report, _save, _step
 
 REVIEWED = (
     TASKS["islands"][0]
@@ -336,7 +336,8 @@ async def test_the_shared_scoring_works_out_what_reads_a_mark_for_every_reader(
         settings = await entrant_view.contest(ctx, contest_id_of(task_scope(islands.task)))
         current = await entrant_view.task(ctx, islands.task, settings)
         assert current is not None
-        scored = await scores.run_scored(ctx, current, settings, Extension(), row)
+        own = (await scores.score_rows(ctx, [row])).get(row.id, [])
+        scored = await scores.run_scored(ctx, current, settings, Extension(), row, own)
 
     assert scored.whole.outcomes["review"].number == 6
     assert scored.early().outcomes["reviewed"].number == 7

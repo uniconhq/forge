@@ -15,15 +15,14 @@ from forge.domain.errors import (
     InvalidName,
     NotFound,
     SessionExpired,
-    SharedWorkflowOwner,
     SoleAdmin,
     Unavailable,
+    WorkflowOwner,
 )
 from forge.domain.identity import AsUser
 from forge.domain.ids import OrgId
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.sessions import Session
-from forge.domain.workflows import Visibility
 from forge.log import JsonFormatter
 from forge.runtime.context import Context
 from forge.runtime.setup import Setup
@@ -91,16 +90,18 @@ async def test_an_admin_inherited_from_the_org_keeps_the_scope_covered(
     assert await fake.orgs.holders_of(Scope("acme", "spring"), Role.ADMIN) == ()
 
 
-async def test_a_delete_that_would_orphan_a_shared_workflow_is_refused(
+async def test_a_delete_while_owning_any_workflow_is_refused_naming_them(
     ctx: Context, fake: FakeForge
 ) -> None:
     ada = AsUser(7, fake.mint(7))
-    await fake.workflows.create_workflow(ada, "ada", "classic", {}, Visibility.PUBLIC)
+    await fake.workflows.create_workflow(ada, "ada", "classic", {})
+    await fake.workflows.create_workflow(ada, "ada", "draft", {})
     session = await _signed_in(ctx, fake)
 
-    with pytest.raises(SharedWorkflowOwner) as refused:
+    with pytest.raises(WorkflowOwner) as refused:
         await account.delete(ctx, session)
-    assert refused.value.extra["workflows"] == ["ada/classic"]
+    assert refused.value.extra["workflows"] == ["ada/classic", "ada/draft"]
+    assert 7 in fake.users
 
 
 async def test_a_delete_removes_roles_first_then_the_account(ctx: Context, fake: FakeForge) -> None:

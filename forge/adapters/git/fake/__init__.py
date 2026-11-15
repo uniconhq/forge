@@ -9,7 +9,6 @@ fakes into the `Forge` tests use.
 from typing import Any
 
 from forge.adapters.fake_world import Call, FakeWorld
-from forge.adapters.git.fake.ci_host import FakeCiHost
 from forge.adapters.git.fake.content import FakeContent
 from forge.adapters.git.fake.identity import FakeIdentity
 from forge.adapters.git.fake.orgs import FakeOrgs
@@ -42,8 +41,6 @@ class FakeGitHost:
         self.threads = FakeThreads(self.state)
         self.workflows = FakeWorkflows(self.state, self.uploads)
         self.primitives = FakePrimitives(self.state)
-        # What a CI needs from the git host, handed to the CI it is paired with.
-        self.ci_host = FakeCiHost(self.state, public_url=public_url)
 
     @property
     def name(self) -> str:

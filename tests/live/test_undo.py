@@ -1,10 +1,10 @@
-"""Undoing a create that failed, against the real Forgejo and Woodpecker. The
+"""Undoing a create that failed, against the real Forgejo. The
 removals the undo uses: a service account is refused deletion while it is in
 its place in the org and deleted once it has left it; an org goes with its
 teams and hook once it holds no repository, and an org's address never
 reaches a person; a contest or a task goes with its own teams and leaves the
 contest's. Then the whole thing over a `Setup`: an org whose commit fails
-after every step leaves no org, account or CI user behind, and a task whose
+after every step leaves no org or account behind, and a task whose
 commit fails leaves no repository or team, and its contest's
 `contest.yaml` as it was. Everything made is removed afterwards.
 """
@@ -19,7 +19,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from forge.adapters.git.forgejo import ForgejoForge
-from forge.domain.definitions import starter_contest, starter_task
+from forge.domain.definitions import starter_contest
 from forge.domain.errors import Rejected
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, OrgId, TaskId
@@ -33,7 +33,7 @@ from tests.live.conftest import (
     delete_org,
     delete_user,
     make_user,
-    needs_ci,
+    starter_files,
 )
 
 pytestmark = LIVE
@@ -76,7 +76,6 @@ async def test_an_org_and_its_service_account_are_removed_in_turn(
         f"unicon-ci-{org}@unicon.invalid",
         "live-" + secrets.token_urlsafe(12),
         must_change_password=False,
-        visibility="private",
     )
     await forge.orgs.ensure_account_membership(OrgId(org), account.id)
 
@@ -105,7 +104,7 @@ async def test_a_task_and_a_contest_are_removed_with_their_own_teams(
         OrgId(org), "spring", {"contest.yaml": starter_contest("Spring", datetime.now(UTC))}
     )
     await forge.content.secure(contest)
-    task = await forge.content.create_task(contest, "sum", starter_task("Sum"))
+    task = await forge.content.create_task(contest, "sum", starter_files("Sum"))
     await forge.content.secure(task)
     contest_teams = {f"{org}.spring-{role}" for role in ROLES}
     task_teams = {f"{org}.spring.sum-{role}" for role in ROLES}
@@ -130,20 +129,12 @@ async def test_a_task_and_a_contest_are_removed_with_their_own_teams(
 
 
 @pytest.fixture
-def made_org(admin: httpx.Client, ci: httpx.Client, stamp: str) -> Iterator[str]:
-    """The org's name for one test over a setup; whatever is left under it,
-    at the forge and at the CI, is removed afterwards. The CI user goes
-    before the CI's org of the forge's org, and takes its own org with it.
+def made_org(admin: httpx.Client, stamp: str) -> Iterator[str]:
+    """The org's name for one test over a setup; whatever is left under it
+    is removed afterwards.
     """
     name = f"live-undone-{stamp}-{secrets.token_hex(2)}"
     yield name
-    found = ci.get(f"/api/repos/lookup/{name}/spring.sum.task")
-    if found.status_code == 200:
-        ci.delete(f"/api/repos/{found.json()['id']}", params={"remove": "true"})
-    ci.delete(f"/api/users/unicon-ci-{name}")
-    found = ci.get(f"/api/orgs/lookup/{name}")
-    if found.status_code == 200 and found.json().get("id"):
-        ci.delete(f"/api/orgs/{found.json()['id']}")
     delete_org(admin, name)
     delete_user(admin, f"unicon-ci-{name}")
 
@@ -163,11 +154,9 @@ async def _refuse(self: AsyncSession) -> None:
     raise RuntimeError("the database went away at commit")
 
 
-@needs_ci
-async def test_an_org_whose_commit_fails_leaves_nothing_at_the_forge_or_the_ci(
+async def test_an_org_whose_commit_fails_leaves_nothing_at_the_forge(
     live_setup: Setup,
     admin: httpx.Client,
-    ci: httpx.Client,
     made_org: str,
     person: dict[str, Any],
     monkeypatch: pytest.MonkeyPatch,
@@ -181,14 +170,11 @@ async def test_an_org_whose_commit_fails_leaves_nothing_at_the_forge_or_the_ci(
 
     assert admin.get(f"/api/v1/orgs/{made_org}").status_code == 404
     assert admin.get(f"/api/v1/users/unicon-ci-{made_org}").status_code == 404
-    assert ci.get(f"/api/users/unicon-ci-{made_org}").status_code == 404
-    assert ci.get(f"/api/orgs/lookup/unicon-ci-{made_org}").status_code == 404
 
     made = await orgs.create(live_setup, session, OrgId(made_org), description="Live undo")
     assert made.name == made_org
 
 
-@needs_ci
 async def test_a_task_whose_commit_fails_leaves_no_place_or_team(
     live_setup: Setup,
     admin: httpx.Client,

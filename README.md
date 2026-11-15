@@ -2,12 +2,12 @@
 
 The core of Unicon, as the Python package `unicon-forge`. It holds every
 rule, every service, the Postgres tables and their migrations, and the
-adapters for Forgejo, Woodpecker, S3, package registries and mail. It knows
+adapters for Forgejo, S3, package registries and mail. It knows
 nothing about HTTP.
 
 The backend is a thin FastAPI app over this package. It pins one release and
 imports only `forge.api`. The other repos are frontend, runner,
-primitive-exec and deploy. Gradings run as Woodpecker pipelines.
+primitive-exec and deploy. Gradings run as Forgejo Actions runs.
 
 ## Layout
 
@@ -20,7 +20,7 @@ forge/
   services/   actions and their building blocks; the only layer that writes the database
   db/         tables, engine and Alembic migrations
   adapters/   one implementation per service behind the port, plus in-memory fakes
-  seeds/      the exec primitive's declaration, used by the test fakes
+  testing_data/  the exec primitive's declaration and a classic workflow, for the test fakes
 ```
 
 `forge/testing.py` is a pytest plugin that dependants load too. `forge/cli.py`
@@ -58,7 +58,7 @@ To migrate a database:
 UNICON_DATABASE_URL=postgresql+psycopg://... uv run unicon-forge migrate
 ```
 
-The live tests in `tests/live/` need a real Forgejo, Woodpecker and Garage.
+The live tests in `tests/live/` need a real Forgejo and Garage.
 Deploy's CI runs them against its dev stack:
 
 ```sh
@@ -67,9 +67,7 @@ uv run pytest -m live -rs tests/live
 
 Each test skips unless its variables are set. The main ones are
 `UNICON_LIVE_FORGE_URL`, `UNICON_LIVE_FORGE_ADMIN_TOKEN`,
-`UNICON_LIVE_FORGE_PUBLIC_URL`, `UNICON_LIVE_CI_URL`,
-`UNICON_LIVE_CI_PUBLIC_URL`, `UNICON_LIVE_CI_ADMIN_TOKEN`,
-`UNICON_LIVE_S3_ENDPOINT`, `UNICON_LIVE_S3_ACCESS_KEY`,
+`UNICON_LIVE_FORGE_PUBLIC_URL`, `UNICON_LIVE_S3_ENDPOINT`, `UNICON_LIVE_S3_ACCESS_KEY`,
 `UNICON_LIVE_S3_SECRET_KEY`, and `UNICON_LIVE_REGISTRIES` for the registry
 tests. See `tests/live/` for the rest.
 
@@ -87,8 +85,8 @@ attaches the wheel and sdist to a GitHub release. There is no image.
 - `forge.api` is the public surface. Anything the backend needs goes there.
 - Log through `forge.log.get_logger` with an event name and fields. Never
   print.
-- `forge/domain/schemas/`, `forge/domain/classic/` and `forge/seeds/` are
-  copies from runner, deploy and exec. Change them with their originals.
+- `forge/domain/schemas/` and `forge/testing_data/` are copies from runner,
+  deploy's dev seed and exec. Change them with their originals.
 - What each adapter must provide is in
   [forge/adapters/README.md](forge/adapters/README.md).
 

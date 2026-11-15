@@ -1,38 +1,33 @@
-"""A task's gradings as pipelines on the org's dispatch repository
-(SIMPLER-CORE.md 11.3, 11.7, 11.8), against the fake CI, which asks the
-platform what each pipeline is as it starts it, as Woodpecker does:
-islands' grading is one pipeline holding every run, the shown ones first,
-compiled within their batch; a compile error gives every run its verdict
-and `compiled` 0; a `system_error` is retried once, a lost retry found so
-by its entrant's read; a fault on a hidden run alone is told only once its
-runs show, the submission reading as graded until then (#657); islands'
-values are worked out from the row as `show` lists them, organisers read
-each at once with what it read and the facts, an extension moving
-`seconds_late`; a fault is told "being checked" through a shown run; an
-entrant reads only the texts their result shows, by where it shows them,
-never told the output; a staff retry takes nothing away while it runs, and
-a retry runs every step again; an upload is linked only when the submission
-took it; a task with nothing shown during the contest is told as submitted
-once graded until the reveal, and `compiled` waits for every reader until
-the row has run; a row ends saying so without the platform's images; a step whose
-image the platform withdrew ends its start saying so and is refused at a
-save; each row has a user of its own, and takes one a lost row held; a
-save is checked by a pipeline of its own before it takes over, compared
-with the publication entrants are graded on, and one whose checker does
-not build is refused while the old version keeps grading, the build's log
-kept, shown so to its organisers and checked again by a save of the same
-files; a save that fails, or is cut off by a restart, once its publication
-is made leaves it held back until a save of the same files checks it; a
-lost save row is found by its organisers' read; a take-over whose work
-never ran is finished by the next read; and the platform answers a
-pipeline only while its row starts, and only for the variables it was
-started with; a save's checks are graded by its own pipeline, and one that
-does not get what it expects refuses the save, saying why; and a task's
-regrade is summed up by each value and verdict it changed, for a manager
-of the task, a save moving the pin asking first.
+"""A task's gradings as runs of its workflows (SIMPLER-CORE.md 11.3, 11.7,
+11.8), against the fake CI: islands' grading is one run of grade.yml on a
+machine its size, holding every run, the shown ones first, compiled within
+their batch; a compile error gives every run its verdict and `compiled` 0;
+a `system_error` is retried once, a lost retry settled by the sweep; a
+fault on a hidden run alone is told only once its runs show, the
+submission reading as graded until then (#657); islands' values are worked
+out from the row as `show` lists them, organisers read each at once with
+what it read and the facts, an extension moving `seconds_late`; a fault is
+told "being checked" through a shown run; an entrant reads only the texts
+their result shows, by where it shows them, never told the output; a staff
+retry takes nothing away while it runs, and a retry runs every step again;
+a task with nothing shown during the contest is told as submitted once
+graded until the reveal, and `compiled` waits for every reader until the
+row has run; a step whose image the platform withdrew ends its start
+saying so and is refused at a save, and a grading no machine holds is not
+started; a save is checked by a run of its own before it takes over,
+compared with the publication entrants are graded on, and one whose
+checker does not build is refused while the old version keeps grading,
+the build's log kept, shown so to its organisers and checked again by a
+save of the same files; a save that fails, or is cut off by a restart,
+once its publication is made leaves it held back until a save of the same
+files checks it; a lost save row is settled by the sweep and tried again;
+a take-over whose work never ran is finished by the next read; a save's
+checks are graded by its own run, and one that does not get what it
+expects refuses the save, saying why; a read of a leaderboard starts no
+retry; and a task's regrade is summed up by each value and verdict it
+changed, for a manager of the task, a save moving the pin asking first.
 """
 
-import hashlib
 import json
 import uuid
 from collections.abc import Callable, Mapping
@@ -41,35 +36,27 @@ from fractions import Fraction
 from typing import Any
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import select, update
 
-from forge.adapters.ci.fake import dispatch_of, pipeline_variables
 from forge.db.tables import Grading, Regrade
-from forge.db.tables import Upload as UploadRow
 from forge.db.tables.entrants import Entrant
 from forge.db.tables.gradings import PASSED
 from forge.domain import step_data
 from forge.domain.content import Edit
 from forge.domain.errors import (
-    CiRequestRefused,
     ConfirmationRequired,
     Forbidden,
-    Misconfigured,
     NotFound,
     Unavailable,
 )
 from forge.domain.grading import (
-    BOXED_SHAPE,
-    LOST_CHECK_AFTER,
+    GRADE_FILE,
     MACHINE_WAIT,
-    NEVER_BEGAN,
-    PLATFORM_POOL,
     GradingStatus,
-    PipelineRun,
     Slot,
 )
-from forge.domain.identity import PLATFORM, AsOrgAccount, User
-from forge.domain.ids import OrgId, RunId, TaskId
+from forge.domain.identity import PLATFORM, User
+from forge.domain.ids import RunId, TaskId
 from forge.domain.keys import key_from_name
 from forge.domain.leaderboards import Counted
 from forge.domain.live import Audience, Nudge, NudgeKind, hears
@@ -81,6 +68,7 @@ from forge.domain.run_showing import TextAt
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
 from forge.runtime.context import Context
+from forge.runtime.memo import Memo
 from forge.runtime.setup import Setup
 from forge.services import (
     entrant_view,
@@ -89,30 +77,29 @@ from forge.services import (
     pipelines,
     primitives,
     regrades,
-    runs,
-    steps,
+    run_read,
     submissions,
+    task_files,
     task_save,
     tasks,
 )
 from forge.services.access import Organiser
 from forge.services.gradings.following import stop as stop_row
 from forge.services.gradings.lookups import finish as end_row
-from forge.services.pipelines import USER_FIRST
 from forge.services.task_save import Draft, Published
 from forge.settings import Settings
-from forge.testing import APP_URL, CALLBACK_PATH, FORGE_URL, FakeClock, register_entrant
+from forge.testing import APP_URL, CALLBACK_PATH, FORGE_URL, FakeClock, register_entrant, save_task
 from tests.services.conftest import RUNNING, SPRING, Acme, organiser, signed_in, upload
-from tests.services.test_run_task_saves import TASKS
-from tests.services.test_steps import (
+from tests.services.test_run_read import (
     CODE,
+    R1,
+    R2,
+    R3,
+    R4,
     Islands,
     _batch,
-    _bearer,
     _built,
     _islands,
-    _mint,
-    _named,
     _report,
     _row,
     _runs,
@@ -121,11 +108,10 @@ from tests.services.test_steps import (
     _stored,
     _to_run,
 )
+from tests.services.test_run_task_saves import TASKS
 from tests.test_run_task import ISLANDS_AFTER, ISLANDS_ALWAYS
 
 LIVE = RUNNING.format(visibility="everyone") + "  - id: islands\n"
-SMALL = "size:small"
-"""The slot every pipeline of islands fits in, the smallest of the fake's."""
 ISLANDS = Scope("acme", "spring", "islands")
 NOTHING_EARLY = TASKS["islands"][0].replace(
     ISLANDS_ALWAYS, "    always:\n      runs: [{of: sample_tests, fields: [input, answer]}]\n"
@@ -150,35 +136,6 @@ def settings(migrated_database_url: str) -> Settings:
         forge_public_url=FORGE_URL,
         retry_failed=True,
     )
-
-
-@pytest.fixture
-def asked(
-    setup: Setup, acme: Acme, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
-) -> list[dict[str, Any]]:
-    """What the platform answered for each pipeline the fake CI started or
-    restarted, asked as the start is under way, once the CI holds the run."""
-    answers: list[dict[str, Any]] = []
-    start = acme.fake.grading.start_pipeline
-    restart = acme.fake.grading.restart_pipeline
-
-    async def ask(org: OrgId, variables: Mapping[str, str], old: RunId | None = None) -> None:
-        request = acme.fake.grading.config_request(org, variables, now=clock.now(), run=old)
-        answers.append(json.loads((await runs.config(setup, request)).body))
-
-    async def asking(as_: AsOrgAccount, run: PipelineRun) -> RunId:
-        made = await start(as_, run)
-        await ask(run.org, pipeline_variables(run))
-        return made
-
-    async def asking_again(as_: AsOrgAccount, org: OrgId, run: RunId) -> RunId:
-        made = await restart(as_, org, run)
-        await ask(org, acme.fake.ci.runs[made].variables, run)
-        return made
-
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", asking)
-    monkeypatch.setattr(acme.fake.grading, "restart_pipeline", asking_again)
-    return answers
 
 
 async def _v2(acme: Acme, islands: Islands) -> str:
@@ -247,7 +204,7 @@ async def _rows(setup: Setup, pipeline: PipelineKind) -> list[Grading]:
         )
 
 
-EVERY = ("r1", "r2", "r3", "r4")
+EVERY = (R1, R2, R3, R4)
 """Every run of islands, in the order its grading runs them."""
 
 
@@ -274,57 +231,36 @@ def _verdicts(row: Grading) -> list[tuple[str, str]]:
     return [(run["id"], run["verdict"]) for run in row.result["runs"]]
 
 
-def _steps(answer: dict[str, Any]) -> list[tuple[str, int | None]]:
-    """Each step of a pipeline's answer, in the order it runs: none waits
-    for another by name (#630)."""
-    assert not any("depends_on" in step for step in answer["steps"])
-    return [(step["name"], step["user"]) for step in answer["steps"]]
-
-
 async def _seen(setup: Setup, session: Any, islands: Islands) -> list[Any]:
     """Each submission's grading as its entrant sees it: attempt and state."""
     found = await submissions.mine(setup, session, islands.task)
     return [(each.grading.attempt, each.grading.status) if each.grading else None for each in found]
 
 
-async def test_islands_runs_one_pipeline_on_the_dispatch_place(
-    setup: Setup, acme: Acme, spring: str, asked: list[dict[str, Any]]
+async def test_islands_runs_one_run_of_its_grade_workflow_on_a_machine_its_size(
+    setup: Setup, acme: Acme, spring: str
 ) -> None:
     islands = await _checked(setup, acme)
     session = await _submit(setup, acme, islands)
 
     [row] = await _rows(setup, "grading")
     assert row.status == GradingStatus.DISPATCHED and row.run_id is not None
-    assert acme.fake.ci.runs[RunId(row.run_id)].task == dispatch_of("acme")
-    save, first = asked
-    # Every pipeline takes any slot of its size, first come, first served,
-    # the save's too, since the build of the checker runs in exec's box.
-    assert (save["labels"], save["clone"]) == ([PLATFORM_POOL, BOXED_SHAPE, SMALL], None)
-    assert _steps(save) == [("s3", None), ("report", save["steps"][-1]["user"])]
-    assert first["labels"] == [PLATFORM_POOL, BOXED_SHAPE, SMALL]
-    assert first["clone"]["image"] == setup.settings.plugin_git_image
-    assert first["clone"]["submission"] == row.submission_id
-    user = row.run_user
-    assert user is not None and user >= USER_FIRST
-    # solution compiles in its box as root, so only the report takes the
-    # row's user.
-    assert _steps(first) == [
-        ("s1", None),
-        ("s2", None),
-        ("report", user),
-    ]
-    assert all(
-        step["settings"]["data_url"].endswith(f"/steps/{step['name']}") for step in first["steps"]
+    run = acme.fake.ci.runs[RunId(row.run_id)]
+    assert (run.task, run.dispatch.workflow, run.run.exec_slot) == (
+        islands.task,
+        GRADE_FILE,
+        "small",
     )
-    report = first["steps"][-1]
-    assert (report["image"], report["always"]) == (setup.settings.primitive_base_image, True)
-    assert report["settings"]["mode"] == "report"
-    assert all(step["settings"]["data_token"] for step in first["steps"])
+    assert (run.dispatch.grading, run.dispatch.submission, row.run_number) == (
+        row.id,
+        row.submission_id,
+        run.number,
+    )
+    assert await _to_run(setup, row.id, "grading") == ["solution", "compare"]
 
     assert await _graded(setup, acme, row.id) is GradingStatus.DONE
 
     assert _verdicts(await _row(setup, row.id)) == [(run, "accepted") for run in EVERY]
-    assert len(asked) == 2
     assert await _seen(setup, session, islands) == [(1, SubmissionState.GRADED)]
 
 
@@ -378,18 +314,16 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
     assert set(grading.runs[0]) == {
         "group",
         "place",
-        "tuples",
+        "key",
         "verdict",
         "passed",
         "reports",
         "texts",
     }
-    assert grading.runs[0]["tuples"] == [
-        {
-            "title": None,
-            "key": {"input": {"file": "samples/1.in"}, "answer": {"file": "samples/1.ans"}},
-        }
-    ]
+    assert grading.runs[0]["key"] == {
+        "input": {"file": "samples/1.in"},
+        "answer": {"file": "samples/1.ans"},
+    }
     # Exactly the fields the run entry lists: score and time_ms, not the
     # memory used nor the log the workflow also gives.
     assert grading.runs[0]["reports"] == [
@@ -411,10 +345,10 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
         ("all", 3, "accepted"),
         ("all", 4, "accepted"),
     ]
-    # No run entry lists the input of all, so a run's tuple never names its files.
-    assert [run["tuples"] for run in grading.runs[4:]] == [
-        [{"title": None, "key": {}}],
-        [{"title": None, "key": {}}],
+    # No run entry lists the input of all, so a run's key never names its files.
+    assert [run["key"] for run in grading.runs[4:]] == [
+        {},
+        {},
     ]
 
 
@@ -465,7 +399,7 @@ async def test_a_group_moved_to_always_shows_its_hidden_runs_at_once(
         ("st2_tests", 2, "accepted"),
     ]
     # The run entry shows the input of each of its runs.
-    assert [run["tuples"][0]["key"] for run in grading.runs[2:]] == [
+    assert [run["key"] for run in grading.runs[2:]] == [
         {"input": {"file": "tests/3.in"}},
         {"input": {"file": "tests/4.in"}},
     ]
@@ -533,10 +467,10 @@ async def test_organisers_read_every_run_of_the_row_with_its_id(
     graded = await submissions.organised(setup, manager, islands.task, EntrantOwner(entrant), 1)
     assert graded.grading is not None
     assert [(run["id"], run["place"]) for run in graded.grading.runs] == [
-        ("r1", 1),
-        ("r2", 2),
-        ("r3", 3),
-        ("r4", 4),
+        (R1, 1),
+        (R2, 2),
+        (R3, 3),
+        (R4, 4),
     ]
 
 
@@ -554,7 +488,7 @@ async def test_islands_values_are_worked_out_from_the_row_as_show_lists_them(
     islands = await _checked(setup, acme, LOG_SHOWN)
     session = await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    assert await _graded(setup, acme, row.id, {"r4": "wrong_answer"}) is GradingStatus.DONE
+    assert await _graded(setup, acme, row.id, {R4: "wrong_answer"}) is GradingStatus.DONE
 
     grading = await _grading(setup, session, islands)
     assert _values(grading) == {"sample_score": 1, "sample_time": 12}
@@ -563,7 +497,7 @@ async def test_islands_values_are_worked_out_from_the_row_as_show_lists_them(
 
     clock.set(AFTER_CLOSE)
     grading = await _grading(setup, session, islands)
-    # r4's wrong answer counts as score's worst bound, 0.
+    # R4's wrong answer counts as score's worst bound, 0.
     assert _values(grading) == {
         "sample_score": 1,
         "sample_time": 12,
@@ -582,7 +516,7 @@ async def test_organisers_read_every_value_at_once_with_what_it_read_and_the_fac
     islands = await _checked(setup, acme, contest=due)
     await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    await _graded(setup, acme, row.id, {"r4": "wrong_answer"})
+    await _graded(setup, acme, row.id, {R4: "wrong_answer"})
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     async with setup.unit_of_work() as ctx:
         entrant = await ctx.db.scalar(select(Entrant.id))
@@ -605,7 +539,7 @@ async def test_organisers_read_every_value_at_once_with_what_it_read_and_the_fac
     total = next(value for value in grading.run_values if value.name == "total")
     assert (total.show, total.runs, total.values) == (
         "after_deadline",
-        ("r3", "r4"),
+        (R3, R4),
         ("st1", "st2"),
     )
     assert grading.facts == {
@@ -662,8 +596,8 @@ def _alone(*, score: bool = False) -> Callable[..., Any]:
 async def test_a_fault_on_a_hidden_run_alone_is_told_only_once_its_runs_are_shown(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
-    # #657 (a): with exec run as a step per run, compare.r4 gives nothing
-    # in both attempts, so the row fails on r4 alone. Until the reveal, the
+    # #657 (a): with exec run as a step per run, compare.R4 gives nothing
+    # in both attempts, so the row fails on R4 alone. Until the reveal, the
     # submission is judged by its shown runs and the steps done once alone,
     # so it reads as graded.
     repo = acme.fake.state.repos[("unicon", "exec.primitive")]
@@ -680,16 +614,16 @@ async def test_a_fault_on_a_hidden_run_alone_is_told_only_once_its_runs_are_show
         assert row.attempt == attempt
         for run in EVERY:
             await _step(setup, acme, row.id, "grading", f"solution.{run}", _alone())
-            if run != "r4":
+            if run != R4:
                 await _step(setup, acme, row.id, "grading", f"compare.{run}", _alone(score=True))
         assert await _report(setup, row.id, "grading") is GradingStatus.SYSTEM_ERROR
         await setup.settle()
     [*_, failed] = await _rows(setup, "grading")
     assert _verdicts(failed) == [
-        ("r1", "accepted"),
-        ("r2", "accepted"),
-        ("r3", "accepted"),
-        ("r4", "system_error"),
+        (R1, "accepted"),
+        (R2, "accepted"),
+        (R3, "accepted"),
+        (R4, "system_error"),
     ]
     found = await _grading(setup, other, islands)
     assert (found.status, _values(found)) == (
@@ -792,7 +726,7 @@ async def test_a_staff_retry_takes_nothing_away_while_it_runs(
 
 
 async def test_a_compile_error_gives_every_run_its_verdict(
-    setup: Setup, acme: Acme, spring: str, asked: list[dict[str, Any]]
+    setup: Setup, acme: Acme, spring: str
 ) -> None:
     islands = await _checked(setup, acme)
     await _submit(setup, acme, islands)
@@ -801,11 +735,7 @@ async def test_a_compile_error_gives_every_run_its_verdict(
     # solution compiles once for its batch, and every item says it did not.
     failed = dict.fromkeys(EVERY, "compile_error")
     await _step(setup, acme, row.id, "grading", "solution", _batch(failed, log="main.py:1: no"))
-    access = await _mint(setup, row.id, "grading", "compare")
-    assert (
-        await steps.step_job(setup, row.id, _named(access), _bearer(access), platform="linux-64")
-        is None
-    )
+    assert _runs(await _step(setup, acme, row.id, "grading", "compare", _batch())) == []
     assert await _report(setup, row.id, "grading") is GradingStatus.DONE
     await setup.settle()
 
@@ -813,7 +743,6 @@ async def test_a_compile_error_gives_every_run_its_verdict(
     assert _verdicts(done) == [(run, "compile_error") for run in EVERY]
     assert done.result is not None
     assert done.result["once"]["outcomes"]["solution"] == "compile_error"
-    assert len(asked) == 2
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     async with setup.unit_of_work() as ctx:
         entrant = await ctx.db.scalar(select(Entrant.id))
@@ -842,7 +771,7 @@ async def test_a_system_error_is_retried_once(setup: Setup, acme: Acme, spring: 
     assert len(await _rows(setup, "grading")) == 2
 
 
-async def test_a_lost_retry_is_found_so_by_its_entrants_read_and_not_tried_again(
+async def test_a_lost_retry_is_settled_by_the_sweep_and_not_tried_again(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     islands = await _checked(setup, acme)
@@ -852,9 +781,8 @@ async def test_a_lost_retry_is_found_so_by_its_entrants_read_and_not_tried_again
     [_, retried] = await _rows(setup, "grading")
     assert (retried.attempt, retried.automatic) == (2, True)
 
-    del acme.fake.ci.runs[RunId(retried.run_id or "")]
-    clock.advance(LOST_CHECK_AFTER + timedelta(seconds=1))
-    await _seen(setup, session, islands)
+    clock.advance(MACHINE_WAIT)
+    await gradings.sweep(setup)
     await setup.settle()
 
     assert await _seen(setup, session, islands) == [(2, SubmissionState.DELAYED)]
@@ -879,52 +807,8 @@ async def test_a_retry_of_a_row_that_ended_done_runs_every_step_again(
     assert await _to_run(setup, retried.id, "grading") == ["solution", "compare"]
 
 
-async def test_an_upload_is_copied_from_the_checkout_checked_by_its_sha256_and_size(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
-    islands = await _checked(setup, acme)
-    await _submit(setup, acme, islands)
-    [graded] = await _rows(setup, "grading")
-    access = await _mint(setup, graded.id, "grading", "solution")
-
-    built = await steps.step_job(
-        setup, graded.id, _named(access), _bearer(access), platform="linux-64"
-    )
-
-    assert built is not None
-    copied = [
-        entry
-        for entry in json.loads(built)["files"]
-        if entry.get("workspace", "").startswith("submission/")
-    ]
-    folder = copied[0]["path"]
-    assert copied == [
-        {"path": folder, "workspace": "submission/files/code"},
-        {
-            "path": f"{folder}/main.py",
-            "workspace": "submission/files/code/main.py",
-            "sha256": hashlib.sha256(CODE).hexdigest(),
-            "size": len(CODE),
-        },
-    ]
-
-
-async def test_a_pointer_to_an_upload_the_submission_did_not_take_is_refused(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
-    islands = await _checked(setup, acme)
-    await _submit(setup, acme, islands)
-    [graded] = await _rows(setup, "grading")
-    access = await _mint(setup, graded.id, "grading", "solution")
-    async with setup.unit_of_work() as ctx:
-        await ctx.db.execute(update(UploadRow).values(consumed_by="acme/spring/@u9/islands#1"))
-
-    with pytest.raises(Misconfigured, match="is no upload it took"):
-        await steps.step_job(setup, graded.id, _named(access), _bearer(access), platform="linux-64")
-
-
 async def test_a_task_with_nothing_shown_during_the_contest_is_told_as_submitted_until_the_reveal(
-    setup: Setup, acme: Acme, spring: str, asked: list[dict[str, Any]], clock: FakeClock
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     clock.set(BEFORE_CLOSE)
     islands = await _checked(setup, acme, NOTHING_EARLY)
@@ -932,7 +816,7 @@ async def test_a_task_with_nothing_shown_during_the_contest_is_told_as_submitted
 
     [row] = await _rows(setup, "grading")
     assert row.status == GradingStatus.DISPATCHED
-    assert [step[0] for step in _steps(asked[-1])] == ["s1", "s2", "report"]
+    assert await _to_run(setup, row.id, "grading") == ["solution", "compare"]
     assert await _seen(setup, session, islands) == [(1, SubmissionState.GRADING)]
     # Submitted, results after the contest, once graded: graded would read
     # as nothing run.
@@ -988,33 +872,17 @@ async def test_compiled_waits_for_every_reader_until_the_row_that_compiles_has_r
     assert await read() == (1, 1, 1, (), 1)
 
 
-async def test_a_row_ends_saying_so_without_the_platforms_images(
-    setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    islands = await _checked(setup, acme)
-    monkeypatch.setattr(
-        setup, "_settings", setup.settings.model_copy(update={"primitive_base_image": None})
-    )
-
-    await _submit(setup, acme, islands)
-
-    [row] = await _rows(setup, "grading")
-    assert (row.status, row.error) == (
-        GradingStatus.SYSTEM_ERROR,
-        "The platform names no image for a task's report step.",
-    )
-
-
 async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
     setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Withdrawn by its digest, though under another registry's name and
-    with a tag beside it: every step whose image has that digest is."""
+    with a tag beside it: every step whose image has that digest is. The
+    start plans the publication again, as a new process does."""
     islands = await _checked(setup, acme)
     await _submit(setup, acme, islands)
     [first] = await _rows(setup, "grading")
     async with setup.unit_of_work() as ctx:
-        plan, _ = await steps.plan_of(ctx, first)
+        plan, _ = await run_read.plan_of(ctx, first)
     image = plan.steps["solution"].image
     renamed = "mirror.example/exec:v1@" + image.partition("@")[2]
     monkeypatch.setattr(
@@ -1022,14 +890,15 @@ async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
         "_settings",
         setup.settings.model_copy(update={"withdrawn_images": frozenset({renamed})}),
     )
+    monkeypatch.setattr(setup, "_memo", Memo(setup.clock))
 
     await _submit(setup, acme, islands, user=9)
 
     [other] = [row for row in await _rows(setup, "grading") if row.id != first.id]
     assert (other.status, other.run_id) == (GradingStatus.SYSTEM_ERROR, None)
-    assert other.error == pipelines.WITHDRAWN.format(image=image)
+    assert other.error == gradings.WITHDRAWN.format(image=image)
     head = await acme.fake.content.list_files(PLATFORM, islands.task)
-    saved = await task_save.save(
+    saved = await save_task(
         setup,
         acme.ada,
         islands.task,
@@ -1046,56 +915,6 @@ async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
     assert {
         message.partition("The primitive ")[2].partition(" ")[0] for message in messages
     } == same
-
-
-async def test_each_row_running_has_a_user_of_its_own(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
-    islands = await _checked(setup, acme)
-    await _submit(setup, acme, islands)
-    [held] = await _rows(setup, "grading")
-    assert held.run_user is not None
-    async with setup.unit_of_work() as ctx:
-        await ctx.db.execute(
-            text("SELECT setval('grading_users', :number, false)"),
-            {"number": held.run_user - USER_FIRST},
-        )
-
-    await _submit(setup, acme, islands, user=9)
-
-    [other] = [row for row in await _rows(setup, "grading") if row.id != held.id]
-    assert other.run_user == held.run_user + 1
-
-
-async def test_a_user_held_by_a_lost_automatic_retry_is_freed_for_the_next_start(
-    setup: Setup, acme: Acme, spring: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    islands = await _checked(setup, acme)
-    await _submit(setup, acme, islands)
-    [first] = await _rows(setup, "grading")
-    await _fault(setup, acme, first.id, "grading")
-    [_, retried] = await _rows(setup, "grading")
-    assert retried.automatic and retried.run_user is not None
-    # Its run lost and nobody reading it again, the retry keeps its row
-    # dispatched; the next start's counter lands on its user, with no other
-    # try.
-    del acme.fake.ci.runs[RunId(retried.run_id or "")]
-    clock.advance(MACHINE_WAIT + timedelta(seconds=1))
-    async with setup.unit_of_work() as ctx:
-        await ctx.db.execute(
-            text("SELECT setval('grading_users', :number, false)"),
-            {"number": retried.run_user - USER_FIRST},
-        )
-    monkeypatch.setattr(pipelines, "USER_TRIES", 1)
-
-    await _submit(setup, acme, islands, user=9)
-
-    [other] = [
-        row for row in await _rows(setup, "grading") if row.submission_id != first.submission_id
-    ]
-    assert (other.status, other.run_user) == (GradingStatus.DISPATCHED, retried.run_user)
-    freed = await _row(setup, retried.id)
-    assert (freed.status, freed.error) == (GradingStatus.SYSTEM_ERROR, NEVER_BEGAN)
 
 
 BROKEN_LOG = "diff.py:52: SyntaxError: '(' was never closed"
@@ -1232,18 +1051,17 @@ async def test_a_save_cut_off_by_a_restart_once_it_published_leaves_its_publicat
         await restarted.stop()
 
 
-async def test_a_lost_save_row_is_found_by_its_organisers_read_and_tried_again(
+async def test_a_lost_save_row_is_settled_by_the_sweep_and_tried_again(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     islands = await _checked(setup, acme)
     await _save(setup, acme, islands.task, {"task.yaml": (await _v2(acme, islands)).encode()})
-    _, save = await _rows(setup, "save")
-    del acme.fake.ci.runs[RunId(save.run_id or "")]
-    clock.advance(LOST_CHECK_AFTER + timedelta(seconds=1))
+    clock.advance(MACHINE_WAIT)
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
 
-    listed = await task_save.list_publications(setup, manager, islands.task)
+    await gradings.sweep(setup)
     await setup.settle()
+    listed = await task_save.list_publications(setup, manager, islands.task)
 
     assert [each.check for each in listed] == [None, "checking"]
     *_, retried = await _rows(setup, "save")
@@ -1282,7 +1100,7 @@ async def test_a_save_while_another_is_checked_is_compared_with_what_entrants_ar
 
 
 async def test_a_regrade_after_a_checker_change_is_said_at_the_save(
-    setup: Setup, acme: Acme, spring: str, asked: list[dict[str, Any]]
+    setup: Setup, acme: Acme, spring: str
 ) -> None:
     # #625: the regrade runs every step again, which the save says.
     islands = await _checked(setup, acme)
@@ -1311,12 +1129,13 @@ async def test_a_regrade_after_a_checker_change_is_said_at_the_save(
     await setup.settle()
 
     _, regraded = await _rows(setup, "grading")
-    assert regraded.run_id is not None
-    # A restart keeps the first attempt's variables (#631).
-    restarted = acme.fake.ci.runs[RunId(regraded.run_id)]
-    assert (regraded.restarts, restarted.parent) == (graded.run_id, graded.run_id)
-    assert restarted.variables["UNICON_GRADING_ID"] == str(graded.id)
-    assert [step[0] for step in _steps(asked[-1])] == ["s1", "s2", "report"]
+    assert regraded.run_id is not None and regraded.run_id != graded.run_id
+    run = acme.fake.ci.runs[RunId(regraded.run_id)]
+    assert (run.dispatch.grading, run.dispatch.publication) == (
+        regraded.id,
+        regraded.publication_id,
+    )
+    assert await _to_run(setup, regraded.id, "grading") == ["solution", "compare"]
 
 
 async def test_a_take_over_whose_work_never_ran_is_finished_by_the_next_read(
@@ -1364,62 +1183,24 @@ async def test_a_save_runs_its_save_steps_again_even_when_only_its_statement_cha
     assert current is not None and current.publication.id == saved.publication
 
 
-async def test_a_pipeline_no_slot_holds_is_not_answered(
-    setup: Setup, acme: Acme, spring: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+async def test_a_grading_no_machine_holds_ends_saying_so(
+    setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Slots made smaller since the task was saved leave its pipelines
-    nowhere to run, so the platform answers none."""
+    """Slots made smaller since the task was saved leave its grading
+    nowhere to run, so it is not started. Its publication still reads,
+    planned afresh after a restart."""
     islands = await _checked(setup, acme)
-    start = acme.fake.grading.start_pipeline
-    started: list[PipelineRun] = []
+    monkeypatch.setattr(setup.settings, "slot_sizes", (Slot("tiny", 1, 64),))
+    monkeypatch.setattr(setup, "_memo", Memo(setup.clock))
 
-    async def shrunk(as_: AsOrgAccount, run: PipelineRun) -> RunId:
-        started.append(run)
-        request = acme.fake.grading.config_request(
-            run.org, pipeline_variables(run), now=clock.now()
-        )
-        with monkeypatch.context() as patched:
-            patched.setattr(setup.settings, "slot_sizes", (Slot("tiny", 1, 64),))
-            with pytest.raises(CiRequestRefused):
-                await runs.config(setup, request)
-        return await start(as_, run)
-
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", shrunk)
     await _submit(setup, acme, islands)
 
-    assert [run.submission is not None for run in started] == [True]
-
-
-async def test_the_platform_answers_a_pipeline_only_while_it_starts_with_its_own_variables(
-    setup: Setup, acme: Acme, spring: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    islands = await _checked(setup, acme)
-    started: list[PipelineRun] = []
-    start = acme.fake.grading.start_pipeline
-
-    async def refusing(as_: AsOrgAccount, run: PipelineRun) -> RunId:
-        started.append(run)
-        for variables in (
-            {**pipeline_variables(run), "UNICON_COMPUTE": "pool:other"},
-            {**pipeline_variables(run), "UNICON_EXTRA": "1"},
-        ):
-            request = acme.fake.grading.config_request(run.org, variables, now=clock.now())
-            with pytest.raises(CiRequestRefused):
-                await runs.config(setup, request)
-        other = acme.fake.grading.config_request(
-            OrgId("beta"), pipeline_variables(run), now=clock.now()
-        )
-        with pytest.raises(CiRequestRefused):
-            await runs.config(setup, other)
-        return await start(as_, run)
-
-    monkeypatch.setattr(acme.fake.grading, "start_pipeline", refusing)
-    await _submit(setup, acme, islands)
-
-    [run] = started
-    request = acme.fake.grading.config_request(run.org, pipeline_variables(run), now=clock.now())
-    with pytest.raises(CiRequestRefused):
-        await runs.config(setup, request)
+    [row] = await _rows(setup, "grading")
+    assert (row.status, row.error, row.run_id) == (
+        GradingStatus.SYSTEM_ERROR,
+        gradings.NO_SLOT,
+        None,
+    )
 
 
 # Checks
@@ -1439,7 +1220,7 @@ CHECK_FILES = {
     "checks/empty/main.cpp": b"int main() { return 0; }\n",
     "checks/slow/main.cpp": b"int main() { for (;;); }\n",
 }
-EVERY = ("r1", "r2", "r3", "r4")
+EVERY = (R1, R2, R3, R4)
 
 
 def _tagged(write: Any, tag: bytes) -> Any:
@@ -1461,7 +1242,7 @@ async def _checks_run(
     """A save row's build of the checker, which no save reuses (#625), and
     its three checks' copies run as a machine would: the good one accepted
     on every run but those `good` names, the empty one a wrong answer on
-    every run, and the slow one out of time on r4; each step's job. Each
+    every run, and the slow one out of time on R4; each step's job. Each
     check's steps write files of their own."""
     jobs = {"build-compare": await _step(setup, acme, save, "save", "build-compare", _built())}
     compare = {
@@ -1469,7 +1250,7 @@ async def _checks_run(
         2: _batch(dict.fromkeys(EVERY, "wrong_answer"), score=True),
         3: _batch(score=True),
     }
-    solution = {1: _batch(), 2: _batch(), 3: _batch({"r4": "time_limit"})}
+    solution = {1: _batch(), 2: _batch(), 3: _batch({R4: "time_limit"})}
     for index in (1, 2, 3):
         name = f"c{index}-"
         tag = name.encode()
@@ -1494,17 +1275,7 @@ async def test_a_saves_checks_are_graded_by_its_pipeline_and_each_gets_what_it_e
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
 
-    # The check's copy of solution compiles the check's code within its
-    # batch, as it does an entrant's.
-    solution = jobs["c1-solution"]
-    assert solution["fail_on_non_accepted"] is False
-    first = solution["inputs"]["batch"][0]["inputs"]
-    assert first["language"] == "cpp"
-    folder = first["source"]["folder"]
-    assert {
-        entry["path"] for entry in solution["files"] if entry["path"].startswith(f"{folder}/")
-    } == {f"{folder}/main.cpp"}
-    assert _runs(jobs["c3-compare"]) == ["r1", "r2", "r3"]
+    assert _runs(jobs["c3-compare"]) == [R1, R2, R3]
     row = await _row(setup, save.id)
     assert row.status == GradingStatus.DONE and row.result is not None
     assert [(each["passed"], each["failing"]) for each in row.result["checks"]] == [
@@ -1536,7 +1307,7 @@ async def test_a_check_that_does_not_get_what_it_expects_refuses_its_save_saying
 
     monkeypatch.setattr(Context, "nudge", heard)
 
-    await _checks_run(setup, acme, save.id, good={"r4": "wrong_answer"})
+    await _checks_run(setup, acme, save.id, good={R4: "wrong_answer"})
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
     [checks] = [each for each in told if each.kind is NudgeKind.CHECKS]
@@ -1551,9 +1322,9 @@ async def test_a_check_that_does_not_get_what_it_expects_refuses_its_save_saying
     [failed] = listed[1].failed_checks
     assert (failed.index, failed.failing) == (
         1,
-        ("The run r4 got wrong_answer, not accepted.", "total is 40, not 100."),
+        (f"The run {R4} got wrong_answer, not accepted.", "total is 40, not 100."),
     )
-    assert [(run.id, run.verdict) for run in failed.runs][-1] == ("r4", "wrong_answer")
+    assert [(run.id, run.verdict) for run in failed.runs][-1] == (R4, "wrong_answer")
     assert failed.outcomes == {"solution": "accepted", "compare": "accepted"}
     assert failed.error is None
     state = await tasks.state(setup, manager, islands.task)
@@ -1597,7 +1368,7 @@ async def test_each_end_of_a_save_row_nudges_the_tasks_organisers(
     async with setup.unit_of_work() as ctx:
         row = await ctx.db.scalar(select(Grading).where(Grading.id == save.id))
         assert row is not None
-        stop_row(ctx, row)
+        await stop_row(ctx, row)
     [cancelled] = [each for each in told if each.kind is NudgeKind.CHECKS]
     for each in (done, faulted, cancelled):
         assert each.id == save.publication_id
@@ -1653,7 +1424,7 @@ async def test_a_check_that_faults_ends_the_save_row_a_system_error_and_it_is_tr
         ("c1-compare", _batch(score=True)),
         ("c2-solution", _batch()),
         ("c2-compare", _batch(wrong, score=True)),
-        ("c3-solution", _batch({"r4": "time_limit"})),
+        ("c3-solution", _batch({R4: "time_limit"})),
         ("c3-compare", _batch(score=True)),
     ):
         await _step(setup, acme, again.id, "save", step, _tagged(write, step[:3].encode()))
@@ -1672,19 +1443,20 @@ async def test_checks_at_a_publication_whose_settings_do_not_read_fail_saying_so
     await _save(setup, acme, islands.task, {"task.yaml": text.encode(), **CHECK_FILES})
     _, save = await _rows(setup, "save")
 
-    def unread(content: bytes) -> Any:
-        raise ValueError("unread")
+    async def unread(*args: Any) -> None:
+        return None
 
-    monkeypatch.setattr(steps, "parse_task", unread)
     await _checks_run(setup, acme, save.id)
+    monkeypatch.setattr(task_files, "definition_at", unread)
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
 
     row = await _row(setup, save.id)
     assert row.result is not None
     assert [(each["passed"], each["failing"]) for each in row.result["checks"]] == [
-        (False, [steps.CHECKS_UNREAD])
+        (False, [run_read.CHECKS_UNREAD])
     ] * 3
+    monkeypatch.undo()
     async with setup.unit_of_work() as ctx:
         current = await entrant_view.task(ctx, islands.task)
     assert current is not None and current.publication.id == islands.publication
@@ -1694,10 +1466,10 @@ async def test_checks_at_a_publication_whose_settings_do_not_read_fail_saying_so
 
 
 RUNS = {
-    "r1": {"input": "samples/1.in", "answer": "samples/1.ans"},
-    "r2": {"input": "samples/2.in", "answer": "samples/2.ans"},
-    "r3": {"input": "tests/3.in", "answer": "tests/3.ans"},
-    "r4": {"input": "tests/4.in", "answer": "tests/4.ans"},
+    R1: {"input": "samples/1.in", "answer": "samples/1.ans"},
+    R2: {"input": "samples/2.in", "answer": "samples/2.ans"},
+    R3: {"input": "tests/3.in", "answer": "tests/3.ans"},
+    R4: {"input": "tests/4.in", "answer": "tests/4.ans"},
 }
 
 
@@ -1728,8 +1500,8 @@ def _result(runs: dict[str, str], compiled: str = "accepted") -> dict[str, Any]:
 
 
 ACCEPTED = _result(dict.fromkeys(RUNS, "accepted"))
-ONE_WRONG = _result({**dict.fromkeys(RUNS, "accepted"), "r4": "wrong_answer"})
-"""Every run accepted but r4, a wrong answer."""
+ONE_WRONG = _result({**dict.fromkeys(RUNS, "accepted"), R4: "wrong_answer"})
+"""Every run accepted but R4, a wrong answer."""
 
 
 async def _ended(setup: Setup, row: Grading, result: dict[str, Any]) -> None:
@@ -1823,27 +1595,7 @@ async def test_staff_read_every_row_of_a_staff_leaderboard_and_nobody_else_reads
     assert grading.cells[1].waiting == (Counted("islands", waiting.submission_number),)
 
 
-async def test_a_staff_read_of_a_leaderboard_starts_the_retry_of_a_failure_it_finds(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
-    islands = await _checked(setup, acme, contest=GRADEBOOK)
-    await _submit(setup, acme, islands)
-    [first] = await _rows(setup, "grading")
-    async with setup.unit_of_work() as ctx:
-        row = await ctx.db.get(Grading, first.id)
-        assert row is not None
-        row.status, row.error = GradingStatus.SYSTEM_ERROR, "The step crashed."
-
-    await leaderboards.seen(setup, await _staff(setup, acme), SPRING)
-    await setup.settle()
-
-    assert [(row.attempt, row.automatic) for row in await _rows(setup, "grading")] == [
-        (1, False),
-        (2, True),
-    ]
-
-
-async def test_a_visitors_or_an_entrants_read_of_a_leaderboard_starts_no_retry(
+async def test_a_read_of_a_leaderboard_starts_no_retry_of_a_failure_and_the_sweep_does(
     setup: Setup, acme: Acme, spring: str
 ) -> None:
     contest = GRADEBOOK.replace("    title: Gradebook\n", "    audience: {who: everyone}\n")
@@ -1854,14 +1606,21 @@ async def test_a_visitors_or_an_entrants_read_of_a_leaderboard_starts_no_retry(
         row = await ctx.db.get(Grading, first.id)
         assert row is not None
         row.status, row.error = GradingStatus.SYSTEM_ERROR, "The step crashed."
+        row.finished_at = ctx.now
 
-    # Only staff's read sees to a failure: a read with no session writes
-    # nothing, and the entrant's own submission page sees to theirs.
+    # A read only reads: a visitor's, an entrant's or staff's.
     assert len(await leaderboards.seen(setup, None, SPRING)) == 1
     assert len(await leaderboards.seen(setup, entrant, SPRING)) == 1
+    await leaderboards.seen(setup, await _staff(setup, acme), SPRING)
+    await setup.settle()
+    assert [(row.attempt, row.automatic) for row in await _rows(setup, "grading")] == [(1, False)]
+    await gradings.sweep(setup)
     await setup.settle()
 
-    assert [(row.attempt, row.automatic) for row in await _rows(setup, "grading")] == [(1, False)]
+    assert [(row.attempt, row.automatic) for row in await _rows(setup, "grading")] == [
+        (1, False),
+        (2, True),
+    ]
 
 
 async def test_staff_read_a_rows_earlier_result_while_its_newest_submission_grades(
@@ -1938,7 +1697,7 @@ async def test_a_regrade_lists_each_submission_whose_values_it_changed_old_to_ne
             ValueChange("st2", Fraction(1), Fraction(0)),
             ValueChange("total", Fraction(100), Fraction(40)),
         )
-        assert each.verdicts == (VerdictChange("r4", "accepted", "wrong_answer"),)
+        assert each.verdicts == (VerdictChange(R4, "accepted", "wrong_answer"),)
     # The contest's manager reads every row of the leaderboard reading islands,
     # its places and cells before and after.
     assert summary.leaderboards is not None
@@ -2168,7 +1927,7 @@ async def test_a_save_moving_the_pin_asks_first_and_its_regrade_is_summed_up(
     edits = {"task.yaml": Edit(text.encode(), head.tokens.get("task.yaml"))}
 
     with pytest.raises(ConfirmationRequired) as asked:
-        await task_save.save(setup, acme.ada, islands.task, edits)
+        await save_task(setup, acme.ada, islands.task, edits)
 
     assert task_save.PIN_MOVED in asked.value.detail
     assert asked.value.extra["regrades"] == 1
@@ -2177,7 +1936,7 @@ async def test_a_save_moving_the_pin_asks_first_and_its_regrade_is_summed_up(
     basis = asked.value.extra["asked"].rsplit(":", 1)[0]
     for answer in (None, basis):
         with pytest.raises(ConfirmationRequired):
-            await task_save.save(setup, acme.ada, islands.task, edits, confirm=True, asked=answer)
+            await save_task(setup, acme.ada, islands.task, edits, confirm=True, asked=answer)
     saved = await _save(setup, acme, islands.task, {"task.yaml": text.encode()})
     _, save = await _rows(setup, "save")
     await _step(setup, acme, save.id, "save", "build-compare", _built())
@@ -2195,7 +1954,7 @@ TAKE_OVER_CASES: list[dict[str, Any]] = [
     {"runs": [{"verdict": "accepted"}], "once": {"outcomes": {"build-mean": "accepted"}}},
     {"runs": [{"verdict": "accepted"}], "once": {"outcomes": {"build-mean": "compile_error"}}},
     {"runs": [{"verdict": "wrong_answer"}]},
-    {"runs": [{"id": "r1"}]},
+    {"runs": [{"id": R1}]},
     {"runs": [], "checks": [{"passed": True}]},
     {"runs": [], "checks": [{"passed": False}]},
     {"runs": [], "checks": [{"failing": []}]},

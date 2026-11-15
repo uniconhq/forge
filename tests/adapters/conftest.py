@@ -1,6 +1,5 @@
-"""The Forgejo adapter, and the Woodpecker adapter paired with it, over one
-recording transport, so a test asserts the requests each area makes: method,
-path and body.
+"""The Forgejo adapter over a recording transport, so a test asserts the
+requests each area makes: method, path and body.
 """
 
 import json
@@ -11,10 +10,8 @@ import httpx
 import pytest
 
 from forge.adapters import http
-from forge.adapters.ci.woodpecker import WoodpeckerCi, WoodpeckerConfig
-from forge.adapters.ci.woodpecker.http import WoodpeckerAuth
+from forge.adapters.forgejo_http import ForgejoAuth
 from forge.adapters.git.forgejo import ForgejoConfig, ForgejoForge
-from forge.adapters.git.forgejo.http import ForgejoAuth
 
 CONFIG = ForgejoConfig(
     public_url="http://forge.test",
@@ -25,10 +22,6 @@ CONFIG = ForgejoConfig(
     oauth_client_secret="secret",
     sign_in_redirect_uri="http://app.test/api/v1/auth/callback",
     sign_ups_open=True,
-)
-
-WOODPECKER = WoodpeckerConfig(
-    url="http://ci.internal", public_url="http://ci.test", admin_token="ci-admin"
 )
 
 
@@ -83,17 +76,6 @@ def forgejo(recorder: Recorder) -> ForgejoForge:
         backoff_seconds=0,
     )
     return ForgejoForge(CONFIG, client=client)
-
-
-@pytest.fixture
-def woodpecker(recorder: Recorder, forgejo: ForgejoForge) -> WoodpeckerCi:
-    transport = httpx.MockTransport(recorder.handle)
-    client = http.Http(
-        httpx.AsyncClient(base_url=WOODPECKER.url, transport=transport),
-        WoodpeckerAuth(WOODPECKER.admin_token),
-        backoff_seconds=0,
-    )
-    return WoodpeckerCi(WOODPECKER, forgejo.ci_host, client=client)
 
 
 def ok(payload: Any, status: int = 200) -> httpx.Response:

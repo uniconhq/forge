@@ -1,60 +1,39 @@
 import hashlib
 from collections.abc import Mapping
-from dataclasses import dataclass
 
 from sqlalchemy import exists, select
 
 from forge.db.tables import Grading
 from forge.db.tables.gradings import FRONT
-from forge.domain.blocks.catalogue import EXEC
-from forge.domain.blocks.evaluate import blocks_in
 from forge.domain.content import ConflictToken, FileSet, WrittenEdit, has_path
-from forge.domain.definitions import TASK_FILE, TaskDefinition, parse_task
-from forge.domain.errors import Forbidden, NotFound
+from forge.domain.definitions import TaskDefinition
+from forge.domain.errors import NotFound
 from forge.domain.grading import GradingStatus
-from forge.domain.identity import PLATFORM, Identity
-from forge.domain.ids import PublicationId, TaskId, VersionId, WorkflowId
-from forge.domain.plan_basics import PLAN_PATH, Snapshot
-from forge.domain.port_values import is_reserved
-from forge.domain.primitives import PrimitiveDeclaration
+from forge.domain.identity import Identity
+from forge.domain.ids import PublicationId, TaskId
 from forge.domain.publication_record import Publication
-from forge.domain.run_plan import PROGRAM_USES, RunPlan
-from forge.domain.run_task import RUNS_PATH, RunsFile
-from forge.domain.workflow_definition import (
-    WORKFLOW_FILE,
-    RunWorkflow,
-    WorkflowRef,
-    parse_run_workflow,
-    parse_workflow_ref,
-)
-from forge.domain.yaml_models import InvalidDefinition, Problem
+from forge.domain.run_plan import RunPlan, Snapshot, compared_of
+from forge.domain.run_task import RunsFile
+from forge.domain.yaml_models import Problem
 from forge.runtime.context import Context
-from forge.services import entrant_view, names, primitives, workflows
-from forge.services.task_save.records import CHANGED_CONTENT, DEFINITION_KEPT, Checked
-
-
-def _unopened(ref: WorkflowRef) -> Problem:
-    return Problem(
-        path=("workflow",),
-        message=f"Unicon cannot open the workflow {ref}: there is no such version, or it is not "
-        "shared with you. Check its name and version, or ask its owner to share it.",
-    )
+from forge.services import entrant_view, planning, task_files, workflows
+from forge.services.planning import Checked
+from forge.services.task_save.records import CHANGED_CONTENT
 
 
 async def _runs_file_of(ctx: Context, task: TaskId, publication: Publication) -> RunsFile | None:
-    """The publication's runs file, or none when it has none that reads."""
+    """What the publication's check found of its runs, none when its files
+    do not read."""
     try:
-        found = await ctx.forge.content.read_file(PLATFORM, task, RUNS_PATH, at=publication.version)
-    except NotFound:
+        return (await planning.published_at(ctx, task, publication.version)).runs
+    except ValueError:
         return None
-    return _runs_file(found.content)
 
 
-def _runs_file(content: bytes | None) -> RunsFile | None:
-    if content is None:
-        return None
+async def _plan_of(ctx: Context, task: TaskId, publication: Publication) -> RunPlan | None:
+    """The publication's plan, none when its files do not read."""
     try:
-        return RunsFile.from_bytes(content)
+        return (await planning.published_at(ctx, task, publication.version)).plan
     except ValueError:
         return None
 
@@ -83,86 +62,8 @@ async def _graded_under(ctx: Context, task: TaskId) -> set[str]:
 async def _definition_of(
     ctx: Context, task: TaskId, publication: Publication
 ) -> TaskDefinition | None:
-    """The publication's `task.yaml`, read once per process, or none when
-    it does not read.
-    """
-
-    async def read() -> TaskDefinition | None:
-        try:
-            found = await ctx.forge.content.read_file(
-                PLATFORM, task, TASK_FILE, at=publication.version
-            )
-            return parse_task(found.content)
-        except NotFound, InvalidDefinition:
-            return None
-
-    key = f"publications.definition.{task}.{publication.version}"
-    return await ctx.memo.remembered(key, DEFINITION_KEPT, read)
-
-
-async def _content(
-    ctx: Context,
-    as_: Identity,
-    task: TaskId,
-    path: str,
-    head: FileSet,
-    written: Mapping[str, WrittenEdit],
-) -> bytes | None:
-    """A file's content in the state: the save's when it writes the file,
-    otherwise the head's, or none when neither has it or the save removes
-    it.
-    """
-    if path in written:
-        return written[path].content
-    if path not in head.tokens:
-        return None
-    return (await ctx.forge.content.read_file(as_, task, path, at=head.version)).content
-
-
-@dataclass(frozen=True, slots=True)
-class _Found:
-    """A workflow as read, the forge's id for it, and the commit its version
-    stood at when it was read, which every later read of its files in the
-    same check is pinned to.
-    """
-
-    definition: RunWorkflow
-    workflow: WorkflowId
-    at: VersionId
-
-
-@dataclass(frozen=True, slots=True)
-class _Opened:
-    """The workflow a task names, none when it cannot be read or is in an
-    old form, with the problem saying so, and which workflow its name is,
-    by the forge's own id for it.
-    """
-
-    found: _Found | None
-    pins: dict[str, str]
-    problems: list[Problem]
-
-
-async def _workflow(ctx: Context, as_: Identity, ref: WorkflowRef) -> _Opened:
-    """The workflow `ref` names, its version resolved once to a commit and
-    `workflow.yaml` read there as `as_`.
-    """
-    workflow = await names.workflow_id(ctx, ref)
-    try:
-        at = await ctx.forge.workflows.workflow_version(as_, workflow, ref.version)
-        file = await ctx.forge.workflows.read_workflow_at(as_, workflow, at, WORKFLOW_FILE)
-        pins = {f"{ref.owner}/{ref.name}": await ctx.forge.workflows.workflow_key(workflow)}
-    except NotFound, Forbidden:
-        return _Opened(None, {}, [_unopened(ref)])
-    try:
-        definition = parse_run_workflow(file.content)
-    except InvalidDefinition as invalid:
-        message = (
-            f"The workflow {ref} is written in an older form that Unicon no longer reads, so "
-            f"its owner needs to make a new version of it. {invalid.detail}"
-        )
-        return _Opened(None, pins, [Problem(path=("workflow",), message=message)])
-    return _Opened(_Found(definition, workflow, at), pins, [])
+    """The publication's settings, none when they do not check."""
+    return await task_files.definition_at(ctx, task, publication.version)
 
 
 async def _moved_workflows(
@@ -199,20 +100,12 @@ async def _yanked_workflows(ctx: Context, task: TaskId, pinned: Mapping[str, str
     publications = await ctx.forge.workspaces.list_publications(task)
     if publications:
         latest = publications[-1]
-        try:
-            file = await ctx.forge.content.read_file(PLATFORM, task, PLAN_PATH, at=latest.version)
-        except NotFound:
-            file = None
-        if file is not None:
-            try:
-                plan = RunPlan.from_bytes(file.content)
-            except ValueError:
-                plan = None
-            for pin in () if plan is None else (plan.workflow, *plan.inner_workflows):
-                name = pin.ref.rsplit("@", 1)[0]
-                key = latest.workflows.get(name)
-                if key is not None:
-                    allowed.add((key, pin.ref.rsplit("@", 1)[1]))
+        plan = await _plan_of(ctx, task, latest)
+        for pin in () if plan is None else (plan.workflow, *plan.inner_workflows):
+            name = pin.ref.rsplit("@", 1)[0]
+            key = latest.workflows.get(name)
+            if key is not None:
+                allowed.add((key, pin.ref.rsplit("@", 1)[1]))
     problems: list[Problem] = []
     for ref, key in pinned.items():
         version = ref.rsplit("@", 1)[1]
@@ -230,49 +123,21 @@ async def _yanked_workflows(ctx: Context, task: TaskId, pinned: Mapping[str, str
     return problems
 
 
-async def _primitives(
-    ctx: Context, as_: Identity, definition: TaskDefinition
-) -> tuple[dict[str, PrimitiveDeclaration], tuple[Problem, ...]]:
-    """The declarations a value's `exec` program is compiled and run with
-    (`PROGRAM_USES`) when a value has one, read at their versions as `as_`,
-    and a problem at `scoring` for each that cannot be read, is not a
-    primitive, or does not validate.
-    """
-    found: dict[str, PrimitiveDeclaration] = {}
-    problems: list[Problem] = []
-    if any(blocks_in(tree, EXEC) for tree in definition.scoring.values.values()):
-        for use in PROGRAM_USES:
-            declaration, problem = await primitives.declaration(ctx, as_, parse_workflow_ref(use))
-            if problem is not None:
-                problems.append(
-                    Problem(
-                        path=("scoring",),
-                        message=f"A value's exec program cannot run: {problem}",
-                    )
-                )
-            elif declaration is not None:
-                found[use] = declaration
-    return found, tuple(problems)
-
-
 async def _published_snapshot(
     ctx: Context, as_: Identity, task: TaskId, latest: Publication
 ) -> tuple[Snapshot, FileSet]:
     """What the latest publication's grading depends on, and its files."""
     files = await ctx.forge.content.list_files(as_, task, at=latest.version)
-    plans = {
-        path: (await ctx.forge.content.read_file(as_, task, path, at=latest.version)).content
-        for path in sorted(files.tokens)
-        if is_reserved(path)
+    try:
+        found = await planning.published_at(ctx, task, latest.version)
+    except ValueError:
+        return Snapshot(plan=None, data={}, compared=None), files
+    data = {
+        path: str(token)
+        for each in found.compared.task_paths
+        for path, token in _under(files, each).items()
     }
-    named: tuple[str, ...] = ()
-    if PLAN_PATH in plans:
-        try:
-            named = RunPlan.from_bytes(plans[PLAN_PATH]).task_paths()
-        except ValueError:
-            named = ()
-    data = {path: str(token) for each in named for path, token in _under(files, each).items()}
-    return Snapshot(plans=plans, data=data), files
+    return Snapshot(plan=found.plan, data=data, compared=found.compared), files
 
 
 def _under(files: FileSet, path: str) -> Mapping[str, ConflictToken]:
@@ -301,15 +166,16 @@ async def _saved_snapshot(
     """
     plan = checked.run_plan
     assert plan is not None
+    compared = compared_of(plan)
     data: dict[str, str] = {}
-    for named in plan.task_paths():
+    for named in compared.task_paths:
         for path, token in _under(head, named).items():
             if path not in written:
                 data[path] = str(token)
         for path, edit in written.items():
             if edit.content is not None and has_path((path,), named):
                 data[path] = await _digest(ctx, as_, task, path, edit.content, published)
-    return Snapshot(plans={PLAN_PATH: plan.to_bytes()}, data=data)
+    return Snapshot(plan=plan, data=data, compared=compared)
 
 
 async def _digest(

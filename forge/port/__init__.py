@@ -20,7 +20,6 @@ change's author, so the package's role checks are the only gate there.
 
 from typing import Protocol, runtime_checkable
 
-from forge.port.computes import ComputePort
 from forge.port.content import ContentPort
 from forge.port.grading import GradingPort
 from forge.port.identity import IdentityPort, SignedIn
@@ -36,7 +35,6 @@ from forge.port.workspaces import WorkspacePort
 
 __all__ = [
     "Ci",
-    "ComputePort",
     "ContentPort",
     "Forge",
     "GitHost",
@@ -95,13 +93,10 @@ class GitHost(Protocol):
 
 
 class Ci(Protocol):
-    """The CI's areas: the grading runs and the machines that run them."""
+    """The CI's area: the grading runs."""
 
     @property
     def grading(self) -> GradingPort: ...
-
-    @property
-    def computes(self) -> ComputePort: ...
 
     async def aclose(self) -> None:
         """Release whatever the adapter holds open."""
@@ -137,9 +132,6 @@ class Forge(Protocol):
 
     @property
     def grading(self) -> GradingPort: ...
-
-    @property
-    def computes(self) -> ComputePort: ...
 
     @property
     def objects(self) -> ObjectStore: ...

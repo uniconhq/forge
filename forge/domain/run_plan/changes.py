@@ -1,8 +1,50 @@
+import hashlib
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from decimal import Decimal
+from typing import Any
 
-from forge.domain.plan_basics import PLAN_PATH, Snapshot
-from forge.domain.run_plan.models import EntrantEntry, Item, RunPlan, RunStep
-from forge.domain.run_plan.records import RELEASE_MOVED
+from forge.domain import exact_json
+from forge.domain.port_values import scalar_to_text
+from forge.domain.run_plan.models import EntrantEntry, RunPlan, RunStep
+from forge.domain.run_plan.records import PIPELINES
+from forge.domain.yaml_models import is_number
+
+Given = str | Mapping[str, str]
+"""A digest of what a step is given: one for a step done once, one per run
+for a step done per run."""
+
+
+@dataclass(frozen=True, slots=True)
+class Compared:
+    """What a later save compares of a plan: a digest of each step's
+    inputs, the task files a grading depends on, and those only the values'
+    programs read."""
+
+    given: Mapping[str, Given]
+    task_paths: tuple[str, ...]
+    program_files: frozenset[str]
+
+
+def compared_of(plan: RunPlan) -> Compared:
+    return Compared(
+        {name: _given(step) for name, step in plan.steps.items()},
+        plan.task_paths(),
+        frozenset(_program_files(plan)),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class Snapshot:
+    """What a publication's grading depends on: its plan and what a save
+    compares of it, none when it does not plan again, and a digest of each
+    data file the plan names, by its path.
+    """
+
+    plan: RunPlan | None
+    data: Mapping[str, str]
+    compared: Compared | None
+
 
 # What a save changes
 
@@ -11,20 +53,28 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
     """What changed in a task's plan between the previous publication and
     this one, in words a person reads, for the save's summary only: the
     workflow's version and files, each step added, removed or given other
-    inputs, a release moving a primitive's image in place, runs added or
-    removed, a task file a step is given, and what is shown during the
-    contest, before a release or while one stands, moving which runs are
-    early, graded first. Empty for a first publication.
+    inputs, a release running another image for a primitive, runs added or
+    removed, and a task file a step is given. Empty for a first
+    publication.
     What a regrade reruns is not decided from this list.
     """
+    return _changes(before, after, programs=True)
+
+
+def scores_only(before: Snapshot | None, after: Snapshot, changed: Sequence[str]) -> bool:
+    """Whether `changed`, what the save changes, is all in the values'
+    programs: their steps and the files only they read. Such a save scores
+    the task's submissions again instead of grading them again."""
+    return bool(changed) and set(changed).isdisjoint(_changes(before, after, programs=False))
+
+
+def _changes(before: Snapshot | None, after: Snapshot, *, programs: bool) -> tuple[str, ...]:
+    """`run_plan_changes`, leaving the values' programs out unless `programs`."""
     if before is None:
         return ()
-    new = RunPlan.from_bytes(after.plans[PLAN_PATH])
-    try:
-        old = RunPlan.from_bytes(before.plans[PLAN_PATH]) if PLAN_PATH in before.plans else None
-    except ValueError:
-        old = None
-    if old is None:
+    new, old = after.plan, before.plan
+    assert new is not None and after.compared is not None
+    if old is None or before.compared is None:
         return ("The way the task grades changed.",)
     changes: list[str] = []
     if old.workflow.ref != new.workflow.ref:
@@ -46,8 +96,8 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
                 old_inner[ref].files, new_inner[ref].files, f"The workflow {ref}'s file {{}}"
             )
     # A check's copy grades no submission, so it changes nothing here.
-    graded_old = [name for name, step in old.steps.items() if step.check is None]
-    graded_new = [name for name, step in new.steps.items() if step.check is None]
+    graded_old = [name for name, step in old.steps.items() if _compared_step(step, programs)]
+    graded_new = [name for name, step in new.steps.items() if _compared_step(step, programs)]
     for step_id in [*graded_new, *(each for each in graded_old if each not in graded_new)]:
         was, now = old.steps.get(step_id), new.steps.get(step_id)
         if was is None:
@@ -57,8 +107,8 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
         elif was.primitive != now.primitive:
             changes.append(f"The step {step_id} now uses {now.primitive}.")
         elif was.image != now.image:
-            changes.append(f"A release updated {now.primitive.partition('/')[2]} in place.")
-        elif _inputs(was, now.items) != _inputs(now, was.items):
+            changes.append(f"The step {step_id} runs another image of {now.primitive}.")
+        elif not _same(before.compared.given.get(step_id), after.compared.given.get(step_id)):
             changes.append(f"The inputs of the step {step_id} changed.")
     runs_before = {run.id: run for run in old.runs}
     runs_after = {run.id: run for run in new.runs}
@@ -69,20 +119,12 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
     if removed:
         changes.append(f"{_counted(removed)} removed.")
     changes += _sizes(old, new)
-    changes += _compared(before.data, after.data, "The file {}")
-    moved = any(
-        runs_before[run].early != runs_after[run].early for run in runs_before if run in runs_after
+    only = set() if programs else before.compared.program_files | after.compared.program_files
+    changes += _compared(
+        {path: each for path, each in before.data.items() if path not in only},
+        {path: each for path, each in after.data.items() if path not in only},
+        "The file {}",
     )
-    if moved:
-        changes.append("What is shown during the contest moved, so other runs are graded first.")
-    released_before = {run.id: run.early for run in old.for_split(True).runs}
-    released_after = {run.id: run.early for run in new.for_split(True).runs}
-    if not moved and any(
-        released_before[run] != released_after[run]
-        for run in released_before
-        if run in released_after
-    ):
-        changes.append(RELEASE_MOVED)
     return tuple(dict.fromkeys(changes))
 
 
@@ -90,14 +132,11 @@ def pin_moved(before: Snapshot | None, after: Snapshot) -> bool:
     """Whether a save moves the workflow's pin (SIMPLER-CORE.md 11.8): the
     task names another version or another workflow than the previous
     publication's plan, or the same at another commit. A first
-    publication, or one whose plan does not read, moves none."""
-    if before is None or PLAN_PATH not in before.plans:
+    publication, or one that does not plan again, moves none."""
+    if before is None or before.plan is None:
         return False
-    try:
-        old = RunPlan.from_bytes(before.plans[PLAN_PATH])
-    except ValueError:
-        return False
-    new = RunPlan.from_bytes(after.plans[PLAN_PATH])
+    old, new = before.plan, after.plan
+    assert new is not None
     if (old.workflow.ref, old.workflow.commit) != (new.workflow.ref, new.workflow.commit):
         return True
     old_pins = {pin.ref: pin.commit for pin in old.inner_workflows}
@@ -108,24 +147,63 @@ def pin_moved(before: Snapshot | None, after: Snapshot) -> bool:
 def steps_run_again(before: Snapshot | None, after: Snapshot) -> tuple[str, ...]:
     """The steps a submission graded under the previous publication runs
     again under this one, in the order its pipeline runs them, for the
-    save's effect: every step of the grading's pipeline, since no grading
-    reuses another's (#625). A step done at the save runs once, at the save,
-    and is left out. None for a first publication.
+    save's effect: every step of the grading's pipeline and its score run's,
+    since no grading reuses another's (#625). A step done at the save runs
+    once, at the save, and is left out. None for a first publication.
     """
     if before is None:
         return ()
-    new = RunPlan.from_bytes(after.plans[PLAN_PATH])
-    return tuple(dict.fromkeys(each.step for each in new.pipeline("grading")))
+    assert after.plan is not None
+    held = (*after.plan.pipeline("grading"), *after.plan.pipeline("score"))
+    return tuple(dict.fromkeys(each.step for each in held))
 
 
-def _inputs(step: RunStep, other: Mapping[str, Item] | None) -> object:
-    """What a step is given, each run's by its id among those `other`, the
-    same step in the other plan, holds too, for comparing: a run added or
-    removed is no change of the step's inputs.
-    """
-    if step.inputs is not None:
-        return step.inputs
-    return {run: item.inputs for run, item in (step.items or {}).items() if run in (other or {})}
+def _compared_step(step: RunStep, programs: bool) -> bool:
+    return step.check is None and (programs or step.value is None)
+
+
+def _program_files(plan: RunPlan) -> set[str]:
+    """The task files only the values' programs read."""
+    read: dict[bool, set[str]] = {True: set(), False: set()}
+    for kind in PIPELINES:
+        for held in plan.pipeline(kind):
+            read[plan.steps[held.step].value is not None] |= plan.files_read(held).task
+    return read[True] - read[False]
+
+
+def _digest(inputs: Mapping[str, Any]) -> str:
+    return hashlib.sha256(exact_json.dumps(_amounts(inputs)).encode()).hexdigest()[:16]
+
+
+def _amounts(value: Any) -> Any:
+    """Each number by its amount, so `2` and `2.0` are one input, as
+    `grade.yml` writes both."""
+    if isinstance(value, Mapping):
+        return {name: _amounts(each) for name, each in value.items()}
+    if isinstance(value, list | tuple):
+        return [_amounts(each) for each in value]
+    if is_number(value):
+        return Decimal(scalar_to_text(value))
+    return value
+
+
+def _given(step: RunStep) -> Given:
+    if step.items is None:
+        return _digest(step.inputs or {})
+    return {run: _digest(item.inputs) for run, item in step.items.items()}
+
+
+def _plain(given: Given) -> str | dict[str, str]:
+    return given if isinstance(given, str) else dict(given)
+
+
+def _same(was: Given | None, now: Given | None) -> bool:
+    """Whether a step is given the same, each run's compared only among the
+    runs both hold: a run added or removed is no change of the step's
+    inputs."""
+    if isinstance(was, Mapping) and isinstance(now, Mapping):
+        return all(was[run] == now[run] for run in was.keys() & now.keys())
+    return was == now
 
 
 def _compared(before: Mapping[str, object], after: Mapping[str, object], named: str) -> list[str]:
@@ -141,8 +219,8 @@ def _compared(before: Mapping[str, object], after: Mapping[str, object], named: 
 
 
 def _sizes(before: RunPlan, after: RunPlan) -> list[str]:
-    """A part's largest size that moved. A title is not a change, so a
-    titles-only save says nothing here.
+    """A part's largest size that moved. A part's title is not a change, so
+    a save changing only titles says nothing here.
     """
     found: list[str] = []
     for name in sorted(set(before.entrant) | set(after.entrant)):

@@ -65,7 +65,7 @@ def test_a_save_that_changes_nothing_says_so_in_each_part() -> None:
     assert _effect(BEFORE) == SaveEffect(
         results_change=False,
         summary="Nobody's result changes.",
-        runs_again=("No submission runs again: the tests and how they run are the same.",),
+        runs_again=("No submission runs again: what runs, and how, is the same.",),
         scores=("No score changes.",),
         reading=("Nothing entrants read changes.",),
     )
@@ -142,9 +142,7 @@ def test_a_latest_publication_that_no_longer_reads_is_not_taken_for_a_first_one(
         read=ReadChanges(statement=True),
     )
 
-    assert effect.runs_again == (
-        "No submission runs again: the tests and how they run are the same.",
-    )
+    assert effect.runs_again == ("No submission runs again: what runs, and how, is the same.",)
     assert effect.scores == (
         "The latest publication's settings no longer read, so its scores cannot be compared: "
         "every result is scored as this save says.",
@@ -220,7 +218,7 @@ def test_a_values_program_running_again_says_its_cost(regrades: int, said: str) 
         graded=True,
         read=NOTHING_READ,
         programs=("mean",),
-    ).runs_again == ("No submission runs again: the tests and how they run are the same.",)
+    ).runs_again == ("No submission runs again: what runs, and how, is the same.",)
 
 
 # Tasks

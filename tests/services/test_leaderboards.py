@@ -35,8 +35,8 @@ from tests.services.test_pipelines import (
     _staff,
     _submit,
 )
+from tests.services.test_run_read import CODE, Islands
 from tests.services.test_run_task_saves import TASKS
-from tests.services.test_steps import CODE, Islands
 
 CONTEST = Scope("acme", "spring")
 LEADERBOARDS = """\

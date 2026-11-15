@@ -9,12 +9,13 @@ from forge.domain.content import named_by
 from forge.domain.definitions import (
     DEFAULT_MAX_SIZE,
     PUBLIC_FOLDER,
+    Part,
     Scoring,
     TaskDefinition,
 )
 from forge.domain.grading import WALL_CEILING, Machine, wall_of
 from forge.domain.plan_basics import ReportEntry, StepLimits
-from forge.domain.port_values import escaped, scalar_to_text
+from forge.domain.port_values import scalar_to_text
 from forge.domain.primitives import (
     BATCH_SCALED,
     LIMIT_NAMES,
@@ -63,7 +64,6 @@ from forge.domain.run_plan.records import (
 from forge.domain.run_task import (
     FIRST_NOT_PASSED,
     SHOWN_WORDS,
-    Part,
     RunTask,
     listed,
     once_problems,
@@ -72,7 +72,7 @@ from forge.domain.run_task import (
 )
 from forge.domain.run_workflow import ResolvedStep, RunWorkflowCheck
 from forge.domain.types import FILES, Type
-from forge.domain.workflow_definition import SELF_REPORTED, RunWorkflow, references, whole_reference
+from forge.domain.workflow_definition import SELF_REPORTED, RunWorkflow, whole_reference
 from forge.domain.yaml_models import Path, Problem, is_number
 
 
@@ -122,6 +122,7 @@ class _Planner:
         task_files: Mapping[str, FileFact],
         workflow_files: Mapping[str, FileFact],
         machine: Machine,
+        images: Mapping[str, str],
         inner_files: Mapping[int, Mapping[str, FileFact]] | None = None,
     ) -> None:
         self.definition = definition
@@ -132,17 +133,18 @@ class _Planner:
         self.task_files = task_files
         self.workflow_files = workflow_files
         self.machine = machine
+        self.images = images
         self.inner_files = inner_files or {}
         self.entrant = frozenset(task.entrant)
         self.repeated = frozenset(task.runs[0].key) if task.runs else frozenset()
-        """The inputs whose value differs per run: each repeated one, the
+        """The inputs whose value differs per run: each set for each run, the
         entrant's given in parts among them."""
         self.classes: dict[str, StepClass] = {}
         """How often, and in which pipeline, each workflow step runs: once
         or once per run, in each grading."""
         self.reading: dict[str, StepClass] = {}
         """What each workflow step reads, as `step_class` classes it:
-        whether the entrant's inputs and a repeated input, directly or
+        whether the entrant's inputs and an input set for each run, directly or
         through a step before it. A step reading nothing of the entrant's
         is classed as if done at the save, though it runs in each grading
         (`_GRADED`)."""
@@ -287,7 +289,7 @@ class _Planner:
         assert isinstance(raw, str)
         found = whole_reference(raw, flat=True)
         if found is None:
-            return self._written(raw, run), []
+            return {"value": raw}, []
         if found.kind == "workflow":
             value: dict[str, Any] = {"workflow": found.name}
             if found.pin:
@@ -301,10 +303,7 @@ class _Planner:
         name = found.name
         declared = self.workflow.inputs[name]
         if name in self.entrant:
-            entrant = self._entrant(name, run)
-            if port.type is Type.TEXT and declared.type is not Type.TEXT:
-                return {"template": "{0}", "parts": [entrant]}, []
-            return entrant, []
+            return self._entrant(name, run), []
         given = self._given(name, run)
         if given is _ABSENT:
             return _ABSENT, []
@@ -315,27 +314,6 @@ class _Planner:
             return value, [value] if self._hidden(given, name, run) else []
         return {"value": scalar_to_text(given) if port.type is Type.TEXT else given}, []
 
-    def _written(self, raw: str, run: Any) -> dict[str, Any]:
-        """Text with references written into it: the task's scalars written
-        in now, the entrant's as template parts.
-        """
-        text = ""
-        parts: list[dict[str, Any]] = []
-        last = 0
-        for match, found in references(raw, flat=True):
-            text += escaped(raw[last : match.start()])
-            last = match.end()
-            if found.name in self.entrant:
-                text += f"{{{len(parts)}}}"
-                parts.append(self._entrant(found.name, run))
-            else:
-                given = self._given(found.name, run)
-                text += escaped(scalar_to_text(given) if given is not _ABSENT else "")
-        text += escaped(raw[last:])
-        if not parts:
-            return {"value": text.replace("{{", "{").replace("}}", "}")}
-        return {"template": text, "parts": parts}
-
     def _entrant(self, name: str, run: Any) -> dict[str, Any]:
         part = run.key.get(name) if run is not None else None
         if isinstance(part, Part):
@@ -343,8 +321,8 @@ class _Planner:
         return {"entrant": name}
 
     def _given(self, name: str, run: Any) -> object:
-        """What the task fills an input with in `run`: its repeated value or
-        its setting, or `_ABSENT` for an optional input left out.
+        """What the task fills an input with in `run`: its value in the run
+        or its setting, or `_ABSENT` for an optional input left out.
         """
         if run is not None and name in run.key:
             return run.key[name]
@@ -530,8 +508,8 @@ class _Planner:
     def builds(self, exec_: PrimitiveDeclaration) -> list[Problem]:
         """A `build-<step>` step at the save for each `EXEC_USE` step whose
         source is the task's own: given only the workflow's files, the
-        task's settings and words written in, never the entrant's nor a
-        repeated input, so the same for every grading. It compiles that
+        task's settings and words written in, never the entrant's nor an
+        input set for each run, so the same for every grading. It compiles that
         source with the `build` form of `exec_` and runs nothing, so a
         source that does not compile refuses the publication before it
         takes over. A programs-form step's own program of the task's
@@ -633,7 +611,7 @@ class _Planner:
     def _own_source(self, given: Mapping[str, Any]) -> bool:
         """Whether a program's `source`, `language` and `entry`, as the
         workflow gives them, are the task's own: they read no step, no
-        entrant input and no repeated input."""
+        entrant input and no input set for each run."""
         found = _references_in([given.get(key) for key in BUILT])
         return SOURCE in given and all(
             each.kind == "workflow"
@@ -743,24 +721,28 @@ class _Planner:
 
     # Pipelines
 
-    def pipelines(self, *, released: bool = False) -> dict[PipelineKind, tuple[PipelineStep, ...]]:
-        """The pipelines of a grading made before any release, or with
-        `released`, of one made while the task's results are released: the
-        save's, each build of a source of the task's own (`builds`), and the
-        grading's, one line over every run (#647), its shown runs first in
-        each step (#649).
+    def pipelines(self) -> dict[PipelineKind, tuple[PipelineStep, ...]]:
+        """The pipelines: the save's, each build of a source of the task's
+        own (`builds`), the grading's, one line over every run in the task's
+        order (#647), and the score run's, each value's program, which reads
+        the runs a grading gave (Open question 27).
         """
-        early = self.task.early(released=released)
-        runs = (
-            *(run.id for run in self.task.runs if run.id in early),
-            *(run.id for run in self.task.runs if run.id not in early),
-        )
+        runs = tuple(run.id for run in self.task.runs)
         builds = tuple(
             PipelineStep(name=step, step=step, limits=self._limits(step, None))
             for step, made in self.program_steps.items()
             if made.value is None or made.value.report is None
         )
-        return {**({"save": builds} if builds else {}), "grading": self._grading(runs)}
+        scores = tuple(
+            PipelineStep(name=step, step=step, limits=self._limits(step, None))
+            for step, made in self.program_steps.items()
+            if made.value is not None and made.value.report is not None
+        )
+        return {
+            **({"save": builds} if builds else {}),
+            "grading": self._grading(runs),
+            **({"score": scores} if scores else {}),
+        }
 
     def whole(self) -> tuple[PipelineStep, ...]:
         """Every step graded per submission laid out as one pipeline over
@@ -770,20 +752,13 @@ class _Planner:
 
     def _grading(self, runs: tuple[str, ...]) -> tuple[PipelineStep, ...]:
         """The grading's pipeline over `runs`, in that order: each workflow
-        step, then each value's program, which reads the runs before it."""
-        held: list[tuple[str, tuple[str, ...] | None]] = [
-            (step.id, None if self.classes[step.id] == "grading_once" else runs)
-            for step in self.workflow.steps
-        ]
-        made = self._pipeline(held)
-        for name in self.task.programs:
-            program = f"exec-{name}"
-            if program in self.program_steps:
-                made = (
-                    *made,
-                    PipelineStep(name=program, step=program, limits=self._limits(program, None)),
-                )
-        return made
+        step."""
+        return self._pipeline(
+            [
+                (step.id, None if self.classes[step.id] == "grading_once" else runs)
+                for step in self.workflow.steps
+            ]
+        )
 
     def _once_outcomes(self, step_id: str) -> tuple[str, ...]:
         """The outcomes the step's declaration says it gives the same for
@@ -792,7 +767,7 @@ class _Planner:
         return outcome.once_outcomes if outcome is not None else ()
 
     def _pipeline(self, held: list[tuple[str, tuple[str, ...] | None]]) -> tuple[PipelineStep, ...]:
-        """The Woodpecker steps of one pipeline from the workflow steps it
+        """The steps of one pipeline from the workflow steps it
         holds, each with the runs it holds of it, in the workflow's order,
         which they run in: a step reads only the steps before it.
         """
@@ -878,12 +853,11 @@ class _Planner:
         return problems
 
     def _where(self, name: str) -> Path:
-        """Where in `task.yaml` the task fills an input."""
+        """Where in the request the task fills an input."""
         if name in self.definition.inputs:
             return ("inputs", name)
-        for index, axis in enumerate(self.definition.repeat):
-            if name in axis.inputs:
-                return ("repeat", index, "inputs", axis.inputs.index(name))
+        if name in self.definition.columns:
+            return ("runs",)
         return ("inputs",)
 
     # What the save refuses and notes
@@ -1018,7 +992,7 @@ class _Planner:
             common: dict[str, Any] = {
                 "class": kind,
                 "primitive": resolved.use,
-                "image": declaration.image,
+                "image": self.images[step.id],
                 "network": declaration.network,
                 "cache": declaration.cache,
                 "boxes": (len(resolved.programs) or 1) if boxed in BOXED else None,

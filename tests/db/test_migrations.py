@@ -8,7 +8,9 @@ one grading per submission and attempt, its result emptied, and gives
 extensions their tasks; a submission staff cancelled before cancels
 carried a sentence is given a stock one; and entrants take the place of
 contestants and teams, the rows that named their workspaces gone with
-them, an organiser's invite kept.
+them, an organiser's invite kept; and a run that reports once drops the
+steps' tables, a row's run user and the org's CI state, and brings them
+back empty.
 """
 
 import base64
@@ -28,16 +30,10 @@ from pydantic import SecretStr
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
-from forge.adapters.ci.woodpecker.ci_state import read_state
-from forge.adapters.ci.woodpecker.http import WoodpeckerAuth
-from forge.adapters.fakes import FakeForge
 from forge.db.migrations import alembic_config, downgrade_to_base, upgrade_to_head
 from forge.db.tables import Grading, OrgAccount, metadata
-from forge.domain.ids import OrgId
 from forge.runtime.setup import Setup
-from forge.services import org_accounts
 from forge.settings import TEST_KEY, decode_key
-from forge.testing import FakeClock
 
 STOCK_REASON = "The organisers cancelled this grading."
 """The sentence revision 0014 gives a submission staff cancelled before
@@ -54,9 +50,7 @@ TABLES = {
     "invites",
     "marks",
     "regrades",
-    "grading_steps",
     "step_outputs",
-    "publication_objects",
     "releases",
     "entries",
     "hold_ends",
@@ -152,9 +146,7 @@ async def test_a_grading_row_round_trips_with_its_result_exactly(setup: Setup) -
             idempotency_key="key-12345678",
             status="done",
             result=result,
-            log_key="logs/1",
             run_id="12/3",
-            callback_token_hash=b"\x00" * 32,
             finished_at=datetime.now(UTC),
         )
         ctx.db.add(row)
@@ -181,13 +173,12 @@ async def test_an_org_account_carries_its_ciphertext(setup: Setup) -> None:
                 org_id="acme",
                 username="unicon-ci-acme",
                 forge_token=b"\x01",
-                ci_state=b"\x03",
                 event_secret=b"\x02",
             )
         )
     async with setup.unit_of_work() as ctx:
         account = (await ctx.db.execute(select(OrgAccount))).scalar_one()
-    assert (account.forge_token, account.ci_state) == (b"\x01", b"\x03")
+    assert (account.forge_token, account.event_secret) == (b"\x01", b"\x02")
     assert account.forge_user_id is None
     assert account.created_at is not None
 
@@ -200,7 +191,6 @@ async def test_a_time_reads_back_in_utc_whatever_zone_the_server_is_in(setup: Se
                 org_id="acme",
                 username="unicon-ci-acme",
                 forge_token=b"",
-                ci_state=b"",
                 event_secret=b"",
             )
         )
@@ -297,22 +287,6 @@ def test_a_grading_row_is_a_submissions_and_only_a_save_has_none(
     ):
         with pytest.raises(IntegrityError), engine.begin() as connection:
             _row(connection, **given)
-    engine.dispose()
-
-
-def test_no_two_rows_not_finished_share_a_user(migrated_database_url: str) -> None:
-    engine = create_engine(migrated_database_url)
-    with engine.begin() as connection:
-        _row(connection, pipeline="'save'", status="'done'", run_user="10001")
-        _row(connection, pipeline="'save'", run_user="10001", publication_id="'p2'")
-    with pytest.raises(IntegrityError), engine.begin() as connection:
-        _row(
-            connection,
-            pipeline="'save'",
-            status="'running'",
-            run_user="10001",
-            publication_id="'p3'",
-        )
     engine.dispose()
 
 
@@ -755,7 +729,8 @@ def test_the_ci_credentials_move_into_one_state_and_back_with_the_same_token(
     command.downgrade(config, "0016")
     _accounts_before_the_state(migrated_database_url, b"ci-token-acme")
 
-    command.upgrade(config, "head")
+    # 0040 drops the state again, so it is read just before.
+    command.upgrade(config, "0039")
 
     moved = _rows(migrated_database_url, "ci_state")
     assert json.loads(_opened(moved["acme"]["ci_state"])) == {
@@ -799,61 +774,6 @@ def test_without_the_key_a_token_is_not_moved_and_nothing_changes(
     assert _opened(kept["acme"]["ci_token"]) == b"ci-token-acme"
     monkeypatch.setenv("UNICON_TOKEN_ENCRYPTION_KEY", TEST_KEY)
     command.upgrade(config, "head")
-
-
-async def test_an_orgs_ci_token_still_works_after_the_state_is_made(
-    migrated_database_url: str,
-    setup: Setup,
-    fake: FakeForge,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The org signed in a day before the migration grades on with the token
-    it had: nothing is refreshed, and the CI is shown the same token.
-    """
-    monkeypatch.setenv("UNICON_TOKEN_ENCRYPTION_KEY", TEST_KEY)
-    config = alembic_config(migrated_database_url)
-    command.downgrade(config, "0016")
-    _accounts_before_the_state(migrated_database_url, b"ci-token-acme")
-    command.upgrade(config, "head")
-    clock.set(SIGNED_IN_AT + timedelta(days=1))
-
-    async with setup.unit_of_work() as ctx:
-        account = await org_accounts.identity(ctx, OrgId("acme"))
-
-    assert account.forge_token == "forge-token-acme"
-    assert read_state(account.ci_state).token == "ci-token-acme"
-    assert await WoodpeckerAuth("ci-admin").header(account) == "Bearer ci-token-acme"
-    assert fake.calls_to("refresh") == []
-
-
-async def test_an_orgs_state_made_by_the_migration_is_refreshed_once_stale(
-    migrated_database_url: str,
-    setup: Setup,
-    fake: FakeForge,
-    clock: FakeClock,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The state the migration made names the account by its forge id, so
-    once it is stale the org signs in again as that account.
-    """
-    monkeypatch.setenv("UNICON_TOKEN_ENCRYPTION_KEY", TEST_KEY)
-    config = alembic_config(migrated_database_url)
-    command.downgrade(config, "0016")
-    _accounts_before_the_state(migrated_database_url, b"ci-token-acme")
-    command.upgrade(config, "head")
-    fake.add_user(9, "unicon-ci-acme")
-    fake.ci.ci_users["unicon-ci-acme"] = 4
-    clock.set(SIGNED_IN_AT + timedelta(days=21))
-
-    async with setup.unit_of_work() as ctx:
-        account = await org_accounts.identity(ctx, OrgId("acme"))
-
-    state = read_state(account.ci_state)
-    assert (state.user_id, state.account_id) == (4, 9)
-    assert state.token not in ("", "ci-token-acme")
-    assert state.signed_in_at == clock.now()
-    assert len(fake.calls_to("refresh")) == 1
 
 
 OTHER_KEY = base64.urlsafe_b64encode(b"\x01" * 32).decode().rstrip("=")
@@ -1164,5 +1084,91 @@ def test_one_row_per_grading_keeps_each_early_row_as_its_gradings_and_drops_each
     assert rows() == {
         table: [(early, "early")] for table in ("gradings", "grading_steps", "step_outputs")
     }
+    engine.dispose()
+    upgrade_to_head(migrated_database_url)
+
+
+def test_a_run_that_reports_once_drops_the_steps_and_the_ci_state_and_brings_them_back_empty(
+    migrated_database_url: str,
+) -> None:
+    config = alembic_config(migrated_database_url)
+    command.downgrade(config, "0039")
+    engine = create_engine(migrated_database_url)
+    dead = {"progress", "log_key", "callback_token_hash"}
+    grading = "00000000-0000-0000-0000-000000000001"
+    with engine.begin() as connection:
+        _row(
+            connection,
+            id=f"'{grading}'",
+            status="'dispatched'",
+            run_id="'7'",
+            run_user="10001",
+            restarts="'6'",
+            deadline_at="now()",
+            **SUBMISSION,
+        )
+        connection.execute(
+            text(
+                "INSERT INTO grading_steps (grading_id, step, pipeline, token_hash, expires_at) "
+                "VALUES (:grading, 'solution', 'grading', '\\x00', now())"
+            ),
+            {"grading": grading},
+        )
+        connection.execute(
+            text(
+                "INSERT INTO publication_objects (publication_id, task_id, objects, read_at) "
+                "VALUES ('acme/spring/sum#1', 'acme/spring/sum', '{}', now())"
+            )
+        )
+        connection.execute(
+            text(
+                "INSERT INTO org_accounts (id, org_id, username, forge_token, ci_state, "
+                "event_secret) VALUES (gen_random_uuid(), 'acme', 'unicon-ci-acme', '\\x01', "
+                "'\\x03', '\\x02')"
+            )
+        )
+
+    def state() -> tuple[set[str], set[str], set[str | None], set[str]]:
+        found = inspect(engine)
+        return (
+            {"grading_steps", "publication_objects"} & set(found.get_table_names()),
+            {"run_user", "restarts", "deadline_at", "run_number", *dead}
+            & {column["name"] for column in found.get_columns("gradings")},
+            {index["name"] for index in found.get_indexes("gradings")}
+            & {"ix_gradings_run_user", "ix_gradings_status"},
+            {"ci_state"} & {column["name"] for column in found.get_columns("org_accounts")},
+        )
+
+    command.upgrade(config, "0040")
+    assert state() == (
+        set(),
+        {"run_number"},
+        {"ix_gradings_status"},
+        set(),
+    )
+    with engine.connect() as connection:
+        kept = connection.execute(text("SELECT id::text, run_id, run_number FROM gradings")).all()
+        account: bytes = connection.execute(
+            text("SELECT forge_token FROM org_accounts")
+        ).scalar_one()
+    assert ([tuple(row) for row in kept], account) == ([(grading, "7", None)], b"\x01")
+
+    command.downgrade(config, "0039")
+    assert state() == (
+        {"grading_steps", "publication_objects"},
+        {"run_user", "restarts", "deadline_at", *dead},
+        {"ix_gradings_run_user"},
+        {"ci_state"},
+    )
+    with engine.connect() as connection:
+        back = connection.execute(
+            text("SELECT run_user, restarts, deadline_at FROM gradings")
+        ).one()
+        steps: int = connection.execute(text("SELECT count(*) FROM grading_steps")).scalar_one()
+        objects: int = connection.execute(
+            text("SELECT count(*) FROM publication_objects")
+        ).scalar_one()
+        ci_state: bytes = connection.execute(text("SELECT ci_state FROM org_accounts")).scalar_one()
+    assert (tuple(back), steps, objects, ci_state) == ((None, None, None), 0, 0, b"")
     engine.dispose()
     upgrade_to_head(migrated_database_url)

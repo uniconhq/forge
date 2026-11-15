@@ -1,14 +1,14 @@
-"""A contest's and a task's settings read and saved as a form's values: the
-file's data with leaderboards, columns, groups and values as named lists; a
-save writes the values into the file as it is, keeping its comments, through
-the same checks as the file's own save, and refuses a stale token, an
-admin-only key changed by a manager and two entries with one name.
+"""A contest's settings read and saved as a form's values: the file's data
+with leaderboards and columns as named lists; a save writes the values into
+the file as it is, keeping its comments, through the same checks as the
+file's own save, and refuses a stale token, an admin-only key changed by a
+manager and two entries with one name. A task's form reads and saves the
+task's request as it is.
 """
 
 import pytest
 
 from forge.domain import settings_values
-from forge.domain.content import ConflictToken, Edit, Values
 from forge.domain.errors import AdminOnly, Conflict, Forbidden, Rejected
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId
@@ -16,9 +16,9 @@ from forge.domain.roles import Role, Scope
 from forge.domain.settings_values import MAX_FILE
 from forge.domain.yaml_models import InvalidDefinition
 from forge.runtime.setup import Setup
-from forge.services import form_values, task_save
+from forge.services import form_values, task_files, task_save
 from forge.services.access import Organiser
-from forge.services.task_save import Draft
+from forge.services.task_save import Draft, RequestEdit
 from tests.services.conftest import SPRING, Acme, organiser, write_contest
 
 COMMENTED = """\
@@ -203,103 +203,84 @@ async def test_a_hold_with_no_end_is_refused_at_the_hold(
     assert [problem["path"] for problem in refused.value.errors] == [("hold", "until")]
 
 
-async def test_a_tasks_values_save_with_the_task_keeping_its_comments(
+async def test_a_tasks_request_saved_reads_back_as_saved(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    read = await form_values.read(setup, acme.ada, sum_task)
-    assert read.values is not None
-    values = read.values
-    assert values["scoring"]["values"][0]["name"] == "score"
-    values["name"] = "Sum of Three"
-    values["scoring"]["groups"] = [{"name": "first", "picks": {"input": ["tests/1.in"]}}]
+    read = await task_files.read(setup, acme.ada, sum_task)
+    request = read.request
+    request["name"] = "Sum of Three"
+    request["scoring"]["groups"] = {"first": {"input": ["1.in"]}}
 
-    await task_save.save(setup, acme.ada, sum_task, {"task.yaml": Edit(Values(values), read.token)})
+    await task_save.save(setup, acme.ada, sum_task, {}, request=RequestEdit(request, read.token))
 
-    after = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    text = after.content.decode()
-    assert text.startswith("# The task's settings.")
-    assert 'name: "Sum of Three"\n' in text
-    assert "  groups:\n    first: {input: [tests/1.in]}\n" in text
+    after = await task_files.read(setup, acme.ada, sum_task)
+    assert after.request == request
+    assert after.token != read.token
 
 
-async def test_a_task_group_that_picks_nothing_is_refused_at_the_group(
+async def test_a_task_value_holding_dollar_braces_is_refused_before_any_write(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    read = await form_values.read(setup, acme.ada, sum_task)
-    assert read.values is not None
-    read.values["scoring"]["groups"] = [{"name": "first", "picks": {}}]
+    read = await task_files.read(setup, acme.ada, sum_task)
+    read.request["name"] = "Sum ${{ secrets.x }}"
+
+    with pytest.raises(InvalidDefinition) as refused:
+        await task_save.save(
+            setup, acme.ada, sum_task, {}, request=RequestEdit(read.request, read.token)
+        )
+
+    assert refused.value.errors == [
+        {"path": ("name",), "message": "A value can't hold ${{, which Forgejo reads as code."}
+    ]
+    assert (await task_files.read(setup, acme.ada, sum_task)).token == read.token
+
+
+async def test_a_task_part_of_the_wrong_shape_is_refused_even_as_a_draft(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    read = await task_files.read(setup, acme.ada, sum_task)
+    read.request["environment"] = "python"
+    read.request["inputs"]["code"] = {"entrant": {"options": "python"}}
+    del read.request["scoring"]
+
+    with pytest.raises(InvalidDefinition) as refused:
+        await task_save.save(
+            setup,
+            acme.ada,
+            sum_task,
+            {},
+            request=RequestEdit(read.request, read.token),
+            keep_as_draft=True,
+        )
+
+    assert refused.value.errors == [
+        {
+            "path": ("environment",),
+            "message": "This must be a set of named settings, not a single value.",
+        },
+        {"path": ("inputs", "code", "entrant", "options"), "message": "This must be a list."},
+    ]
+    assert (await task_files.read(setup, acme.ada, sum_task)).token == read.token
+
+
+async def test_a_task_group_that_picks_nothing_is_a_draft_naming_the_group(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    read = await task_files.read(setup, acme.ada, sum_task)
+    read.request["scoring"]["groups"] = {"first": {}}
 
     saved = await task_save.save(
-        setup, acme.ada, sum_task, {"task.yaml": Edit(Values(read.values), read.token)}
+        setup, acme.ada, sum_task, {}, request=RequestEdit(read.request, read.token)
     )
 
     assert isinstance(saved, Draft)
     assert [error["path"] for error in saved.errors] == [("scoring", "groups", "first")]
 
 
-@pytest.mark.parametrize(
-    ("groups", "values", "path"),
-    [
-        ([{"name": "", "picks": {"input": ["tests/1.in"]}}], None, ("scoring", "groups", "")),
-        (None, [{"name": "", "formula": 1}], ("scoring", "values", "")),
-        (
-            None,
-            [{"name": "score", "formula": 1}, {"name": "score", "formula": 2}],
-            ("scoring", "values", "score"),
-        ),
-    ],
-)
-async def test_a_group_or_value_with_no_name_or_a_repeated_one_is_refused(
-    setup: Setup,
-    acme: Acme,
-    sum_task: TaskId,
-    groups: list[object] | None,
-    values: list[object] | None,
-    path: tuple[str, ...],
-) -> None:
-    read = await form_values.read(setup, acme.ada, sum_task)
-    assert read.values is not None
-    if groups is not None:
-        read.values["scoring"]["groups"] = groups
-    if values is not None:
-        read.values["scoring"]["values"] = values
-
-    try:
-        saved = await task_save.save(
-            setup, acme.ada, sum_task, {"task.yaml": Edit(Values(read.values), read.token)}
-        )
-    except InvalidDefinition as refused:
-        paths = [problem["path"] for problem in refused.errors]
-    else:
-        assert isinstance(saved, Draft)
-        paths = [error["path"] for error in saved.errors]
-
-    assert path in [tuple(each[: len(path)]) for each in paths]
-
-
-async def test_a_tasks_values_with_a_stale_token_are_refused(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    read = await form_values.read(setup, acme.ada, sum_task)
-    assert read.values is not None
-    acme.fake.reset_calls()
-
-    with pytest.raises(Conflict):
-        await task_save.save(
-            setup,
-            acme.ada,
-            sum_task,
-            {"task.yaml": Edit(Values(read.values), ConflictToken("stale"))},
-        )
-
-    assert acme.fake.calls_to("save_files") == []
-
-
 async def test_settings_values_over_the_most_a_file_holds_are_refused_before_any_write(
-    setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
+    setup: Setup, acme: Acme, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     contest = await form_values.read(setup, acme.ada, SPRING)
-    task = await form_values.read(setup, acme.ada, sum_task)
     big = {"name": "x" * MAX_FILE}
 
     def unwritten(*_: object) -> str:
@@ -310,9 +291,5 @@ async def test_settings_values_over_the_most_a_file_holds_are_refused_before_any
 
     with pytest.raises(Rejected, match="Settings can be at most 256 KB"):
         await form_values.write_contest(setup, acme.ada, SPRING, big, contest.token)
-    with pytest.raises(Rejected, match="Settings can be at most 256 KB"):
-        await task_save.save(
-            setup, acme.ada, sum_task, {"task.yaml": Edit(Values(big), task.token)}
-        )
 
     assert acme.fake.calls_to("write_file") == []

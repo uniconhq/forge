@@ -1,9 +1,9 @@
-"""The save that publishes. A valid save writes the organiser's files and the
-task's plan, `plans/plan.json`, as one change and publishes exactly that
-change, numbered after the last, with a note that reads back. A save another
-save landed under is kept as a draft, and so, always, is a save asked to be.
-A save inside `plans/` and a manager's change to an admin-only setting are
-refused with nothing written. A save that does not check is a draft: its
+"""The save that publishes. A valid save writes the organiser's files and
+forge's files built from the task's request as one change and publishes
+exactly that change, numbered after the last, with a note that reads back. A
+save another save landed under is kept as a draft, and so, always, is a save
+asked to be. A save of forge's files as files and a manager's change to an
+admin-only setting are refused with nothing written. A save that does not check is a draft: its
 files written, no publication, and its errors recomputed whenever the task's
 state is read. What changed how the task grades is named, and once the
 contest has started such a save asks to be confirmed; a change to how it
@@ -15,45 +15,75 @@ its due.
 """
 
 import asyncio
-import json
 from collections.abc import Mapping
 from datetime import timedelta
+from pathlib import Path
 from typing import Any
 from unittest.mock import ANY
 
 import pytest
 from sqlalchemy import func, select, update
 
+import forge
 from forge.db.tables import Grading
+from forge.domain.ci_files.task_file import (
+    GRADE_PATH,
+    LOCK_FILE,
+    SAVE_PATH,
+    SCORE_PATH,
+    read_task,
+)
 from forge.domain.content import Edit
-from forge.domain.contracts import violation
+from forge.domain.definitions.basics import TASK_FILE
 from forge.domain.errors import (
     AdminOnly,
     ConfirmationRequired,
     Conflict,
     Forbidden,
     InvalidInputs,
+    InvalidPath,
     ReservedPath,
 )
 from forge.domain.grading import GradingStatus
-from forge.domain.identity import PLATFORM, AsUser
+from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId
-from forge.domain.plan_basics import PLAN_PATH
-from forge.domain.roles import Role, RoleGrant, Scope, contest_id_of, task_scope
-from forge.domain.run_plan import RunPlan
-from forge.domain.run_task import RUNS_PATH
+from forge.domain.roles import Role, Scope, contest_id_of, task_scope
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.save_effect import SaveEffect
 from forge.domain.submissions import SubmittedInput
-from forge.domain.workflow_definition import WORKFLOW_FILE
-from forge.domain.workflows import Visibility
-from forge.domain.yaml_models import path_text
+from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import gradings, submissions, task_save, tasks, timelines
+from forge.services import (
+    gradings,
+    planning,
+    submissions,
+    task_files,
+    task_save,
+    tasks,
+    timelines,
+)
 from forge.services.access import Organiser
-from forge.services.task_save import Draft, Published
+from forge.services.task_save import Draft, Published, RequestEdit
 from forge.services.task_save.records import Preparing
-from forge.testing import CLASSIC, PLACEHOLDER_DIGEST, PRIMITIVES, FakeClock, prepared
-from tests.services.conftest import Acme, Entered, checked, organiser, upload, write_contest
+from forge.testing import (
+    CLASSIC,
+    PLACEHOLDER_DIGEST,
+    PRIMITIVES,
+    FakeClock,
+    head_request,
+    prepared,
+    save_task,
+    workflow_files,
+)
+from tests.services.conftest import (
+    SUM,
+    Acme,
+    Entered,
+    checked,
+    organiser,
+    upload,
+    write_contest,
+)
 
 RUNNING = """\
 name: Spring 2026
@@ -65,35 +95,13 @@ tasks:
   - id: sum
 """
 
-WORKFLOW = CLASSIC[WORKFLOW_FILE]
-"""The built-in workflow's `workflow.yaml`."""
-ONE_RUN = b"      - [1.in, 1.ans]\n"
-"""The starter's one run, as its `repeat` lists it."""
-SECOND_RUN = ONE_RUN + b"      - [tests/2.in, tests/2.ans]\n"
+WORKFLOW = (Path(forge.__file__).parent / "testing_data" / "classic" / "request.yaml").read_bytes()
+"""The built-in workflow's request."""
+ONE_RUN = b"- input: 1.in\n  answer: 1.ans\n"
+"""The starter's one run, as its `tests` list it."""
+SECOND_RUN = ONE_RUN + b"- {input: tests/2.in, answer: tests/2.ans}\n"
 
-OLD_CLASSIC = b"""\
-name: unicon/classic
-version: v1
-
-inputs:
-  - id: submission
-    type: code
-  - id: testcases
-    type: file[]
-
-steps:
-  - id: compile
-    use: unicon/build@v1
-    with:
-      source: ${{ inputs.submission }}
-      language: ${{ inputs.submission.language }}
-
-outputs:
-  outcome: ${{ steps.compile.outcome }}
-"""
-"""`unicon/classic@v1` as the format before this one wrote it, cut short."""
-
-OLD_COMPILE = b"""\
+UNREADABLE_PRIMITIVE = b"""\
 name: unicon/compile
 version: v1
 batch: false
@@ -107,7 +115,7 @@ outputs:
   compile_log: {type: text}
   outcome: {type: outcome}
 """
-"""The first `unicon/compile`'s declaration as the format before this one wrote it."""
+"""A primitive declaration forge cannot read."""
 
 
 async def _edits(acme: Acme, task: TaskId, contents: Mapping[str, bytes | None]) -> dict[str, Edit]:
@@ -116,15 +124,16 @@ async def _edits(acme: Acme, task: TaskId, contents: Mapping[str, bytes | None])
     return {path: Edit(content, head.tokens.get(path)) for path, content in contents.items()}
 
 
-def _task_yaml(acme: Acme) -> bytes:
-    return acme.fake.state.repos[("acme", "spring.sum.task")].files["task.yaml"]
+async def _task_yaml(setup: Setup) -> bytes:
+    """The task's request as it is now, as YAML text."""
+    return await head_request(setup, SUM)
 
 
-def _with(acme: Acme, old: bytes, new: bytes) -> dict[str, bytes]:
-    """`task.yaml` as it is now, with `old` replaced by `new`."""
-    current = _task_yaml(acme)
+async def _with(setup: Setup, old: bytes, new: bytes) -> dict[str, bytes]:
+    """The request as it is now, with the first `old` replaced by `new`."""
+    current = await _task_yaml(setup)
     assert old in current, old
-    return {"task.yaml": current.replace(old, new)}
+    return {"task.yaml": current.replace(old, new, 1)}
 
 
 async def _save(
@@ -135,7 +144,7 @@ async def _save(
     who: Organiser | None = None,
     **options: Any,
 ) -> Published | Draft | Preparing:
-    result = await task_save.save(
+    result = await save_task(
         setup, who or acme.ada, task, await _edits(acme, task, contents), **options
     )
     result = await prepared(setup, who or acme.ada, task, result)
@@ -162,16 +171,20 @@ async def _published(setup: Setup, acme: Acme, task: TaskId) -> Published:
     return result
 
 
-async def _workflow(acme: Acme, name: str, content: bytes, owner: str = "unicon") -> None:
-    """A public workflow at `v1` with `content` as its `workflow.yaml`, beside
-    the built-in workflow's other files."""
-    made = await acme.fake.workflows.create_workflow(
-        PLATFORM, owner, name, {**CLASSIC, WORKFLOW_FILE: content}, Visibility.PUBLIC
-    )
+async def _workflow(acme: Acme, name: str, request: bytes, owner: str = "unicon") -> None:
+    """A public workflow at `v1` built from `request`, beside the built-in
+    workflow's other files."""
+    await _workflow_files(acme, name, {**CLASSIC, **workflow_files(request)}, owner)
+
+
+async def _workflow_files(
+    acme: Acme, name: str, files: Mapping[str, bytes], owner: str = "unicon"
+) -> None:
+    made = await acme.fake.workflows.create_workflow(PLATFORM, owner, name, dict(files))
     await acme.fake.workflows.create_workflow_version(PLATFORM, made, "v1")
 
 
-async def test_the_starters_first_save_publishes_its_plan_and_the_plan_keeps_the_contract(
+async def test_the_starters_first_save_publishes_its_plan_with_the_lock_beside_grade_yml(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     result = await _save(setup, acme, sum_task, {"statement.md": b"Add two numbers.\n"})
@@ -189,29 +202,35 @@ async def test_the_starters_first_save_publishes_its_plan_and_the_plan_keeps_the
         reading=("Entrants read the task from its release.",),
     )
     saved = acme.fake.calls_to("save_files")
-    assert len(saved) == 3
     assert all(
         (call.identity, call.arguments["author"]) == (PLATFORM, acme.ada.user.id) for call in saved
     )
+    # The save's own change, then the one its packages were prepared for.
     assert [call.arguments["paths"] for call in saved] == [
-        ["statement.md"],
-        ["environment.lock"],
-        [PLAN_PATH, RUNS_PATH],
+        [GRADE_PATH, SAVE_PATH, "statement.md", TASK_FILE],
+        [GRADE_PATH, SAVE_PATH, LOCK_FILE],
     ]
     repo = acme.fake.state.repos[("acme", "spring.sum.task")]
-    head = repo.history[-1]
+    own, head = repo.history[-2:]
     assert (head.author_id, head.message) == (7, "Prepare task plan")
     assert repo.versions == {"published/1": head.version}
-    assert sorted(path for path in repo.files if path.startswith("plans/")) == [
-        PLAN_PATH,
-        RUNS_PATH,
+    assert LOCK_FILE not in repo.snapshots[own.version]
+    assert read_task(repo.files[TASK_FILE], repo.files[LOCK_FILE]).lock is not None
+    assert sorted(repo.files) == [
+        GRADE_PATH,
+        SAVE_PATH,
+        "1.ans",
+        "1.in",
+        LOCK_FILE,
+        "statement.md",
+        "task.yaml",
     ]
-    document = json.loads(repo.files[PLAN_PATH])
-    assert violation(document, "plan") is None
-    plan = RunPlan.from_bytes(repo.files[PLAN_PATH])
-    assert document["schema_version"] == 6
+    async with setup.unit_of_work() as ctx:
+        plan = (await planning.published_at(ctx, sum_task, head.version)).plan
     assert plan.workflow.ref == "unicon/classic@v6"
-    assert [run.id for run in plan.runs] == ["r1"]
+    assert [run.id for run in plan.runs] == [
+        run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
+    ]
     assert sorted(plan.task_files) == ["1.ans", "1.in"]
     reads = acme.fake.calls_to("read_declaration")
     assert {call.arguments["primitive"] for call in reads} == {"exec"}
@@ -222,6 +241,115 @@ async def test_the_starters_first_save_publishes_its_plan_and_the_plan_keeps_the
     assert (listed.id, listed.number, listed.version) == (result.publication, 1, head.version)
     assert (listed.grading_changed, listed.changes) == (False, ())
     assert set(listed.workflows) == {"unicon/classic"}
+
+
+MEAN = b"    mean: {block: exec, program: programs/mean/, language: python, over: {runs: all}}\n"
+MEAN_FILES = {
+    "programs/mean/mean.py": b"print(0.75)\n",
+    "programs/mean/program.yaml": b"reports:\n  mean: {better: higher, at_least: 0, at_most: 1}\n",
+}
+
+
+async def test_a_save_writes_forges_files_and_the_people_saved_in_its_own_one_change(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task)
+    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
+    before = len(repo.history)
+
+    result = await _save(
+        setup,
+        acme,
+        sum_task,
+        {**await _with(setup, b"  values:\n", b"  values:\n" + MEAN), **MEAN_FILES},
+    )
+
+    assert isinstance(result, Published), result
+    (own,) = repo.history[before:]
+    # task.yaml holds none of grade.yml's values.
+    assert repo.touched[own.version] == {
+        "task.yaml",
+        SAVE_PATH,
+        SCORE_PATH,
+        *MEAN_FILES,
+    }
+    held = load_mapping("task.yaml", repo.files["task.yaml"])
+    assert list(held) == ["name", "inputs", "scoring"]
+    assert "exec-mean" in load_mapping("score.yml", repo.files[SCORE_PATH])["jobs"]
+    assert sorted(repo.files) == sorted(
+        [
+            GRADE_PATH,
+            SAVE_PATH,
+            SCORE_PATH,
+            "1.ans",
+            "1.in",
+            LOCK_FILE,
+            "statement.md",
+            "task.yaml",
+            *MEAN_FILES,
+        ]
+    )
+
+
+async def test_a_request_saved_reads_back_the_same_with_task_yaml_holding_none_of_grade_yml(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    asked = await _with(setup, b"time_limit: 2", b"time_limit: 1.5")
+
+    assert isinstance(await _save(setup, acme, sum_task, asked, confirm=True), Published)
+
+    read = await task_files.read(setup, acme.ada, sum_task)
+    assert read.request == load_mapping("task.yaml", asked["task.yaml"])
+    held = load_mapping(
+        "task.yaml", acme.fake.state.repos[("acme", "spring.sum.task")].files[TASK_FILE]
+    )
+    assert "workflow" not in held and "runs" not in held
+    assert list(held["inputs"]) == ["code", "language"]
+
+
+async def test_a_number_spelled_another_way_reads_back_as_no_change_of_grading(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task)
+    asked = await _with(setup, b"time_limit: 2", b"time_limit: 2.0")
+    await _save(setup, acme, sum_task, asked, confirm=True)
+
+    again = await _save(setup, acme, sum_task, {**asked, "statement.md": b"Other.\n"}, confirm=True)
+
+    assert isinstance(again, Published)
+    assert not again.grading_changed and again.changes == ()
+
+
+async def test_a_draft_builds_forges_files_as_far_as_its_request_goes(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    asked = await _with(setup, b"workflow: unicon/classic@v6", b"workflow: unicon/classic@v9")
+
+    draft = await _save(setup, acme, sum_task, asked)
+
+    assert isinstance(draft, Draft) and draft.errors
+    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
+    read = read_task(repo.files[TASK_FILE])
+    assert read.request == load_mapping("task.yaml", asked["task.yaml"])
+    # What the draft could not work out is left empty.
+    assert read.lock is None
+
+
+async def test_a_request_read_before_another_save_moved_it_is_a_conflict(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    read = await task_files.read(setup, acme.ada, sum_task)
+    await _save(setup, acme, sum_task, await _with(setup, b"time_limit: 2", b"time_limit: 3"))
+    head = acme.fake.state.repos[("acme", "spring.sum.task")].head
+    acme.fake.reset_calls()
+
+    with pytest.raises(Conflict, match="settings have changed since they were read"):
+        await task_save.save(
+            setup, acme.ada, sum_task, {}, request=RequestEdit(read.request, read.token)
+        )
+
+    assert _written(acme) == []
+    assert acme.fake.state.repos[("acme", "spring.sum.task")].head == head
 
 
 async def test_each_publication_is_numbered_after_the_last(
@@ -239,7 +367,7 @@ async def test_a_save_that_changes_nothing_since_the_publication_publishes_nothi
 ) -> None:
     first = await _published(setup, acme, sum_task)
 
-    again = await task_save.save(setup, acme.ada, sum_task, {})
+    again = await save_task(setup, acme.ada, sum_task, {})
 
     assert isinstance(again, Published)
     assert (again.publication, again.number) == (first.publication, 1)
@@ -247,7 +375,7 @@ async def test_a_save_that_changes_nothing_since_the_publication_publishes_nothi
     assert again.effect == SaveEffect(
         results_change=False,
         summary="Nobody's result changes.",
-        runs_again=("No submission runs again: the tests and how they run are the same.",),
+        runs_again=("No submission runs again: what runs, and how, is the same.",),
         scores=("No score changes.",),
         reading=("Nothing entrants read changes.",),
     )
@@ -261,7 +389,7 @@ async def test_a_stale_token_is_a_conflict_and_nothing_is_written(
     acme.fake.reset_calls()
 
     with pytest.raises(Conflict):
-        await task_save.save(setup, acme.ada, sum_task, stale)
+        await save_task(setup, acme.ada, sum_task, stale)
     assert acme.fake.calls_to("publish") == []
     assert len(acme.fake.state.repos[("acme", "spring.sum.task")].versions) == 1
 
@@ -273,7 +401,7 @@ async def test_a_save_another_landed_under_is_kept_as_a_draft_and_not_published(
     save_files = acme.fake.content.save_files
 
     async def after_another(*args: Any, **kwargs: Any) -> Any:
-        acme.fake.state.commit(repo, {"task.yaml": b"name: [\n"}, "Theirs", 8)
+        acme.fake.state.commit(repo, {"1.in": None}, "Theirs", 8)
         return await save_files(*args, **kwargs)
 
     monkeypatch.setattr(acme.fake.content, "save_files", after_another)
@@ -286,42 +414,30 @@ async def test_a_save_another_landed_under_is_kept_as_a_draft_and_not_published(
     assert repo.versions == {}
 
 
-async def test_a_plan_file_the_compiler_no_longer_writes_is_removed_in_the_same_change(
-    setup: Setup, acme: Acme, sum_task: TaskId
+@pytest.mark.parametrize(
+    "contents",
+    [{"task.yaml": b"name: Mine\n"}, {"task.yaml": None}, {"lock.json": b"{}"}],
+    ids=["written", "removed", "lock"],
+)
+async def test_task_yaml_as_a_file_is_refused_and_nothing_is_written(
+    setup: Setup, acme: Acme, sum_task: TaskId, contents: Mapping[str, bytes | None]
 ) -> None:
-    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
-    acme.fake.state.commit(repo, {"plans/default.json": b"{}\n"}, "An old plan", 7)
+    edits = {**await _edits(acme, sum_task, contents), "statement.md": Edit(b"x", None)}
 
-    result = await _save(setup, acme, sum_task, {"statement.md": b"Add two numbers.\n"})
-
-    assert isinstance(result, Published)
-    draft, lock, saved = acme.fake.calls_to("save_files")
-    assert draft.arguments["paths"] == ["statement.md"]
-    assert lock.arguments["paths"] == ["environment.lock"]
-    assert saved.arguments["paths"] == [
-        "plans/default.json",
-        PLAN_PATH,
-        RUNS_PATH,
-    ]
-    assert sorted(path for path in repo.files if path.startswith("plans/")) == [
-        PLAN_PATH,
-        RUNS_PATH,
-    ]
-
-
-async def test_a_save_inside_plans_is_refused_and_writes_nothing(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
     with pytest.raises(ReservedPath) as refused:
-        await _save(
-            setup,
-            acme,
-            sum_task,
-            {"plans/plan.json": b"{}", "statement.md": b"x", "plans": b"x"},
-        )
+        await task_save.save(setup, acme.ada, sum_task, edits)
 
-    assert refused.value.code == "reserved_path"
-    assert refused.value.extra["paths"] == ["plans", "plans/plan.json"]
+    assert refused.value.extra["paths"] == list(contents)
+    assert next(iter(contents)) in str(refused.value)
+    assert _written(acme) == []
+
+
+async def test_a_workflow_file_in_a_save_is_refused_and_nothing_is_written(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    with pytest.raises(InvalidPath):
+        await _save(setup, acme, sum_task, {GRADE_PATH: b"on: push\n", "statement.md": b"x"})
+
     assert _written(acme) == []
 
 
@@ -338,7 +454,7 @@ async def manager(setup: Setup, acme: Acme, sum_task: TaskId) -> Organiser:
     ("contents", "keys"),
     [
         ({"statement.md": b"Mine.\n"}, ["statement.md"]),
-        ({"task.yaml": (b'name: "Sum of Two"', b'name: "Mine"')}, ["name"]),
+        ({"task.yaml": (b"name: Sum of Two", b"name: Mine")}, ["name"]),
         ({"task.yaml": (b"scoring:", b"submissions: {max: 5}\nscoring:")}, ["submissions"]),
         (
             {
@@ -361,7 +477,7 @@ async def test_a_managers_admin_only_change_is_refused_naming_it_and_an_admins_i
     contents: dict[str, Any],
     keys: list[str],
 ) -> None:
-    task_yaml = _task_yaml(acme)
+    task_yaml = await _task_yaml(setup)
     files = {
         path: task_yaml.replace(*value) if isinstance(value, tuple) else value
         for path, value in contents.items()
@@ -378,7 +494,7 @@ async def test_a_managers_admin_only_change_is_refused_naming_it_and_an_admins_i
 async def test_a_managers_save_of_everything_else_publishes(
     setup: Setup, acme: Acme, sum_task: TaskId, manager: Organiser
 ) -> None:
-    task_yaml = _task_yaml(acme)
+    task_yaml = await _task_yaml(setup)
     statement = acme.fake.state.repos[("acme", "spring.sum.task")].files["statement.md"]
 
     result = await _save(
@@ -387,7 +503,7 @@ async def test_a_managers_save_of_everything_else_publishes(
         sum_task,
         {
             "task.yaml": task_yaml.replace(b"time_limit: 2", b"time_limit: 3").replace(
-                b"{of: all, fields: [verdict, passed]}", b"{of: all, fields: [verdict]}"
+                b"- verdict\n        - passed\n", b"- verdict\n"
             ),
             "statement.md": statement,
             "tests/2.in": b"2 2\n",
@@ -398,9 +514,11 @@ async def test_a_managers_save_of_everything_else_publishes(
     )
 
     assert isinstance(result, Published), result
-    draft, lock, saved = acme.fake.calls_to("save_files")
-    assert all(call.arguments["author"] == manager.user.id for call in (draft, lock, saved))
-    assert (saved.identity, saved.arguments["author"]) == (PLATFORM, manager.user.id)
+    saved = acme.fake.calls_to("save_files")
+    assert len(saved) == 2
+    assert all(
+        (call.identity, call.arguments["author"]) == (PLATFORM, manager.user.id) for call in saved
+    )
 
 
 async def test_a_save_needs_the_manager_role_at_the_task(
@@ -418,27 +536,32 @@ async def test_a_run_naming_files_the_task_lacks_is_a_draft_and_the_state_recomp
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     published = await _published(setup, acme, sum_task)
-    broken = _with(acme, ONE_RUN, SECOND_RUN)
+    broken = await _with(setup, ONE_RUN, SECOND_RUN)
 
     draft = await _save(setup, acme, sum_task, broken)
 
     assert isinstance(draft, Draft)
     assert draft.errors == (
         {
-            "path": ("repeat", 0, "tuples", 1, 0),
+            "path": ("runs", 1, "input"),
             "message": "The task has no file tests/2.in. Add it, or give another file.",
         },
         {
-            "path": ("repeat", 0, "tuples", 1, 1),
+            "path": ("runs", 1, "answer"),
             "message": "The task has no file tests/2.ans. Add it, or give another file.",
         },
     )
     assert draft.held_back == ()
+    # The draft's files are built as far as they go, what it gives no step
+    # left out.
     assert _written(acme) == ["save_files"]
     (saved,) = acme.fake.calls_to("save_files")
-    assert saved.arguments["paths"] == ["task.yaml"]
+    assert saved.arguments["paths"] == [GRADE_PATH, SAVE_PATH, TASK_FILE]
     repo = acme.fake.state.repos[("acme", "spring.sum.task")]
-    assert repo.files["task.yaml"] == broken["task.yaml"]
+    assert SAVE_PATH not in repo.files
+    assert read_task(repo.files[TASK_FILE]).request == load_mapping(
+        "task.yaml", broken["task.yaml"]
+    )
     assert repo.head == draft.version
     assert len(repo.versions) == 1
 
@@ -467,7 +590,7 @@ async def test_removing_a_file_a_run_names_is_a_draft_naming_it(
     assert isinstance(draft, Draft)
     assert [(path_text(error["path"]), error["message"]) for error in draft.errors] == [
         (
-            "repeat[0].tuples[0][1]",
+            "runs[0].answer",
             "The task has no file 1.ans. Add it, or give another file.",
         )
     ]
@@ -486,7 +609,7 @@ async def test_a_removal_with_a_stale_token_is_a_conflict_and_nothing_is_written
     acme.fake.reset_calls()
 
     with pytest.raises(Conflict):
-        await task_save.save(setup, acme.ada, sum_task, stale)
+        await save_task(setup, acme.ada, sum_task, stale)
 
     assert acme.fake.calls_to("publish") == []
     assert (repo.head, repo.files["notes/hint.txt"]) == (head, b"Two.\n")
@@ -501,7 +624,7 @@ async def test_a_removal_of_a_file_that_is_not_there_is_a_conflict(
     head = repo.head
 
     with pytest.raises(Conflict):
-        await task_save.save(setup, acme.ada, sum_task, {"notes/gone.txt": Edit(None, token)})
+        await save_task(setup, acme.ada, sum_task, {"notes/gone.txt": Edit(None, token)})
 
     assert acme.fake.calls_to("publish") == []
     assert repo.head == head
@@ -511,7 +634,7 @@ async def test_a_removal_without_its_token_is_refused_naming_it(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     with pytest.raises(InvalidInputs) as refused:
-        await task_save.save(
+        await save_task(
             setup,
             acme.ada,
             sum_task,
@@ -524,43 +647,18 @@ async def test_a_removal_without_its_token_is_refused_naming_it(
     assert _written(acme) == []
 
 
-async def test_a_removal_inside_plans_is_refused_and_writes_nothing(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    await _published(setup, acme, sum_task)
-
-    with pytest.raises(ReservedPath) as refused:
-        await _save(setup, acme, sum_task, {PLAN_PATH: None})
-
-    assert refused.value.extra["paths"] == [PLAN_PATH]
-    assert _written(acme) == []
-
-
-@pytest.mark.parametrize(
-    ("removed", "keys"),
-    [
-        ("statement.md", ["statement.md"]),
-        ("task.yaml", ["name"]),
-    ],
-    ids=["statement", "task-yaml"],
-)
-async def test_removing_an_admins_file_is_the_admins_alone(
-    setup: Setup,
-    acme: Acme,
-    sum_task: TaskId,
-    manager: Organiser,
-    removed: str,
-    keys: list[str],
+async def test_removing_the_statement_is_the_admins_alone(
+    setup: Setup, acme: Acme, sum_task: TaskId, manager: Organiser
 ) -> None:
     with pytest.raises(AdminOnly) as refused:
-        await _save(setup, acme, sum_task, {removed: None}, manager)
+        await _save(setup, acme, sum_task, {"statement.md": None}, manager)
 
-    assert refused.value.extra["keys"] == keys
+    assert refused.value.extra["keys"] == ["statement.md"]
     assert _written(acme) == []
     assert isinstance(
-        await _save(setup, acme, sum_task, {removed: None}), Published | Draft | Preparing
+        await _save(setup, acme, sum_task, {"statement.md": None}), Published | Draft | Preparing
     )
-    assert removed not in acme.fake.state.repos[("acme", "spring.sum.task")].files
+    assert "statement.md" not in acme.fake.state.repos[("acme", "spring.sum.task")].files
 
 
 async def test_a_manager_removes_tests_and_public_files(
@@ -580,59 +678,20 @@ async def test_a_manager_removes_tests_and_public_files(
     assert "notes/hint.txt" not in files and "tests/2.in" not in files
 
 
-@pytest.mark.parametrize(
-    ("change", "named"),
-    [
-        ((b"workflow: unicon/classic@v6", b"workflow: unicon/classic@v9"), "unicon/classic@v9"),
-        ((b"workflow: unicon/classic@v6", b"workflow: bob/mine@v1"), "bob/mine@v1"),
-    ],
-    ids=["no-such-version", "not-shared"],
-)
-async def test_a_workflow_the_organiser_cannot_read_is_an_error_at_its_line_naming_it(
-    setup: Setup,
-    acme: Acme,
-    sum_task: TaskId,
-    change: tuple[bytes, bytes],
-    named: str,
+async def test_a_workflow_version_there_is_not_is_an_error_at_its_line_naming_it(
+    setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    bob = AsUser(8, acme.fake.mint(8))
-    mine = await acme.fake.workflows.create_workflow(
-        bob, "bob", "mine", CLASSIC, Visibility.PRIVATE
-    )
-    await acme.fake.workflows.create_workflow_version(bob, mine, "v1")
-
-    draft = await _save(setup, acme, sum_task, _with(acme, *change))
+    change = (b"workflow: unicon/classic@v6", b"workflow: unicon/classic@v9")
+    draft = await _save(setup, acme, sum_task, await _with(setup, *change))
 
     assert isinstance(draft, Draft)
     (error,) = draft.errors
     assert path_text(error["path"]) == "workflow"
     assert "Unicon cannot open the workflow" in error["message"]
-    assert named in error["message"]
+    assert "unicon/classic@v9" in error["message"]
     assert acme.fake.calls_to("publish") == []
     reads = acme.fake.calls_to("workflow_version")
     assert reads and {call.identity for call in reads} == {acme.ada.identity}
-
-
-async def test_a_workflow_in_an_old_format_is_refused_at_its_line_for_its_owner_to_retag(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    await _workflow(acme, "old", OLD_CLASSIC)
-
-    draft = await _save(
-        setup,
-        acme,
-        sum_task,
-        _with(acme, b"workflow: unicon/classic@v6", b"workflow: unicon/old@v1"),
-    )
-
-    assert isinstance(draft, Draft)
-    (error,) = draft.errors
-    assert path_text(error["path"]) == "workflow"
-    assert error["message"].startswith(
-        "The workflow unicon/old@v1 is written in an older form that Unicon no longer reads, so "
-        "its owner needs to make a new version of it. There are "
-    )
-    assert acme.fake.calls_to("publish") == []
 
 
 async def test_a_workflow_that_does_not_check_as_a_version_is_refused_at_its_line(
@@ -646,7 +705,7 @@ async def test_a_workflow_that_does_not_check_as_a_version_is_refused_at_its_lin
         setup,
         acme,
         sum_task,
-        _with(acme, b"workflow: unicon/classic@v6", b"workflow: unicon/broken@v1"),
+        await _with(setup, b"workflow: unicon/classic@v6", b"workflow: unicon/broken@v1"),
     )
 
     assert isinstance(draft, Draft)
@@ -666,8 +725,7 @@ async def test_a_workflow_that_does_not_check_as_a_version_is_refused_at_its_lin
         (
             b"unicon/exec@v7",
             "In the workflow unicon/custom@v1, the step solution cannot run: Unicon cannot open "
-            "unicon/exec@v7: there is no such primitive or workflow at that version, or it is "
-            "not shared with you.",
+            "unicon/exec@v7: there is no such primitive or workflow at that version.",
         ),
         (
             b"unicon/compile@v3",
@@ -691,7 +749,7 @@ async def test_a_step_whose_use_is_no_primitive_the_organiser_reads_is_an_error_
         setup,
         acme,
         sum_task,
-        _with(acme, b"workflow: unicon/classic@v6", b"workflow: unicon/custom@v1"),
+        await _with(setup, b"workflow: unicon/classic@v6", b"workflow: unicon/custom@v1"),
     )
 
     assert isinstance(draft, Draft)
@@ -703,10 +761,12 @@ async def test_a_step_whose_use_is_no_primitive_the_organiser_reads_is_an_error_
     assert acme.fake.calls_to("publish") == []
 
 
-async def test_a_primitive_in_an_old_format_is_refused_naming_it(
+async def test_a_primitive_forge_cannot_read_is_refused_naming_it(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    acme.fake.primitives.add("odd", {"v1": OLD_COMPILE, "v2": PRIMITIVES["unicon/exec@v4"]})
+    acme.fake.primitives.add(
+        "odd", {"v1": UNREADABLE_PRIMITIVE, "v2": PRIMITIVES["unicon/exec@v4"]}
+    )
     await _workflow(
         acme, "custom", WORKFLOW.replace(b"use: unicon/exec@v4", b"use: unicon/odd@v1", 1)
     )
@@ -715,26 +775,27 @@ async def test_a_primitive_in_an_old_format_is_refused_naming_it(
         setup,
         acme,
         sum_task,
-        _with(acme, b"workflow: unicon/classic@v6", b"workflow: unicon/custom@v1"),
+        await _with(setup, b"workflow: unicon/classic@v6", b"workflow: unicon/custom@v1"),
     )
 
     assert isinstance(draft, Draft)
     (error,) = draft.errors
     assert path_text(error["path"]) == "workflow"
     assert error["message"].startswith(
-        "In the workflow unicon/custom@v1, the step solution cannot run: The primitive "
-        "unicon/odd@v1 is written in an older form that Unicon no longer reads. Use a later "
-        "version of it. There are "
+        "In the workflow unicon/custom@v1, the step solution cannot run: Unicon cannot "
+        "read the primitive unicon/odd@v1. There are "
     )
 
 
 async def test_an_invalid_task_yaml_and_an_uncovered_input_are_drafts_with_their_paths(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    invalid = _with(acme, b"time_limit: 2", b"time_limit: x")
-    uncovered = _with(acme, b"  memory_limit: 256\n", b"")
-    given = _with(acme, b"  code: {entrant: {label: Your solution}}", b"  code: main.py")
-    unknown = _with(acme, b"  time_limit: 2\n", b"  time_limit: 2\n  speed: 3\n")
+    invalid = await _with(setup, b"time_limit: 2", b"time_limit: x")
+    uncovered = await _with(setup, b"  memory_limit: 256\n", b"")
+    given = await _with(
+        setup, b"  code:\n    entrant:\n      label: Your solution\n", b"  code: main.py\n"
+    )
+    unknown = await _with(setup, b"  time_limit: 2\n", b"  time_limit: 2\n  speed: 3\n")
 
     drafts = [
         await _save(setup, acme, sum_task, files) for files in (invalid, uncovered, given, unknown)
@@ -764,19 +825,25 @@ async def test_scoring_changes_never_change_grading_and_a_test_or_a_limit_does(
         setup,
         acme,
         sum_task,
-        _with(acme, b"{of: all, fields: [verdict, passed]}", b"{of: all, fields: [verdict]}"),
+        await _with(setup, b"- verdict\n        - passed\n", b"- verdict\n"),
     )
     caps = await _save(
         setup,
         acme,
         sum_task,
-        _with(acme, b"scoring:", b"submissions: {max: 9, rate: {count: 2, per: 60}}\nscoring:"),
+        await _with(
+            setup, b"scoring:", b"submissions: {max: 9, rate: {count: 2, per: 60}}\nscoring:"
+        ),
     )
     public = await _save(setup, acme, sum_task, {"notes/hint.txt": b"Add.\n"})
-    limit = await _save(setup, acme, sum_task, _with(acme, b"time_limit: 2", b"time_limit: 3"))
+    limit = await _save(
+        setup, acme, sum_task, await _with(setup, b"time_limit: 2", b"time_limit: 3")
+    )
     edited = await _save(setup, acme, sum_task, {"1.in": b"2 3\n"})
     same = await _save(setup, acme, sum_task, {"1.in": b"2 3\n"})
-    added = await _save(setup, acme, sum_task, {**SECOND_TEST, **_with(acme, ONE_RUN, SECOND_RUN)})
+    added = await _save(
+        setup, acme, sum_task, {**SECOND_TEST, **await _with(setup, ONE_RUN, SECOND_RUN)}
+    )
 
     results = [
         result
@@ -784,7 +851,8 @@ async def test_scoring_changes_never_change_grading_and_a_test_or_a_limit_does(
         if isinstance(result, Published)
     ]
     added_run = (
-        "The run r2 was added.",
+        f"The run {run_id_of(canonical({'input': 'tests/2.in', 'answer': 'tests/2.ans'}))} "
+        "was added.",
         "The file tests/2.ans was added.",
         "The file tests/2.in was added.",
     )
@@ -836,7 +904,7 @@ async def test_a_grading_change_once_the_contest_has_started_asks_first_and_writ
     change: tuple[bytes, bytes] | None,
     listed: list[str],
 ) -> None:
-    files = _with(acme, *change) if change else {"1.in": b"5 5\n"}
+    files = await _with(setup, *change) if change else {"1.in": b"5 5\n"}
 
     with pytest.raises(ConfirmationRequired) as asked:
         await _save(setup, acme, running, files)
@@ -911,7 +979,7 @@ async def test_every_save_that_publishes_once_the_contest_has_started_asks_first
     scores: list[str],
     reading: list[str],
 ) -> None:
-    saved = files if isinstance(files, dict) else _with(acme, *files)
+    saved = files if isinstance(files, dict) else await _with(setup, *files)
 
     with pytest.raises(ConfirmationRequired) as asked:
         await _save(setup, acme, running, saved)
@@ -922,7 +990,7 @@ async def test_every_save_that_publishes_once_the_contest_has_started_asks_first
         "regrades": 0,
         "results_change": False,
         "summary": "Nobody's result changes.",
-        "runs_again": ["No submission runs again: the tests and how they run are the same."],
+        "runs_again": ["No submission runs again: what runs, and how, is the same."],
         "scores": scores,
         "reading": reading,
     }
@@ -953,17 +1021,22 @@ async def test_a_grading_change_kept_as_a_draft_is_written_and_not_published(
     setup: Setup, acme: Acme, running: TaskId
 ) -> None:
     kept = await _save(
-        setup, acme, running, _with(acme, b"time_limit: 2", b"time_limit: 1"), keep_as_draft=True
+        setup,
+        acme,
+        running,
+        await _with(setup, b"time_limit: 2", b"time_limit: 1"),
+        keep_as_draft=True,
     )
 
     assert isinstance(kept, Draft)
     assert (kept.errors, kept.held_back) == ((), ("The inputs of the step solution changed.",))
     assert _written(acme) == ["save_files"]
     (saved,) = acme.fake.calls_to("save_files")
-    assert saved.arguments["paths"] == ["task.yaml"]
+    # A setting lives in grade.yml alone.
+    assert saved.arguments["paths"] == [GRADE_PATH]
     state = await tasks.state(setup, acme.ada, running)
     assert (state.draft, state.errors) == (True, ())
-    published = await task_save.save(setup, acme.ada, running, {}, confirm=True)
+    published = await save_task(setup, acme.ada, running, {}, confirm=True)
     assert isinstance(published, Published)
     assert published.changes == ("The inputs of the step solution changed.",)
 
@@ -999,7 +1072,9 @@ async def test_outside_a_started_contest_a_grading_change_publishes_without_aski
     await write_contest(acme.fake, RUNNING.format(state=state))
     await _published(setup, acme, sum_task)
 
-    result = await _save(setup, acme, sum_task, _with(acme, b"time_limit: 2", b"time_limit: 1"))
+    result = await _save(
+        setup, acme, sum_task, await _with(setup, b"time_limit: 2", b"time_limit: 1")
+    )
 
     assert isinstance(result, Published)
     assert result.grading_changed is True
@@ -1061,7 +1136,7 @@ async def test_the_confirmation_counts_the_submissions_the_save_regrades_and_no_
             .where(Grading.submission_number == 1)
             .values(status=GradingStatus.CANCELLED, cancel_reason="The machine broke.")
         )
-    change = _with(acme, b"time_limit: 2", b"time_limit: 1")
+    change = await _with(setup, b"time_limit: 2", b"time_limit: 1")
 
     with pytest.raises(ConfirmationRequired) as asked:
         await _save(setup, acme, entered.task, change)
@@ -1107,7 +1182,9 @@ async def test_a_grading_change_with_every_submission_cancelled_says_none_is_gra
         )
 
     with pytest.raises(ConfirmationRequired) as asked:
-        await _save(setup, acme, entered.task, _with(acme, b"time_limit: 2", b"time_limit: 1"))
+        await _save(
+            setup, acme, entered.task, await _with(setup, b"time_limit: 2", b"time_limit: 1")
+        )
 
     assert asked.value.extra["runs_again"] == [
         "No submission runs again: none of those made is graded again.",
@@ -1129,7 +1206,7 @@ async def test_a_latest_publication_whose_settings_no_longer_read_is_not_called_
         await _save(setup, acme, running, {"statement.md": b"Typo fixed.\n"})
 
     assert (asked.value.extra["runs_again"], asked.value.extra["scores"][0]) == (
-        ["No submission runs again: the tests and how they run are the same."],
+        ["No submission runs again: what runs, and how, is the same."],
         "The latest publication's settings no longer read, so its scores cannot be compared: "
         "every result is scored as this save says.",
     )
@@ -1152,17 +1229,44 @@ async def test_a_save_that_picks_up_a_moved_image_names_it_beside_the_regrade_co
 
     assert asked.value.extra == {
         "asked": ANY,
-        "changes": ["A release updated exec@v4 in place."],
+        "changes": ["The step build-compare runs another image of unicon/exec@v4."],
         "regrades": 1,
         "results_change": True,
         "summary": "Results change.",
         "runs_again": [
             "Once the save's check passes, 1 submission is graded again, running "
-            "solution and compare again: a release updated exec@v4 in place."
+            "solution and compare again: the step build-compare runs another image of "
+            "unicon/exec@v4."
         ],
         "scores": ["No score changes."],
         "reading": ["The statement changes."],
     }
+
+
+async def test_a_save_on_a_version_pinning_a_withdrawn_image_is_refused_naming_its_step(
+    setup: Setup, acme: Acme, entered: Entered, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The release moved exec@v4 on, but the workflow version still pins
+    the withdrawn image."""
+    await _graded(setup, acme, entered)
+    repo = acme.fake.state.repos[("unicon", "exec.primitive")]
+    declaration = acme.fake.state.version_files(repo, "v4")["primitive.yaml"]
+    moved = declaration.replace(PLACEHOLDER_DIGEST.encode(), b"sha256:" + b"7" * 64)
+    acme.fake.state.commit(repo, {"primitive.yaml": moved}, "Release 2.0.1", None)
+    repo.versions["v4"] = repo.head
+    withdrawn = frozenset({f"ghcr.io/uniconhq/primitive-exec@{PLACEHOLDER_DIGEST}"})
+    monkeypatch.setattr(
+        setup, "_settings", setup.settings.model_copy(update={"withdrawn_images": withdrawn})
+    )
+
+    draft = await _save(setup, acme, entered.task, {"statement.md": b"Add two numbers.\n"})
+
+    assert isinstance(draft, Draft)
+    assert [error["message"] for error in draft.errors] == [
+        f"In the workflow unicon/classic@v6, the step {step} runs an image the platform has "
+        "withdrawn. Use a version of the workflow saved after the fix."
+        for step in ("solution", "compare")
+    ]
 
 
 TOTAL = b"values:\n    total: {block: count, over: {runs: all}}\n"
@@ -1174,10 +1278,16 @@ async def test_a_published_grading_change_regrades_every_submission_and_a_points
     await _graded(setup, acme, entered)
     (graded,) = await _attempts(setup)
 
-    points = await _save(setup, acme, entered.task, _with(acme, b"values:\n", TOTAL), confirm=True)
+    points = await _save(
+        setup, acme, entered.task, await _with(setup, b"values:\n", TOTAL), confirm=True
+    )
     unchanged = await _attempts(setup)
     grading = await _save(
-        setup, acme, entered.task, _with(acme, b"time_limit: 2", b"time_limit: 1"), confirm=True
+        setup,
+        acme,
+        entered.task,
+        await _with(setup, b"time_limit: 2", b"time_limit: 1"),
+        confirm=True,
     )
 
     assert isinstance(points, Published) and isinstance(grading, Published)
@@ -1185,7 +1295,7 @@ async def test_a_published_grading_change_regrades_every_submission_and_a_points
     # Nothing runs again, though every result is scored as the save says.
     assert (points.effect.results_change, points.effect.runs_again) == (
         True,
-        ("No submission runs again: the tests and how they run are the same.",),
+        ("No submission runs again: what runs, and how, is the same.",),
     )
     first, again = await _attempts(setup)
     assert first == graded
@@ -1213,7 +1323,11 @@ async def test_a_grading_change_whose_take_over_stopped_before_its_regrade_is_re
     monkeypatch.setattr(gradings, "regrade", stopped)
     with pytest.raises(_Stopped):
         await _save(
-            setup, acme, entered.task, _with(acme, b"time_limit: 2", b"time_limit: 1"), confirm=True
+            setup,
+            acme,
+            entered.task,
+            await _with(setup, b"time_limit: 2", b"time_limit: 1"),
+            confirm=True,
         )
     monkeypatch.undo()
     assert await _attempts(setup) == [graded]
@@ -1235,7 +1349,7 @@ async def test_a_task_left_giving_no_points_may_keep_its_due(
     await _published(setup, acme, sum_task)
     await write_contest(acme.fake, DUE.format(state="draft"))
 
-    current = _task_yaml(acme)
+    current = await _task_yaml(setup)
     no_points = current[: current.index(b"scoring:")] + b"scoring: {}\n"
     result = await _save(setup, acme, sum_task, {"task.yaml": no_points})
 
@@ -1291,7 +1405,7 @@ async def test_a_task_on_a_version_made_with_a_unit_on_a_folder_saves_and_its_fo
     await _workflow(acme, "united", stray)
 
     saved = await _save(
-        setup, acme, sum_task, _with(acme, b"unicon/classic@v6", b"unicon/united@v1")
+        setup, acme, sum_task, await _with(setup, b"unicon/classic@v6", b"unicon/united@v1")
     )
     form = await task_save.workflow_form(setup, acme.ada, sum_task)
 
@@ -1315,7 +1429,7 @@ async def test_the_task_form_names_a_newer_version_and_the_task_keeps_its_own(
 async def test_a_draft_still_shows_its_workflows_inputs(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    draft = await _save(setup, acme, sum_task, _with(acme, b"scoring:", b"credit: 7\nscoring:"))
+    draft = await _save(setup, acme, sum_task, await _with(setup, b"block: div", b"block: divide"))
     assert isinstance(draft, Draft)
 
     form = await task_save.workflow_form(setup, acme.ada, sum_task)
@@ -1324,15 +1438,23 @@ async def test_a_draft_still_shows_its_workflows_inputs(
     assert len(form.inputs) == 6
 
 
+async def test_a_key_the_request_does_not_know_is_refused_at_save(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    with pytest.raises(InvalidDefinition) as refused:
+        await _save(setup, acme, sum_task, await _with(setup, b"scoring:", b"credit: 7\nscoring:"))
+
+    assert [problem["path"] for problem in refused.value.extra["errors"]] == [("credit",)]
+
+
 @pytest.mark.parametrize(
     ("workflow", "problem"),
     [
         (b"", "does not name a workflow"),
-        (b"workflow: [\n", "could not read the task's settings"),
         (b"workflow: classic\n", "must end in @ and a version"),
         (b"workflow: unicon/nothing@v1\n", "Unicon cannot open the workflow"),
     ],
-    ids=["none", "not yaml", "not a reference", "unreadable"],
+    ids=["none", "not a reference", "unreadable"],
 )
 async def test_a_task_form_without_a_workflow_it_can_read_says_why(
     setup: Setup, acme: Acme, sum_task: TaskId, workflow: bytes, problem: str
@@ -1345,28 +1467,6 @@ async def test_a_task_form_without_a_workflow_it_can_read_says_why(
     assert form.problem is not None and problem in form.problem
 
 
-async def test_a_workflow_in_an_old_format_gives_the_form_its_reason(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    await _workflow(acme, "old", b"inputs: {}\nstages: []\n")
-    await _save(setup, acme, sum_task, _with(acme, b"unicon/classic@v6", b"unicon/old@v1"))
-
-    form = await task_save.workflow_form(setup, acme.ada, sum_task)
-
-    assert form.workflow == "unicon/old@v1"
-    assert form.problem is not None and "an older form that Unicon no longer reads" in form.problem
-    elsewhere = Scope("acme", "autumn")
-    stranger = Organiser(
-        user=acme.ada.user,
-        grants=(RoleGrant(elsewhere, Role.OBSERVER),),
-        scope=elsewhere,
-        role=Role.OBSERVER,
-        identity=acme.ada.identity,
-    )
-    with pytest.raises(Forbidden):
-        await task_save.workflow_form(setup, stranger, sum_task)
-
-
 async def test_a_workflow_gives_the_form_its_inputs_with_their_titles_and_units(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
@@ -1376,7 +1476,7 @@ async def test_a_workflow_gives_the_form_its_inputs_with_their_titles_and_units(
         b"inputs:\n  code: {type: folder, title: Code}\n  seed: {type: number, unit: s}\n"
         b"steps:\n  - {id: a, use: unicon/exec@v4}\n",
     )
-    await _save(setup, acme, sum_task, _with(acme, b"unicon/classic@v6", b"unicon/run@v1"))
+    await _save(setup, acme, sum_task, await _with(setup, b"unicon/classic@v6", b"unicon/run@v1"))
 
     form = await task_save.workflow_form(setup, acme.ada, sum_task)
 
@@ -1398,7 +1498,7 @@ async def test_a_submit_in_flight_while_a_grading_change_publishes_is_graded_aga
 
     async def record_then_save(*args: Any, **kwargs: Any) -> Any:
         recorded = await record(*args, **kwargs)
-        change = _with(acme, b"time_limit: 2", b"time_limit: 1")
+        change = await _with(setup, b"time_limit: 2", b"time_limit: 1")
         saving.append(asyncio.create_task(_save(setup, acme, entered.task, change, confirm=True)))
         await asyncio.wait(saving, timeout=3)
         return recorded
@@ -1526,7 +1626,7 @@ async def test_a_rejudge_in_flight_and_a_saves_regrade_give_each_submission_its_
     # The save starts only once the rejudge holds the task, so it is the save
     # that waits.
     await held.wait()
-    change = _with(acme, b"time_limit: 2", b"time_limit: 1")
+    change = await _with(setup, b"time_limit: 2", b"time_limit: 1")
 
     saved = await _save(setup, acme, entered.task, change, confirm=True)
     await rejudging

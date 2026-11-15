@@ -1,18 +1,18 @@
 """A task's save (SIMPLER-CORE.md 8, 9 and 11): the islands, cartpole
-and tour tasks publish their runs file and their plan, version 6, pinned to
-the one commit the workflow's version stood at, every workflow file read
-there; a save again says what its plan changed and grades nothing again; a
-runs file that does not read refuses the save, and so does an empty
-`scoring`; a self-reported report asks once, and the save is refused
-until that question is answered; what was shown is not hidden again; only
-the files under `public/` are served beside the statement, whatever `show`
-lists and whenever it shows it; the contest gives a
-task a due and a leaderboard, and a stored worth or late share is ignored;
-and an entrant submits to one in parts, each part's files downloaded and,
-when the submit's answer was lost, its uploads used up.
+and tour tasks publish runs and a plan, worked out again from the
+publication's files, pinned to the one commit the workflow's version stood
+at, every workflow file read there; a save again says what its plan
+changed and grades nothing again; latest runs that cannot be worked out
+again refuse the save, and so does an empty `scoring`; a self-reported
+report asks once, and the save is refused until that question is
+answered; what was shown is not hidden again; only the files under
+`public/` are served beside the statement, whatever `show` lists and
+whenever it shows it; the contest gives a task a due and a leaderboard,
+and a stored worth or late share is ignored; and an entrant submits to one
+in parts, each part's files downloaded and, when the submit's answer was
+lost, its uploads used up.
 """
 
-import hashlib
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -21,7 +21,8 @@ import pytest
 from sqlalchemy import select
 
 from forge.db.tables import Grading, Upload
-from forge.domain.content import Edit
+from forge.domain.content import Edit, blob_id
+from forge.domain.definitions import Part
 from forge.domain.errors import (
     ConfirmationRequired,
     InvalidInputs,
@@ -32,12 +33,11 @@ from forge.domain.errors import (
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId
 from forge.domain.names import EntrantOwner
-from forge.domain.plan_basics import PLAN_PATH
 from forge.domain.roles import Role, Scope
 from forge.domain.run_plan import FileFact, RunPlan
-from forge.domain.run_task import RUNS_PATH, RunsFile
+from forge.domain.run_task import RunsFile
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submissions import SubmittedInput
-from forge.domain.workflows import Visibility
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
 from forge.services import (
@@ -45,14 +45,16 @@ from forge.services import (
     files,
     gradings,
     landing,
+    planning,
     results,
     submissions,
+    task_files,
     task_save,
     uploads,
 )
 from forge.services.task_save import Draft, Published
 from forge.services.task_save.records import Preparing
-from forge.testing import FakeClock, prepared, register_entrant
+from forge.testing import FakeClock, prepared, register_entrant, save_task, workflow_files
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -88,18 +90,29 @@ ISLANDS_DATA = {
 }
 TOUR_DATA = {"parts/1.in": b"5 cities\n", "parts/2.in": b"9 cities\n"}
 
+
+def _workflow_files(held: Mapping[str, bytes]) -> dict[str, bytes]:
+    """A workflow's files, its `main.yml` built from its `request.yaml`."""
+    rest = {path: content for path, content in held.items() if path != "request.yaml"}
+    return workflow_files(held["request.yaml"], **rest)
+
+
 TASKS: dict[str, tuple[str, Mapping[str, bytes], Mapping[str, bytes]]] = {
     "islands": (
         ISLANDS.replace("unicon/classic@v6", "unicon/islands@v1"),
-        deployed("unicon/classic@v6")[1],
+        _workflow_files(deployed("unicon/classic@v6")[1]),
         ISLANDS_DATA,
     ),
     "cartpole": (
         CARTPOLE_TASK.replace("cs2109s/cartpole@v1", "unicon/cartpole@v1"),
-        CARTPOLE_FILES,
+        _workflow_files(CARTPOLE_FILES),
         {},
     ),
-    "tour": (TOUR_TASK.replace("acme/tour@v1", "unicon/tour@v1"), TOUR_FILES, TOUR_DATA),
+    "tour": (
+        TOUR_TASK.replace("acme/tour@v1", "unicon/tour@v1"),
+        _workflow_files(TOUR_FILES),
+        TOUR_DATA,
+    ),
 }
 
 
@@ -108,7 +121,7 @@ async def _save(
 ) -> Published | Draft | Preparing:
     wait = options.pop("wait_for_preparation", True)
     head = await acme.fake.content.list_files(PLATFORM, task)
-    result = await task_save.save(
+    result = await save_task(
         setup,
         acme.ada,
         task,
@@ -124,9 +137,7 @@ async def _ready(acme: Acme, which: str, contest: str = DRAFT) -> str:
     contest; the task's `task.yaml`.
     """
     text, held, _ = TASKS[which]
-    made = await acme.fake.workflows.create_workflow(
-        PLATFORM, "unicon", which, dict(held), Visibility.PUBLIC
-    )
+    made = await acme.fake.workflows.create_workflow(PLATFORM, "unicon", which, dict(held))
     await acme.fake.workflows.create_workflow_version(PLATFORM, made, "v1")
     await write_contest(acme.fake, contest)
     return text
@@ -153,12 +164,18 @@ async def _published(
     return result
 
 
-def _runs_file(acme: Acme) -> RunsFile:
-    return RunsFile.from_bytes(acme.fake.state.repos[("acme", "spring.sum.task")].files[RUNS_PATH])
+async def _runs_file(setup: Setup, task: TaskId) -> RunsFile:
+    """The latest publication's runs, read from its files."""
+    async with setup.unit_of_work() as ctx:
+        latest = (await ctx.forge.workspaces.list_publications(task))[-1]
+        return (await planning.published_at(ctx, task, latest.version)).runs
 
 
-def _plan(acme: Acme) -> RunPlan:
-    return RunPlan.from_bytes(acme.fake.state.repos[("acme", "spring.sum.task")].files[PLAN_PATH])
+async def _plan(setup: Setup, task: TaskId) -> RunPlan:
+    """The latest publication's plan, read from its files."""
+    async with setup.unit_of_work() as ctx:
+        latest = (await ctx.forge.workspaces.list_publications(task))[-1]
+        return (await planning.published_at(ctx, task, latest.version)).plan
 
 
 def _errors(result: Published | Draft | Preparing) -> list[tuple[str, str]]:
@@ -167,15 +184,11 @@ def _errors(result: Published | Draft | Preparing) -> list[tuple[str, str]]:
 
 
 @pytest.mark.parametrize(
-    ("which", "ids", "early"),
-    [
-        ("islands", ["r1", "r2", "r3", "r4"], {"r1", "r2"}),
-        ("cartpole", ["r1", "r2", "r3", "r4", "r5", "r6"], {"r1", "r2", "r3", "r4", "r5", "r6"}),
-        ("tour", ["r1", "r2"], {"r1", "r2"}),
-    ],
+    ("which", "count", "early"),
+    [("islands", 4, 2), ("cartpole", 6, 6), ("tour", 2, 2)],
 )
 async def test_the_three_tasks_publish_their_runs_and_plan(
-    setup: Setup, acme: Acme, sum_task: TaskId, which: str, ids: list[str], early: set[str]
+    setup: Setup, acme: Acme, sum_task: TaskId, which: str, count: int, early: int
 ) -> None:
     result = await _published(setup, acme, sum_task, which)
 
@@ -185,10 +198,11 @@ async def test_the_three_tasks_publish_their_runs_and_plan(
         (),
         0,
     )
-    runs = _runs_file(acme)
-    assert [run.id for run in runs.runs] == ids
-    assert {run.id for run in runs.runs if run.early} == early
-    plan = _plan(acme)
+    runs = await _runs_file(setup, sum_task)
+    # Each run's id is a hash of its key.
+    assert [run.id for run in runs.runs] == [run_id_of(canonical(run.key)) for run in runs.runs]
+    assert (len(runs.runs), sum(run.early for run in runs.runs)) == (count, early)
+    plan = await _plan(setup, sum_task)
     assert [(run.id, run.early) for run in plan.runs] == [(run.id, run.early) for run in runs.runs]
     # The request resolves as the organiser; preparation checks again as the
     # platform before publishing the same pinned version.
@@ -199,25 +213,45 @@ async def test_the_three_tasks_publish_their_runs_and_plan(
     assert (plan.workflow.ref, plan.workflow.commit) == (f"unicon/{which}@v1", commit)
     reads = [*acme.fake.calls_to("read_workflow_at"), *acme.fake.calls_to("workflow_files")]
     assert reads and {read.arguments["at"] for read in reads} == {commit}
-    # Every file a step is given is pinned by its hash too.
+    # Every file a step is given is pinned by its git blob id too.
     saved = acme.fake.state.repos[("acme", "spring.sum.task")].files
     held = TASKS[which][1]
     assert plan.workflow.files
-    assert {path: fact.sha256 for path, fact in plan.workflow.files.items()} == {
-        path: hashlib.sha256(held[path]).hexdigest() for path in plan.workflow.files
+    assert {path: fact.blob for path, fact in plan.workflow.files.items()} == {
+        path: blob_id(held[path]) for path in plan.workflow.files
     }
-    assert {path: fact.sha256 for path, fact in plan.task_files.items()} == {
-        path: hashlib.sha256(saved[path]).hexdigest() for path in plan.task_files
+    assert {path: fact.blob for path, fact in plan.task_files.items()} == {
+        path: blob_id(saved[path]) for path in plan.task_files
     }
+
+
+async def test_planning_a_published_task_reads_no_file_a_step_is_given(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    """Each file's fingerprint is its git blob id, which the listing gives."""
+    await _published(setup, acme, sum_task, "tour")
+    async with setup.unit_of_work() as ctx:
+        head = await ctx.forge.content.list_files(PLATFORM, sum_task)
+        request = (await task_files.read_at(ctx, sum_task, head.version)).request
+        acme.fake.reset_calls()
+        found = await planning.plan(ctx, PLATFORM, sum_task, head, {}, request)
+
+    assert found.run_plan is not None and found.run_plan.task_files
+    assert acme.fake.calls_to("read_blobs") == []
+    assert acme.fake.calls_to("read_file") == []
+    # Of the workflow's files a step is given, only the manifest is read.
+    read = {call.arguments["path"] for call in acme.fake.calls_to("read_workflow_at")}
+    assert read & set(found.run_plan.workflow.files) == {"checker/program.yaml"}
 
 
 async def test_a_saved_again_task_keeps_its_run_ids_and_publishes_only_what_is_new(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _published(setup, acme, sum_task, "tour")
-    text = TASKS["tour"][0].replace(
-        "      - [parts/2.in, entrant]\n",
-        "      - [parts/2.in, entrant]\n      - [parts/3.in, entrant]\n",
+    text = (
+        TASKS["tour"][0]
+        .replace("parts: [{}, {}]", "parts: [{}, {}, {}]")
+        .replace("route: 2}\n", "route: 2}\n  - {input: parts/3.in, route: 3}\n")
     )
 
     unchanged = await _save(setup, acme, sum_task, {})
@@ -225,26 +259,25 @@ async def test_a_saved_again_task_keeps_its_run_ids_and_publishes_only_what_is_n
         setup, acme, sum_task, {"task.yaml": text.encode(), "parts/3.in": b"3 cities\n"}
     )
 
+    runs = (await _runs_file(setup, sum_task)).runs
     assert isinstance(unchanged, Published) and unchanged.number == 1
     assert isinstance(added, Published) and added.number == 2
     assert (added.grading_changed, added.changes, added.regraded) == (
         True,
-        ("The run r3 was added.", "The file parts/3.in was added."),
+        (f"The run {runs[2].id} was added.", "The file parts/3.in was added."),
         0,
     )
-    assert _plan(acme).task_files["parts/3.in"] == FileFact(
-        size=len(b"3 cities\n"), sha256=hashlib.sha256(b"3 cities\n").hexdigest()
+    assert (await _plan(setup, sum_task)).task_files["parts/3.in"] == FileFact(
+        size=len(b"3 cities\n"), blob=blob_id(b"3 cities\n")
     )
-    # The files the save does not write are read in one batch to hash them.
-    assert any(len(call.arguments["tokens"]) == 2 for call in acme.fake.calls_to("read_blobs"))
-    assert [(run.id, run.key["input"]) for run in _runs_file(acme).runs] == [
-        ("r1", "parts/1.in"),
-        ("r2", "parts/2.in"),
-        ("r3", "parts/3.in"),
+    assert [run.key["input"] for run in runs] == [
+        "parts/1.in",
+        "parts/2.in",
+        "parts/3.in",
     ]
 
 
-async def test_a_titles_only_save_publishes_and_regrades_nothing(
+async def test_a_part_titles_only_save_publishes_and_regrades_nothing(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _published(setup, acme, sum_task, "tour")
@@ -254,7 +287,8 @@ async def test_a_titles_only_save_publishes_and_regrades_nothing(
 
     assert isinstance(saved, Published) and saved.number == 2
     assert (saved.grading_changed, saved.changes, saved.regraded) == (False, (), 0)
-    assert [run.titles for run in _plan(acme).runs] == [("Small grid",), ("Big grid",)]
+    details = (await _plan(setup, sum_task)).entrant["route"].part_details or ()
+    assert [part.title for part in details] == ["Small grid", "Big grid"]
 
 
 async def test_a_part_over_its_own_size_is_refused_at_the_slot_and_at_submit(
@@ -335,7 +369,7 @@ async def test_a_part_over_its_own_size_is_refused_at_the_slot_and_at_submit(
         )
 
 
-async def test_a_run_task_whose_runs_file_does_not_read_is_refused_not_renumbered(
+async def test_a_task_whose_latest_runs_cannot_be_worked_out_again_is_refused(
     setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _published(setup, acme, sum_task, "islands")
@@ -488,7 +522,14 @@ async def test_only_public_files_are_served_beside_the_statement_whatever_show_l
     await _published(setup, acme, sum_task, "islands", RUNNING.format(visibility="everyone"), text)
     await _save(setup, acme, sum_task, {"public/figure.png": b"figure"}, keep_as_draft=True)
     ada, bob = await signed_in(setup, acme.fake, 7), await signed_in(setup, acme.fake, 8)
-    held = ("samples/1.in", "samples/2.ans", "tests/3.in", "task.yaml", "statement.md", RUNS_PATH)
+    held = (
+        "samples/1.in",
+        "samples/2.ans",
+        "tests/3.in",
+        "task.yaml",
+        "statement.md",
+        ".forgejo/workflows/grade.yml",
+    )
 
     for path in (*held, "public/figure.png"):
         with pytest.raises(NotFound, match="no such file"):
@@ -622,13 +663,14 @@ async def test_asking_before_a_save_counts_the_regrade_its_check_waits_for(
     setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _published(setup, acme, sum_task, "tour", RUNNING.format(visibility="everyone"))
-    text = TASKS["tour"][0].replace(
-        "      - [parts/2.in, entrant]\n",
-        "      - [parts/2.in, entrant]\n      - [parts/3.in, entrant]\n",
+    text = (
+        TASKS["tour"][0]
+        .replace("parts: [{}, {}]", "parts: [{}, {}, {}]")
+        .replace("route: 2}\n", "route: 2}\n  - {input: parts/3.in, route: 3}\n")
     )
 
-    async def five(*_: object, **__: object) -> int:
-        return 5
+    async def five(*_: object, **__: object) -> tuple[int, int]:
+        return 5, 0
 
     monkeypatch.setattr(gradings, "to_regrade", five)
     with pytest.raises(ConfirmationRequired) as asked:
@@ -636,15 +678,27 @@ async def test_asking_before_a_save_counts_the_regrade_its_check_waits_for(
             setup, acme, sum_task, {"task.yaml": text.encode(), "parts/3.in": b"3 cities\n"}
         )
 
-    assert asked.value.extra["changes"] == [
-        "The run r3 was added.",
-        "The file parts/3.in was added.",
-    ]
+    added = f"The run {run_id_of(canonical({'input': 'parts/3.in', 'route': Part(3)}))} was added."
+    assert asked.value.extra["changes"] == [added, "The file parts/3.in was added."]
     assert asked.value.extra["regrades"] == 5
     # Graded again once the save row passes, as the take-over will choose.
     assert asked.value.extra["runs_again"] == [
         "Once the save's check passes, 5 submissions are graded again, running check again, "
         "for these changes:",
-        "The run r3 was added.",
+        added,
         "The file parts/3.in was added.",
     ]
+
+
+async def test_a_publications_plan_is_planned_once_and_then_read_from_memory(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task, "tour")
+    first = await _plan(setup, sum_task)
+    async with setup.unit_of_work() as ctx:
+        latest = (await ctx.forge.workspaces.list_publications(sum_task))[-1]
+        acme.fake.reset_calls()
+        again = (await planning.published_at(ctx, sum_task, latest.version)).plan
+
+    assert again == first
+    assert acme.fake.calls == []

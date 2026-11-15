@@ -1,15 +1,15 @@
-"""A workflow as its `workflow.yaml` defines it (SIMPLER-CORE.md 7,
+"""A workflow as its request defines it (SIMPLER-CORE.md 7,
 `RunWorkflow`): the inputs one run takes, the steps it runs in order, and
 the outputs it gives beside the verdict every run has. It describes one
-run: the task says who gives each input and what repeats. Its `outputs`
+run: the task says who gives each input and what is set for each run. Its `outputs`
 add only a title and a unit, since what a number means is the primitive's
 or the program's that made it. A number or a text output is a column of
-the run; a file output is not. The file has no name and no version: the
+the run; a file output is not. The request has no name and no version: the
 repo is the name and the tag the version. A reference to a workflow or a
 primitive is `owner/name@version`, and is the one way a task or a step
 names one.
 
-What this module checks needs nothing but the file: ids and names unique and
+What this module checks needs nothing but the request: ids and names unique and
 well formed, and each declaration's keys fitting its type. What needs the
 primitives its steps use, every port, type and reference, is the run
 workflow's check (`forge.domain.run_workflow`).
@@ -22,32 +22,46 @@ trailing `/` naming a folder; `references` finds them in a string.
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, PlainValidator, field_validator, model_validator
+from pydantic_core import PydanticCustomError
 
-from forge.domain.content import path_problem
+from forge.domain.content import in_ci_folder, path_problem
 from forge.domain.errors import InvalidName
 from forge.domain.names import validate_name
-from forge.domain.types import VALUE_TYPES, Type, declared, retired_type, retired_type_message
+from forge.domain.types import VALUE_TYPES, Type, declared
 from forge.domain.yaml_models import (
-    ANY,
     Line,
     Model,
+    Path,
+    Problem,
     Problems,
-    Retired,
     Text,
     already_listed,
     fail,
-    load_mapping,
     name_rule,
     validate,
 )
 
-WORKFLOW_FILE = "workflow.yaml"
-"""The file at the root of a workflow that defines it."""
+VALUES_FILE = "values.yaml"
+
+
+def forge_writes(path: str) -> bool:
+    """Whether forge writes the workflow's file or folder at `path`: its
+    values file, or anything in the CI's folders. No person changes one,
+    and no step reads one."""
+    return path == VALUES_FILE or in_ci_folder(path)
+
+
+def _workflow_path_problem(path: str) -> str | None:
+    problem = path_problem(path, folder=None, of="workflow")
+    if problem is None and forge_writes(path):
+        return f"Unicon writes {path} itself, so no step can read it."
+    return problem
+
 
 VERSION = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 VERSION_MAX = 40
@@ -59,12 +73,16 @@ HANDLE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 REPORT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
 """A report's or a run input's name, a column of the run, and a report's in a
 `program.yaml`, as `exec` takes it on either form: one rule for both."""
-RESERVED_NAMES = ("outcome", "points", "penalty")
+RESERVED_NAMES = ("outcome",)
 RUN_NAMES = ("verdict", "passed")
 """What Unicon gives every run itself: its verdict, and `passed`, 1 when the
 verdict is `accepted`, else 0 (SIMPLER-CORE.md 7.3). A workflow names no
 input or output with one, nor with one of `RESERVED_NAMES`."""
-TASK_FOLDERS = ("tests", "public", "plans")
+FORGE_INPUTS = ("workflow_sha", "prefix", "run", "environment", "results")
+"""The inputs forge passes or dispatches itself (6.2, 6.3). A workflow input
+of one of these names would be given forge's value, or overridden by a
+dispatch input of the same name (Forgejo issue #12997)."""
+TASK_FOLDERS = ("public",)
 """A task's folders with a meaning of their own. An input's files are kept in
 a folder of its name, so no input takes one of these."""
 TEXT_OUTPUTS = ("label", "message")
@@ -169,7 +187,9 @@ ValueType = Annotated[Type, PlainValidator(_value_type)]
 
 
 def _options(value: object) -> tuple[str, ...]:
-    if not isinstance(value, list | tuple) or not value:
+    if not isinstance(value, list | tuple):
+        raise PydanticCustomError("list_type", "This must be a list.")
+    if not value:
         raise ValueError("Give at least one option.")
     found: list[str] = []
     for option in value:
@@ -205,7 +225,7 @@ def reserved_message(name: str) -> str:
             "value under another name."
         )
     return (
-        f"{name} is a name Unicon uses itself, for what a leaderboard ranks. Report this "
+        f"{name} is a name Unicon uses itself, for the verdict a step reports. Report this "
         "value under another name."
     )
 
@@ -241,7 +261,6 @@ class Reference:
 
 
 _WHOLE = re.compile(r"^\s*\$\{\{\s*([^{}]*?)\s*\}\}\s*$")
-_ANY = re.compile(r"\$\{\{\s*([^{}]*?)\s*\}\}")
 
 
 class BadReference(ValueError):
@@ -270,12 +289,12 @@ def parse_reference(expression: str, *, flat: bool = False) -> Reference:
     if flat and head.startswith("workflow@") and dot:
         number = head.removeprefix("workflow@")
         if number.isdigit() and int(number) >= 1 and path:
-            problem = path_problem(path, folder=None, of="workflow")
+            problem = _workflow_path_problem(path)
             if problem is not None:
                 raise BadReference(f"Unicon cannot read ${{{{ {expression} }}}}. {problem}")
             return Reference("workflow", path, pin=int(number))
     if head == "workflow" and dot:
-        problem = path_problem(path, folder=None, of="workflow")
+        problem = _workflow_path_problem(path)
         if problem is not None:
             raise BadReference(f"Unicon cannot read ${{{{ {expression} }}}}. {problem}")
         return Reference("workflow", path)
@@ -296,6 +315,13 @@ def parse_reference(expression: str, *, flat: bool = False) -> Reference:
     )
 
 
+REFERENCE_ALONE = (
+    "A ${{ }} reference is given by itself, such as ${{ inputs.code }}, never inside other text."
+)
+"""Why text holding `${{` is refused unless it is one whole reference: a
+value reaches a step whole, never written into text (Decision 22)."""
+
+
 def whole_reference(text: str, *, flat: bool = False) -> Reference | None:
     """The reference `text` is exactly, or none when it is anything else.
     `BadReference` for a `${{ }}` that is not a reference.
@@ -304,42 +330,38 @@ def whole_reference(text: str, *, flat: bool = False) -> Reference | None:
     return parse_reference(found.group(1), flat=flat) if found is not None else None
 
 
-def references(text: str, *, flat: bool = False) -> list[tuple[re.Match[str], Reference]]:
-    """Every reference written into `text`, with where it is. `BadReference`
-    for a `${{ }}` that is not one, or a `${{` that is never closed.
-    """
-    found = [(match, parse_reference(match.group(1), flat=flat)) for match in _ANY.finditer(text)]
-    if text.count("${{") != len(found):
-        raise BadReference(
-            "A ${{ is not closed with }}, or has a brace inside it. Close each one, and "
-            "remove any brace inside."
-        )
-    return found
-
-
-def _list_of_inputs(value: object) -> bool:
-    return isinstance(value, list)
-
-
-_FILE_KEYS = (
-    Retired(("name",), "A workflow's name is the name it was made under. Remove this."),
-    Retired(("version",), "A workflow's version is set when the version is made. Remove this."),
-    Retired(("copied_from",), "A workflow does not record where it was copied from. Remove this."),
-)
-_OLD_INPUTS = (
-    Retired(
-        ("inputs",),
-        "Inputs are now listed by name, each with its type, such as `code: {type: folder}`.",
-        _list_of_inputs,
-    ),
-    Retired(("inputs", ANY), retired_type_message, retired_type),
-)
+def typed_code(value: object, *, references: bool, at: Path = ()) -> list[Problem]:
+    """Each text in `value` that holds `${{`, refused at every save, a
+    draft's too, since Forgejo would read it as code (Decision 22). With
+    `references`, a whole reference is not refused: a workflow's step reads
+    one as a pointer."""
+    if isinstance(value, dict):
+        return [
+            found
+            for key, each in value.items()
+            for found in typed_code(each, references=references, at=(*at, key))
+        ]
+    if isinstance(value, list):
+        return [
+            found
+            for index, each in enumerate(value)
+            for found in typed_code(each, references=references, at=(*at, index))
+        ]
+    if not isinstance(value, str) or "${{" not in value:
+        return []
+    if not references:
+        return [Problem(path=at, message="A value can't hold ${{, which Forgejo reads as code.")]
+    try:
+        whole = whole_reference(value)
+    except BadReference as bad:
+        return [Problem(path=at, message=str(bad))]
+    return [] if whole is not None else [Problem(path=at, message=REFERENCE_ALONE)]
 
 
 class RunInput(Model):
     """One input of a workflow (SIMPLER-CORE.md 7.1): its type, `options`
     on an enum, `optional` on an input a task may leave out, and the task
-    form's `title`, `help` and `unit`. Who gives it, and whether it repeats,
+    form's `title`, `help` and `unit`. Who gives it, and whether it is set for each run,
     are the task's.
     """
 
@@ -401,12 +423,11 @@ def _run_output(value: object) -> str | RunOutput:
 
 _RunOutputEntry = Annotated[str | RunOutput, PlainValidator(_run_output)]
 
-CLONE_STEP = "clone"
-PIPELINE_STEPS = (CLONE_STEP, "report")
-"""The names of the steps Unicon adds to a grading's pipelines beside the
-workflow's own, which a run workflow's step ids may not take, since a step
-of the plan is named by its id: `clone`, which checks the submission out,
-and `report`, which tells the forge the pipeline has ended."""
+PIPELINE_STEPS = ("fetch",)
+"""The names of the jobs Unicon adds beside the workflow's own, which a run
+workflow's step ids may not take, since a step's job and its artifact are
+named by its id: `fetch`, whose artifact holds the runs file a value's
+program reads."""
 SELF_REPORTED = "self_reported"
 """The port a primitive is told on that the program it runs given a manifest
 runs the entrant's code, which Unicon sets from the task, never a workflow."""
@@ -417,7 +438,7 @@ SELF_REPORTED_GIVEN = (
 
 
 class RunWorkflow(Model):
-    """A `workflow.yaml`: what it does in a `description` for the pages that
+    """A workflow request: what it does in a `description` for the pages that
     show it, one run's inputs, its steps, at least one, and the outputs it
     gives beside the `verdict` and `passed` every run has. Output names and
     input names are one set of columns. A number or a text output is a
@@ -449,6 +470,12 @@ class RunWorkflow(Model):
                 )
             elif key in RESERVED_NAMES or key in RUN_NAMES:
                 problems.add(("inputs", key), reserved_message(key))
+            elif key in FORGE_INPUTS:
+                problems.add(
+                    ("inputs", key),
+                    f"{key} is a name Unicon passes to every workflow itself. Name the input "
+                    "otherwise.",
+                )
             elif key in TASK_FOLDERS:
                 problems.add(
                     ("inputs", key),
@@ -465,7 +492,7 @@ class RunWorkflow(Model):
             if step.id in PIPELINE_STEPS:
                 problems.add(
                     ("steps", index, "id"),
-                    f"{step.id} is the name of a step Unicon adds to every grading beside the "
+                    f"{step.id} is the name of a step Unicon adds to a grading beside the "
                     "workflow's own, so a workflow step cannot take it. Choose another id.",
                 )
             if SELF_REPORTED in step.with_:
@@ -490,80 +517,23 @@ class RunWorkflow(Model):
         return self
 
 
-_MEANT_BY_MAKER = (
-    "What a number means comes from the primitive.yaml or program.yaml that made it, and an "
-    "output adds only a title and a unit. Remove this."
-)
-_RENAME_OUTPUTS = (
-    "A workflow names what it gives outputs, and an output gives only from, title and unit. "
-    "Rename it outputs."
-)
-RUN_RETIRED = (
-    *_FILE_KEYS,
-    Retired(("report",), _RENAME_OUTPUTS),
-    Retired(("reports",), _RENAME_OUTPUTS),
-    *_OLD_INPUTS,
-    Retired(
-        ("test",),
-        "A workflow describes one run, and the task repeats it over its tests with repeat. "
-        "Make each test field an input, and remove this.",
-    ),
-    Retired(
-        ("inputs", ANY, "contestant"),
-        "The task decides who gives an input, in its own inputs. Remove this.",
-    ),
-    Retired(
-        ("inputs", ANY, "per_test"),
-        "A workflow describes one run, and the task says which inputs repeat. Remove this.",
-    ),
-    Retired(
-        ("steps", ANY, "per_test"),
-        "A workflow describes one run, so every step runs once in it, and the task says what "
-        "repeats. Remove this.",
-    ),
-    Retired(("steps", ANY, "foreach"), "The task says what repeats. Remove this."),
-    Retired(
-        ("outputs", ANY, "fold"),
-        "How runs add up is the task's scoring, not the workflow's. Remove this.",
-    ),
-    Retired(("outputs", ANY, "better"), _MEANT_BY_MAKER),
-    Retired(("outputs", ANY, "at_least"), _MEANT_BY_MAKER),
-    Retired(("outputs", ANY, "at_most"), _MEANT_BY_MAKER),
-)
+WORKFLOW_WHAT = "the workflow"
 
 
-def parse_run_workflow(text: bytes | str) -> RunWorkflow:
-    """The workflow in `text`. Raises `InvalidDefinition` listing every
-    problem with its YAML path.
+def run_workflow_of(request: Mapping[str, Any]) -> RunWorkflow:
+    """The workflow request (6.7). Raises `InvalidDefinition` listing every
+    problem with its path.
     """
-    return validate(RunWorkflow, WORKFLOW_FILE, load_mapping(WORKFLOW_FILE, text), RUN_RETIRED)
-
-
-CLASSIC = Path(__file__).parent / "classic"
-"""A copy of `unicon/classic@v6`'s files, as deploy seeds them."""
-
-
-def classic_files() -> dict[str, bytes]:
-    """`unicon/classic@v6`'s files, by their paths in the workflow."""
-    return {
-        path.relative_to(CLASSIC).as_posix(): path.read_bytes()
-        for path in sorted(CLASSIC.rglob("*"))
-        if path.is_file() and "__pycache__" not in path.parts
-    }
-
-
-def empty_workflow(owner: str, name: str) -> dict[str, bytes]:
-    """The empty draft a new workflow starts with; steps are added before versioning."""
-    header = f"# {owner}/{name}, a workflow. The format is SIMPLER-CORE.md 7.\n"
-    return {WORKFLOW_FILE: (header + "steps: []\n").encode()}
+    return validate(RunWorkflow, WORKFLOW_WHAT, dict(request), ())
 
 
 __all__ = [
+    "FORGE_INPUTS",
+    "REFERENCE_ALONE",
     "RESERVED_NAMES",
     "RUN_NAMES",
     "SELF_REPORTED",
     "SELF_REPORTED_GIVEN",
-    "WORKFLOW_FILE",
     "BadReference",
     "Reference",
     "RunInput",
@@ -571,13 +541,11 @@ __all__ = [
     "RunStep",
     "RunWorkflow",
     "WorkflowRef",
-    "classic_files",
-    "empty_workflow",
     "parse_reference",
-    "parse_run_workflow",
     "parse_workflow_ref",
-    "references",
     "reserved_message",
+    "run_workflow_of",
+    "typed_code",
     "validate_version",
     "version_number",
     "whole_reference",

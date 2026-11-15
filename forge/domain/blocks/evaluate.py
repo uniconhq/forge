@@ -11,7 +11,7 @@ with what it read, every number an exact fraction.
   section 6, item 128).
 - A fold reads a group's runs, its `of` and `where` once for each run
   through `{run: [<group>, <column>]}`. `weights` gives a run a weight by
-  one repeated input's value, 1 when it names none; `sum` adds each run's
+  the value of one input set for each run, 1 when it names none; `sum` adds each run's
   `of` times its weight, and `count` adds the weights.
 - A report is missing when its run wasn't accepted, or it has no number
   for it, as when its step didn't run. In a fold it counts as the fold's

@@ -11,37 +11,31 @@ against it. `submitted_at` is when the submit was taken, by the package's
 clock, which is what a task's rate is counted by. `idempotency_key` is the
 key the submit that made the row was sent with, on the row a submit makes
 and on no retry or rejudge, unique for a workspace and task.
-`callback_token_hash` is the SHA-256 of the one token a run of the grading
-format before pipelines reported back with, kept on the rows that had one
-and written on no new row.
 
 `queued_at` is when the row was made, by the package's clock. `run_id` is
-its run at the CI, `restarts` the run its start restarts (#631),
-`dispatched_at` when that run was started,
-`started_at` when its first step asked for its job and `deadline_at` the
-run's deadline from then. `progress` is the last progress a run of the
-grading format before pipelines reported, `{"step", "done", "total"}`,
-written on no new row, and `error` a line for staff about a grading
-that ended in `system_error`, kept when staff then cancel it with
-`cancel_reason`, the sentence its contestant reads. `automatic` marks the
-attempt the platform made by itself when the one before it ended in
-`system_error`; a failure of an attempt so marked is not tried again by
-itself, but waits for staff. `submission_limit` is the task's
-`submissions.max` an `over_limit` attempt ended against, none on any other.
-`regrade_id` names the regrade of many (`Regrade`) the attempt belongs to:
-one it made, or a retry of one of those; none on any other.
+its run at the CI, which the sweep reads, `run_number` that run's
+number among its task's runs, `dispatched_at` when that run was started,
+and `started_at` when a machine began that run, as the sweep read it.
+`error` is a line for staff about a grading that ended in `system_error`,
+kept when staff then cancel it with `cancel_reason`, the sentence its
+contestant reads. `automatic` marks the attempt the platform made by
+itself when the one before it ended in `system_error`; a failure of an
+attempt so marked is not tried again by itself, but waits for staff.
+`submission_limit` is the task's `submissions.max` an `over_limit`
+attempt ended against, none on any other. `regrade_id` names the regrade
+of many (`Regrade`) the attempt belongs to: one it made, or a retry of
+one of those; on a score row, the regrade of the grading it scores, or
+the one that scored that grading again; none on any other.
 
-A row is one pipeline (`pipeline`): `grading`, a submission's grading,
-one row per attempt (#647), or `save`, a publication's own checking, which
-has no submission, so the submission's columns are empty on it and on no
-other. A submission's attempts are counted on its line, a publication's
-save attempts once each. `run_user` is the user the row's steps run as,
-while it is not finished unique among the rows not finished.
-`taken_over_at` is when a save row that passed let its publication take
-over, the task graded again when that changed how it grades; none while
-that waits. `released_split` says the grading takes its plan's released
-split (`RunPlan.for_split`): it was made while the task's results were
-released, and its retries keep what their grading was made with.
+A row is one pipeline (`pipeline`): `grading` (#647), `save`, or `score`,
+the value programs run for row `scored_id`, or its check `scored_check`.
+A grading's result is its own run's alone; its values are its latest
+ended score row's. `taken_over_at` is when a save row that passed let its
+publication take over, the task graded again when that changed how it
+grades; none while that waits. `released_split` says the grading takes
+its plan's released split (`RunPlan.for_split`): it was made while the
+task's results were released, and its retries keep what their grading
+was made with.
 """
 
 import uuid
@@ -51,6 +45,7 @@ from typing import Any, Final
 from sqlalchemy import (
     BigInteger,
     CheckConstraint,
+    ForeignKey,
     Index,
     UniqueConstraint,
     and_,
@@ -62,18 +57,23 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from forge.db.base import Base, Timestamped
-from forge.domain.grading import GradingStatus
+from forge.domain.grading import UNFINISHED, GradingStatus
 from forge.domain.ids import new_id
 
 STATUSES = tuple(status.value for status in GradingStatus)
 GRADING: Final = "grading"
 SAVE: Final = "save"
-PIPELINES = f"pipeline in ('{SAVE}', '{GRADING}')"
+SCORE: Final = "score"
+PIPELINES = f"pipeline in ('{SAVE}', '{GRADING}', '{SCORE}')"
+SWEPT = tuple(status.value for status in (*UNFINISHED, GradingStatus.SYSTEM_ERROR))
+"""The statuses of the rows the sweep reads: those it settles and those
+whose retry it starts."""
 SUBMISSION = (
-    f"(pipeline = '{SAVE}') = (submission_id is null) and (pipeline = '{SAVE}' or ("
+    f"(pipeline = '{GRADING}') = (submission_id is not null) and (pipeline <> '{GRADING}' or ("
     "workspace_id is not null and submission_number is not null "
     "and submission_version is not null and submitted_at is not null))"
 )
+SCORED = f"(pipeline = '{SCORE}') = (scored_id is not null)"
 
 
 class Grading(Base, Timestamped):
@@ -81,8 +81,8 @@ class Grading(Base, Timestamped):
 
     id: Mapped[uuid.UUID] = mapped_column(primary_key=True, default=new_id)
     task_id: Mapped[str]
-    # Empty on a save row only, which the check `submission` keeps. Typed as
-    # set, since every reader of them reads rows that are not a save's.
+    # Set on a grading row only, which the check `submission` keeps. Typed as
+    # set, since every reader of them reads grading rows.
     workspace_id: Mapped[str] = mapped_column(nullable=True)
     submitted_by: Mapped[int | None] = mapped_column(BigInteger)
     submission_id: Mapped[str] = mapped_column(nullable=True)
@@ -92,34 +92,32 @@ class Grading(Base, Timestamped):
     publication_id: Mapped[str]
     pipeline: Mapped[str] = mapped_column(server_default=text(f"'{GRADING}'"))
     released_split: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
-    run_user: Mapped[int | None]
     taken_over_at: Mapped[datetime | None]
     attempt: Mapped[int] = mapped_column(server_default=text("1"))
     idempotency_key: Mapped[str | None]
 
     status: Mapped[str]
     queued_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    progress: Mapped[dict[str, Any] | None]
     result: Mapped[dict[str, Any] | None]
-    log_key: Mapped[str | None]
     run_id: Mapped[str | None]
-    restarts: Mapped[str | None]
-    callback_token_hash: Mapped[bytes | None]
+    run_number: Mapped[int | None]
 
     dispatched_at: Mapped[datetime | None]
     started_at: Mapped[datetime | None]
     finished_at: Mapped[datetime | None]
-    deadline_at: Mapped[datetime | None]
     error: Mapped[str | None]
     cancel_reason: Mapped[str | None]
     automatic: Mapped[bool] = mapped_column(default=False, server_default=text("false"))
     submission_limit: Mapped[int | None]
     regrade_id: Mapped[uuid.UUID | None]
+    scored_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("gradings.id"))
+    scored_check: Mapped[int | None]
 
     __table_args__ = (
         CheckConstraint(f"status in {STATUSES}", name="status"),
         CheckConstraint(PIPELINES, name="pipeline"),
         CheckConstraint(SUBMISSION, name="submission"),
+        CheckConstraint(SCORED, name="scored"),
         UniqueConstraint("submission_id", "pipeline", "attempt"),
         Index(
             "ix_gradings_publication_id_attempt",
@@ -129,16 +127,18 @@ class Grading(Base, Timestamped):
             postgresql_where=text(f"pipeline = '{SAVE}'"),
         ),
         Index(
-            "ix_gradings_run_user",
-            "run_user",
+            "ix_gradings_scored_id_scored_check_attempt",
+            "scored_id",
+            "scored_check",
+            "attempt",
             unique=True,
-            postgresql_where=text(
-                "run_user is not null and status in ('queued', 'dispatched', 'running')"
-            ),
+            postgresql_nulls_not_distinct=True,
+            postgresql_where=text(f"pipeline = '{SCORE}'"),
         ),
         Index("ix_gradings_workspace_id", "workspace_id"),
         Index("ix_gradings_task_id_workspace_id", "task_id", "workspace_id"),
         Index("ix_gradings_regrade_id", "regrade_id"),
+        Index("ix_gradings_status", "status", postgresql_where=text(f"status in {SWEPT}")),
         Index(
             "ix_gradings_idempotency_key",
             "workspace_id",
@@ -151,7 +151,8 @@ class Grading(Base, Timestamped):
 
 
 FRONT = Grading.pipeline == GRADING
-"""The rows that grade a submission: not a save row, which has none."""
+"""The rows that grade a submission: not a save or a score row, which has
+none."""
 
 
 def _failing(holds: str, items: str) -> str:

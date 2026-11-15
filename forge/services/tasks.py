@@ -1,6 +1,6 @@
 """Making a task, listing a contest's tasks, and where its files stand
 against its publications. A task is one place at the forge holding
-`task.yaml`, `statement.md` and one test, `1.in` and `1.ans`,
+`task.yaml`, `statement.md` and one run, `1.in` and `1.ans`,
 with three roles of its own. `create` makes it before it answers: the place
 with its starter files; its roles and protection, which `content.secure`
 attaches, reserving the task's publications for the platform in the same
@@ -42,6 +42,7 @@ contest does not list is not on it.
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 
+from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.contest_entries import Unlisted, with_entry
 from forge.domain.definitions import (
     CONTEST_FILE,
@@ -72,6 +73,7 @@ from forge.services import (
     pipelines,
     results,
     taking_out,
+    task_files,
     task_save,
 )
 from forge.services.access import Organiser, require
@@ -171,7 +173,7 @@ async def create(
             "task",
             task,
             ctx.forge.content.create_task(
-                contest, str(task_scope(task).task), starter_task(title_of(title, name))
+                contest, str(task_scope(task).task), _starter(ctx, title_of(title, name))
             ),
             lambda: ctx.forge.content.delete_place(task),
         )
@@ -181,6 +183,13 @@ async def create(
         raise making.failure(exc, "tasks.step_failed", task=task) from None
     log.info("tasks.created", task=task, user_id=organiser.user.id)
     return Named(task, name)
+
+
+def _starter(ctx: Context, title: str) -> dict[str, bytes]:
+    """The starter's files, forge's built from its request as a draft."""
+    request, files = starter_task(title)
+    built = build_task(request, TaskFacts())
+    return {**files, **{path: content for path, content in built.items() if content is not None}}
 
 
 async def _list_in_contest(
@@ -263,7 +272,7 @@ async def state(ctx: Context, organiser: Organiser, task: TaskId) -> TaskState:
     results_now = await results.state_of(ctx, task)
     from forge.services.task_save.environments import at
 
-    locked = await at(ctx, organiser.identity, task, latest.version) if latest is not None else None
+    locked = await at(ctx, task, latest.version) if latest is not None else None
     toolchains = {
         language: Toolchain(
             entry.picked, str(entry.asked["version"]) if "version" in entry.asked else None
@@ -275,7 +284,8 @@ async def state(ctx: Context, organiser: Organiser, task: TaskId) -> TaskState:
         return TaskState(
             head.version, latest, False, (), written, written, results_now, allowed, toolchains
         )
-    checked = await task_save.check(ctx, organiser.identity, task, head, {})
+    request = (await task_files.read_at(ctx, task, head.version)).request
+    checked = await task_save.check(ctx, organiser.identity, task, head, {}, request)
     published_written = latest is not None and await entrant_view.statement_written_at(
         ctx, task, latest.version, latest.id
     )

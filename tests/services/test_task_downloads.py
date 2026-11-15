@@ -108,19 +108,6 @@ async def test_a_download_reads_the_file_as_it_was_at_the_version_named(
     assert await acme.fake.content.fetch(now) == b"second\n"
 
 
-async def test_the_compiled_plans_are_downloaded_as_any_other_file(
-    setup: Setup, acme: Acme, entered: Entered
-) -> None:
-    # Observers read plans/ through the file reads already; the door is the
-    # same read, whole.
-    version = await _version(setup, acme, entered.task, "plans/plan.json")
-
-    door = await files.download(setup, acme.ada, entered.task, "plans/plan.json", version)
-
-    plan = await acme.fake.content.read_file(acme.ada.identity, entered.task, "plans/plan.json")
-    assert await acme.fake.content.fetch(door) == plan.content
-
-
 async def test_an_entrant_and_a_stranger_reach_no_door(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:

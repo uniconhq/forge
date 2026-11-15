@@ -58,7 +58,7 @@ def is_username(value: str) -> bool:
 
 def service_account_name(org: str) -> str:
     """The username of the org's own service account at the forge, the one
-    that activates and grades its tasks: `unicon-ci-<org>`.
+    that dispatches its tasks' gradings: `unicon-ci-<org>`.
     """
     return f"{SERVICE_ACCOUNT_PREFIX}{org}"
 

@@ -10,14 +10,8 @@ from forge.domain.yaml_models import is_number
 
 SCHEMA_VERSION: Literal[6] = 6
 StepClass = Literal["save_once", "save_per_run", "grading_once", "grading_per_run"]
-PipelineKind = Literal["save", "grading"]
-PIPELINES: tuple[PipelineKind, ...] = ("save", "grading")
-RELEASE_MOVED = (
-    "What a release shows moved, so a grading made while results are released runs other runs "
-    "first."
-)
-"""The words a save says when it moves only the released split, which
-grades nothing again while the task's results are not released."""
+PipelineKind = Literal["save", "grading", "score"]
+PIPELINES: tuple[PipelineKind, ...] = ("save", "grading", "score")
 EXEC_USE = "unicon/exec@v4"
 
 
@@ -56,8 +50,8 @@ _READS: dict[StepClass, tuple[bool, bool]] = {
     "grading_once": (True, False),
     "grading_per_run": (True, True),
 }
-"""What a step of each class reads: the entrant's inputs, and a repeated
-input."""
+"""What a step of each class reads: the entrant's inputs, and an input
+set for each run."""
 SHOWN_DURING = (ALWAYS, AFTER_RELEASE)
 """The moments of `show` that count as during the contest: a release has no
 time, so it is refused as if shown `always`, though it makes no run early."""
@@ -74,9 +68,9 @@ PROGRAM_MB = 32
 """The most a compiled program may hold, exec's cap, which bounds the copy
 of it each run box takes."""
 PAGE_KB = 4
-PRIMITIVE_ROOM_MB = 112
-"""What a boxed primitive's container keeps for the step wrapper, the
-primitive itself and isolate beside its boxes' memory limits and the files
+PRIMITIVE_ROOM_MB = 192
+"""What a boxed primitive's container keeps for the primitive itself,
+isolate and the kernel beside its boxes' memory limits and the files
 it copies into them: an item needing more of the container than its
 memory, less this, is refused before any program runs (matches
 `STEP_MEMORY_KB` in exec's `box.py`). The planner gives each
@@ -90,8 +84,9 @@ _UNSHOWN = ", which entrants are not shown during the contest, so {entry} could 
 PIPELINE_WORDS: dict[PipelineKind, str] = {
     "save": "The steps done at the save",
     "grading": "The steps of a grading",
+    "score": "The values' programs",
 }
-SHA256 = r"^[0-9a-f]{64}$"
+BLOB_ID = r"^[0-9a-f]{40}$"
 COMMIT = r"^[0-9a-f]{40}([0-9a-f]{24})?$"
 OUTPUT = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$"
 PIPELINE_STEP = r"^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*(\.[A-Za-z0-9_-]+)?$"

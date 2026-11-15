@@ -12,12 +12,9 @@ from pydantic import ConfigDict, Field, PlainValidator, RootModel, model_validat
 from forge.domain.environment.tools import LANGUAGES, NAMES, SOURCES, TOOLS, VERSIONS
 from forge.domain.yaml_models import Model, Problems, joined
 
-LOCK_PATH = "environment.lock"
 PLATFORMS = ("linux-64", "linux-aarch64")
 PreparationStatus = Literal["preparing", "ready", "refused", "replaced"]
 """Where a task's background package preparation stands."""
-PIECES = ("conda", "pypi", "maven", "npm")
-"""A language lock's lists of pieces, each fetched by its SHA-256."""
 MOST_PACKAGES = 100
 """The most entries a language's `packages` may name."""
 
@@ -260,11 +257,6 @@ class EnvironmentLock(Model):
     version: Literal[3] = 3
     prefix: Literal["/env"] = "/env"
     platforms: dict[str, dict[str, LanguageLock]]
-
-    def to_bytes(self) -> bytes:
-        return (
-            json.dumps(self.model_dump(), sort_keys=True, separators=(",", ":")) + "\n"
-        ).encode()
 
 
 def fingerprint(hashes: list[str], prefix: str = "/env") -> str:

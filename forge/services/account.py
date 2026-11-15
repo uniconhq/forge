@@ -3,7 +3,7 @@ steps away. Create makes the account at the host with a first password the
 person must change, for the operator to hand over once. Deactivate revokes
 every session and marks the account inactive at the host, reversibly. Delete
 runs in a fixed order and stops at the first refusal: a scope that would be
-left without an admin, or a shared workflow other people may be using. It
+left without an admin, or a workflow the person owns, which tasks may pin. It
 holds the role lock of every org the person has a role in while it checks
 and removes those roles, the way a change of roles does. It takes the person
 out of every entrant whose roster is still open, as leaving would, and
@@ -15,13 +15,12 @@ delete need a session younger than the fresh sign-in window.
 from forge.domain.errors import (
     FreshSignInRequired,
     InvalidName,
-    SharedWorkflowOwner,
+    WorkflowOwner,
 )
 from forge.domain.identity import AsUser, User
 from forge.domain.names import is_service_account
 from forge.domain.roles import Role, RoleGrant
 from forge.domain.sessions import Session, is_fresh
-from forge.domain.workflows import Visibility
 from forge.log import get_logger
 from forge.port import Forge
 from forge.runtime.actions import action
@@ -68,7 +67,7 @@ async def delete(ctx: Context, session: Session) -> None:
     for org in sorted({grant.scope.org for grant in grants}):
         await roles.one_change_at_a_time(ctx, org)
     await _refuse_if_sole_admin(ctx, session.user_id, grants)
-    await _refuse_if_sharing_workflows(ctx.forge, session.user_id)
+    await _refuse_if_owning_workflows(ctx.forge, session.user_id)
     await sessions.revoke_all(ctx, session.user_id)
     await invites.forget_person(ctx, session.user_id)
     await entrants.forget_person(ctx, session.user_id)
@@ -108,15 +107,13 @@ async def _refuse_if_sole_admin(ctx: Context, user_id: int, grants: tuple[RoleGr
         )
 
 
-async def _refuse_if_sharing_workflows(forge: Forge, user_id: int) -> None:
-    shared = [
+async def _refuse_if_owning_workflows(forge: Forge, user_id: int) -> None:
+    owned = [
         f"{workflow.owner}/{workflow.name}"
         for workflow in await forge.workflows.workflows_owned_by(user_id)
-        if workflow.visibility is not Visibility.PRIVATE
     ]
-    if shared:
-        raise SharedWorkflowOwner(
-            "Other people may be using these workflows. Make them private, or hand them over "
-            "to someone else, first.",
-            workflows=shared,
+    if owned:
+        raise WorkflowOwner(
+            "Tasks may be using these workflows, so an account that owns them cannot be deleted.",
+            workflows=owned,
         )

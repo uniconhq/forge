@@ -1,44 +1,13 @@
-"""A task's gradings as Woodpecker pipelines (SIMPLER-CORE.md 11.3,
-11.7, 11.8, phase 4.9).
+"""A task's save rows, and what follows a row that has just ended.
 
-A task's grading is one row and one pipeline (`forge.services.gradings`,
-#647), which runs every step of the plan's grading pipeline over every run,
-the runs shown during the contest first in each step (#649). A publication
-whose plan holds steps done at the save is checked by a `save` row of its
-own before it takes over (`queue_save`):
-until that row ends `done` with every run accepted and every check of the
-task given what it expects, the task's publication is the one before
-(`published.task`), so entrants keep being graded on it.
+A task's grading is one row and one run (`forge.services.gradings`, #647).
+A publication whose plan holds steps done at the save is checked by a
+`save` row of its own before it takes over (`queue_save`): until that row
+ends `done` with every run accepted and every check of the task given what
+it expects, the task's publication is the one before (`published.task`), so
+entrants keep being graded on it.
 
-Each row runs as a manual pipeline on its org's dispatch repository
-(`gradings.start`), or restarts the run of the attempt before it (#631).
-`prepare` readies a row's start: the steps left to run
-(`steps.pipeline_to_run`), each with its door and token minted, and the
-report step; and a user for the row, from `USER_FIRST` to
-`USER_LAST`, unique among the rows not finished, a row past what its state
-may take settled to free its user, which every step but `exec`
-runs as, since it makes isolate boxes of its own (phase
-4.1). A step left to run whose image the platform has withdrawn
-(`Settings.withdrawn_images`) ends the row's start in `system_error` saying
-so, and `lookup` answers no pipeline that holds one. A pipeline left with
-nothing is not started: its row is concluded at once, as a row whose every
-run is left out, its part not given.
-
-`lookup` answers the CI that asks what a pipeline is as it starts one, from
-the row and its minted steps alone, writing nothing: each step's image by
-digest, its door and token as settings, the org's cache for a step that
-takes it, and its user, in the plan's order, which they run in one after
-another (#630); then the report step, the step wrapper's base image in its
-report mode, which runs whatever the steps before it ended with. The
-pipeline's labels are the platform's pool, the machine shape's when it
-holds an `exec` step, since a label picks a machine for a whole pipeline,
-the size of the smallest slot that
-holds the largest of its steps left to run (`run_plan.slot_of`).
-Every slot takes any pipeline, a grading's or a save's, first come, first
-served. A pipeline no slot holds, as after the slots were made smaller
-than when its task was saved, is not answered.
-
-`concluded` follows a row's report: a `system_error` is tried again once by
+`concluded` follows a row's run, once read: a `system_error` is tried again once by
 itself as any row is (`gradings.notice`); and a save row that ends `done`
 with every run accepted lets its publication take over (`published.live`).
 Grading the task's submissions again, when that publication changed how the
@@ -49,196 +18,30 @@ never ran is not lost.
 
 `checks` reads a task's save rows for its organisers: where each
 publication not yet taken over stands (`Check`), and `failed` each check
-that refused one (`FailedCheck`, SIMPLER-CORE.md 9.6); the lost check and the
-retry by itself run over each publication's latest save row as over any
-row read, and a take-over still waiting is finished in the background. A
-save of the same files as a publication whose checking was refused, or
-that is `unchecked` since the save that made it failed after
-publishing, checks it again (`check_again`). Nothing refuses that save.
+that refused one (`FailedCheck`, SIMPLER-CORE.md 9.6); a take-over still
+waiting is finished in the background. A save of the same files as a
+publication whose checking was refused, or that is `unchecked` since the
+save that made it failed after publishing, checks it again
+(`check_again`). Nothing refuses that save.
 """
 
-import uuid
 from collections.abc import Collection, Sequence
-from typing import cast
 
-from sqlalchemy import func, select, text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import func, select
 
-from forge.db.tables import Grading, GradingStep
+from forge.db.tables import Grading
 from forge.db.tables.gradings import PASSED, SAVE
-from forge.domain.errors import CiRequestRefused, Misconfigured, NotFound, PortError, Unavailable
-from forge.domain.grading import (
-    BOXED_SHAPE,
-    PLATFORM_POOL,
-    SIZE_LABEL,
-    UNFINISHED,
-    GradingStatus,
-    PipelineRun,
-    PipelineSpec,
-    PipelineStepSpec,
-)
-from forge.domain.ids import OrgId, PublicationId, RunId, SubmissionId, TaskId, VersionId
+from forge.domain.grading import UNFINISHED, GradingStatus
+from forge.domain.ids import PublicationId, TaskId
 from forge.domain.publication_record import Check, FailedCheck, Publication, failed_checks
 from forge.domain.regrades import RegradeCause
-from forge.domain.run_plan import BOXED, PipelineKind, RunPlan, slot_of
-from forge.domain.step_data import REPORT_STEP, all_accepted, without
+from forge.domain.run_plan import RunPlan
+from forge.domain.step_data import all_accepted
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import entrant_view, gradings, places, steps, timelines
+from forge.services import entrant_view, gradings, places, timelines
 
 log = get_logger(__name__)
-
-USER_FIRST = 10_000
-USER_LAST = 19_999
-"""The users a grading's steps run as, below the box users (20000 to
-64999) and above any a machine gives a person."""
-USER_TRIES = 32
-NO_USER = "No user is free for a grading's steps. Try again in a moment."
-REFUSED = "The platform does not answer this request."
-NO_IMAGE = "The platform names no image for a task's {name} step."
-REPORT_MODE = "report"
-
-
-WITHDRAWN = (
-    "A step of this task runs {image}, an image the platform has withdrawn. Its "
-    "gradings run again once the task is saved with a version that has a fixed image."
-)
-
-
-class NoImage(Misconfigured):
-    """The platform names no image a task's pipeline needs."""
-
-
-class ImageWithdrawn(Misconfigured):
-    """A step left to run names an image the platform has withdrawn."""
-
-
-async def prepare(ctx: Context, row: Grading) -> PipelineRun | None:
-    """The pipeline to start for a `queued` row, its steps
-    minted and a user taken for it, or none once the row is concluded at
-    once since nothing is left to run. `Misconfigured` for a row whose plan
-    does not read, `NotFound` when its publication is gone, and
-    `Unavailable` when no user is free, `NoImage` when the platform names
-    no image for the report step, and `ImageWithdrawn` when a step
-    left to run names an image the platform has withdrawn.
-    """
-    pipeline = _kind(row)
-    left = await steps.pipeline_to_run(ctx, row, pipeline)
-    if not left:
-        held = await gradings.find(ctx, row.id, lock=True)
-        if held is not None and held.status == GradingStatus.QUEUED:
-            await steps.conclude(ctx, held, pipeline)
-            await concluded(ctx, held)
-            log.info("pipelines.nothing_to_run", grading=str(row.id), pipeline=pipeline)
-        return None
-    if ctx.settings.primitive_base_image is None:
-        raise NoImage(NO_IMAGE.format(name=REPORT_STEP))
-    plan, _ = await steps.plan_of(ctx, row)
-    for held_step in left:
-        image = plan.steps[held_step.step].image
-        if ctx.settings.withdraws(image):
-            raise ImageWithdrawn(WITHDRAWN.format(image=image))
-    for held_step in left:
-        await steps.mint(ctx, row, pipeline=pipeline, step=held_step.name)
-    await steps.mint(ctx, row, pipeline=pipeline, step=REPORT_STEP)
-    await _take_user(ctx, row)
-    return await _run(ctx, row)
-
-
-async def lookup(
-    ctx: Context, grading: str | None, org: OrgId, asked: RunId | None
-) -> tuple[PipelineRun, PipelineSpec]:
-    """The platform's half of what decides a pipeline: the pipeline and its
-    steps, for a row of `org` whose pipeline is being started.
-    `CiRequestRefused` for any other, and `Unavailable` when the forge does
-    not answer.
-
-    A restart keeps the old run's variables, so `grading` may name an
-    earlier attempt: the latest attempt on its line is answered then, only
-    when it restarts a run and `asked`, the run the CI names, is that run
-    (#631).
-    """
-    named = await _named(ctx, grading)
-    row = await gradings.newest_on_line(ctx, named) if named is not None else None
-    if (
-        named is None
-        or row is None
-        or gradings.org_of(row) != org
-        or row.status != GradingStatus.QUEUED
-        or row.run_user is None
-        or (row.id != named.id and (row.restarts is None or asked != row.restarts))
-    ):
-        log.warning("pipelines.config_refused", reason="not_starting", grading=grading)
-        raise CiRequestRefused(REFUSED)
-    pipeline = _kind(row)
-    try:
-        plan, _ = await steps.plan_of(ctx, row)
-        run = await _run(ctx, named)
-    except (Misconfigured, NotFound) as exc:
-        log.warning("pipelines.config_refused", reason="plan", grading=grading, error=str(exc))
-        raise CiRequestRefused(REFUSED) from None
-    except PortError as exc:
-        log.warning("pipelines.forge_unavailable", grading=grading, error=type(exc).__name__)
-        raise Unavailable("The forge did not answer.") from None
-    minted = set(
-        await ctx.db.scalars(select(GradingStep.step).where(GradingStep.grading_id == row.id))
-    )
-    held = plan.pipeline(pipeline)
-    left = without(held, [each.name for each in held if each.name not in minted])
-    if REPORT_STEP not in minted or not left:
-        log.warning("pipelines.config_refused", reason="unminted", grading=grading)
-        raise CiRequestRefused(REFUSED)
-    found: list[PipelineStepSpec] = []
-    boxed = False
-    for each in left:
-        step = plan.steps[each.step]
-        if ctx.settings.withdraws(step.image):
-            log.warning("pipelines.config_refused", reason="withdrawn", grading=grading)
-            raise CiRequestRefused(REFUSED)
-        in_boxes = step.primitive.partition("@")[0] in BOXED
-        boxed = boxed or in_boxes
-        found.append(
-            PipelineStepSpec(
-                name=plan.woodpecker_name(each.name),
-                image=step.image,
-                settings=_settings(
-                    steps.access(ctx, row, each.name, plan.woodpecker_name(each.name))
-                ),
-                cache=step.cache,
-                user=None if in_boxes else row.run_user,
-            )
-        )
-    report = ctx.settings.primitive_base_image
-    if report is None:
-        log.warning("pipelines.config_refused", reason="images", grading=grading)
-        raise CiRequestRefused(REFUSED)
-    found.append(
-        PipelineStepSpec(
-            name=REPORT_STEP,
-            image=report,
-            settings={
-                "mode": REPORT_MODE,
-                **_settings(steps.access(ctx, row, REPORT_STEP, REPORT_STEP)),
-            },
-            user=row.run_user,
-            always=True,
-        )
-    )
-    slot = slot_of(left, ctx.settings.slot_sizes)
-    if slot is None:
-        log.warning("pipelines.config_refused", reason="slot", grading=grading)
-        raise CiRequestRefused(REFUSED)
-    labels = (
-        PLATFORM_POOL,
-        *((BOXED_SHAPE,) if boxed else ()),
-        f"{SIZE_LABEL}:{slot.name}",
-    )
-    # A step reads the submission from the checkout only through an entrant
-    # input, so a pipeline of compares alone clones nothing.
-    clones = any(plan.files_read(each).entrant for each in left)
-    return run, PipelineSpec(
-        clone_image=ctx.settings.plugin_git_image, steps=tuple(found), labels=labels, clones=clones
-    )
 
 
 async def concluded(ctx: Context, row: Grading) -> None:
@@ -279,7 +82,7 @@ async def queue_save(
         )
     ).all()
     for row in checking:
-        gradings.stop(ctx, row)
+        await gradings.stop(ctx, row)
     if not plan.pipeline("save"):
         return None
     attempts = await ctx.db.scalar(
@@ -305,9 +108,8 @@ async def queue_save(
 
 async def checks(ctx: Context, task: TaskId, made: Sequence[Publication]) -> dict[str, Check]:
     """Where each of the task's publications, `made`, that has not taken
-    over stands, by its id, for its organisers, from its latest save row:
-    the lost check asked of each, and its retry by itself started as any row
-    read; a `system_error` still `checking` while that retry may come; and
+    over stands, by its id, for its organisers, from its latest save row: a
+    `system_error` still `checking` while its retry by itself may come; and
     `unchecked` for one checked first that has no row, its save having failed
     after it was made. A take-over still waiting is finished in the
     background.
@@ -324,13 +126,11 @@ async def checks(ctx: Context, task: TaskId, made: Sequence[Publication]) -> dic
         .scalars()
         .all()
     )
-    gone = await gradings.lost(ctx, rows)
-    await gradings.notice(ctx, rows, gone)
     if any(accepted(row) and row.taken_over_at is None for row in rows):
         _take_over_later(ctx, task)
     found: dict[str, Check] = {each.id: "unchecked" for each in made if each.checked_first}
     for row in rows:
-        check = _check_of(ctx, row, gone)
+        check = _check_of(ctx, row)
         if check is None:
             found.pop(row.publication_id, None)
         else:
@@ -406,8 +206,8 @@ async def checking(ctx: Context, publication: PublicationId) -> bool:
     return latest is not None and _check_of(ctx, latest) == "checking"
 
 
-def _check_of(ctx: Context, row: Grading, lost: Collection[uuid.UUID] = ()) -> Check | None:
-    status = gradings.status_of(ctx, row, lost)
+def _check_of(ctx: Context, row: Grading) -> Check | None:
+    status = GradingStatus(row.status)
     if status in UNFINISHED:
         return "checking"
     if accepted(row):
@@ -467,6 +267,7 @@ async def take_over(ctx: Context, task: TaskId) -> None:
                 cause=RegradeCause.SAVE,
                 by=row.submitted_by,
                 limit=current.definition.submissions.max,
+                scores=current.publication.scores_only,
             )
 
 
@@ -475,67 +276,3 @@ def _take_over_later(ctx: Context, task: TaskId) -> None:
         await take_over(later, task)
 
     ctx.in_background(finish)
-
-
-async def _take_user(ctx: Context, row: Grading) -> None:
-    """Give the row a user no other row not finished holds, the next of a
-    counter kept in Postgres, wrapping round the range, a held one skipped;
-    a row given one by a start that stopped partway keeps it. A user held
-    by a row past what its state may take is freed and taken
-    (`gradings.free_user`), so rows nobody reads again do not use the
-    range up.
-    """
-    if row.run_user is not None:
-        return
-    span = USER_LAST - USER_FIRST + 1
-    for _ in range(USER_TRIES):
-        number = await ctx.db.scalar(text("SELECT nextval('grading_users')"))
-        user = USER_FIRST + int(number) % span
-        if await _given(ctx, row, user):
-            return
-        if await gradings.free_user(ctx, user) and await _given(ctx, row, user):
-            return
-    raise Unavailable(NO_USER)
-
-
-async def _given(ctx: Context, row: Grading, user: int) -> bool:
-    """Whether the row could take `user`, which no other row not finished
-    holds."""
-    try:
-        async with ctx.db.begin_nested():
-            row.run_user = user
-            await ctx.db.flush()
-        return True
-    except IntegrityError:
-        row.run_user = None
-        return False
-
-
-async def _run(ctx: Context, row: Grading) -> PipelineRun:
-    publication = await gradings.publication_of(ctx, row)
-    return PipelineRun(
-        grading=row.id,
-        org=gradings.org_of(row),
-        publication_version=publication.version,
-        submission=SubmissionId(row.submission_id) if row.submission_id else None,
-        submission_version=VersionId(row.submission_version) if row.submission_id else None,
-        compute=PLATFORM_POOL,
-    )
-
-
-def _settings(access: steps.StepAccess) -> dict[str, str]:
-    return {"data_url": access.data_url, "data_token": access.token}
-
-
-def _kind(row: Grading) -> PipelineKind:
-    """The pipeline a row runs, which its check keeps one."""
-    return cast(PipelineKind, row.pipeline)
-
-
-async def _named(ctx: Context, grading: str | None) -> Grading | None:
-    if grading is None:
-        return None
-    try:
-        return await gradings.find(ctx, uuid.UUID(grading))
-    except ValueError:
-        return None

@@ -1,37 +1,24 @@
-"""A settings file's data, or a workflow draft's, as a page reads and sends
-it: plain JSON values.
+"""A contest's settings as a page reads and sends them: plain JSON values.
 
-Each mapping a form edits as a list, leaderboards, their columns and a task's
-groups and values, is a list of named entries, so two entries with one name
-reach the forge and are refused at that name. A number is a JSON number and
-a key is text, so a fold's `weights` keys are given back the type of the
-repeated input values they name. A workflow's inputs and outputs follow the
-values' order, so a renamed one keeps its place and comments.
+Each mapping a form edits as a list, leaderboards and their columns, is a
+list of named entries, so two entries with one name reach the forge and are
+refused at that name. A number is a JSON number and a key is text.
 """
 
 import copy
 import json
 import math
-from collections.abc import Iterator, Mapping, Sequence
-from decimal import Decimal, InvalidOperation
-from typing import Any, Literal
+from collections.abc import Mapping
+from decimal import Decimal
+from typing import Any
 
 from forge.domain.errors import Rejected
 from forge.domain.yaml_models import InvalidDefinition, Path, Problem, already_listed
-from forge.domain.yaml_writer import Ordered, Unwritable, same, write_values
+from forge.domain.yaml_writer import Ordered, Unwritable, write_values
 
-Kind = Literal["contest", "task", "workflow"]
-
-FILES: dict[Kind, str] = {
-    "contest": "contest.yaml",
-    "task": "task.yaml",
-    "workflow": "workflow.yaml",
-}
-
-
+CONTEST_FILE = "contest.yaml"
 MAX_FILE = 256 * 1024
-"""The most a `workflow.yaml` may hold, and the most values written into a
-file may take as JSON."""
+"""The most values written into the file may take as JSON."""
 
 
 class NotValues(Exception):
@@ -41,15 +28,11 @@ class NotValues(Exception):
 # Each keyed part: where it is, what an entry's name is called, and what its
 # value is called when it is not spread into the entry.
 _Part = tuple[Path, str, str | None]
-_PARTS: dict[Kind, tuple[_Part, ...]] = {
-    "contest": ((("leaderboards",), "key", None),),
-    "task": ((("scoring", "groups"), "name", "picks"), (("scoring", "values"), "name", "formula")),
-    "workflow": (),
-}
+_BOARDS: _Part = (("leaderboards",), "key", None)
 _COLUMNS: _Part = (("columns",), "name", "formula")
 
 
-def values_of(kind: Kind, data: object) -> dict[str, Any]:
+def values_of(data: object) -> dict[str, Any]:
     """The file's data as values; `NotValues` when it is not named settings
     or holds a number JSON cannot carry."""
     if data is None:
@@ -57,40 +40,30 @@ def values_of(kind: Kind, data: object) -> dict[str, Any]:
     if not isinstance(data, Mapping):
         raise NotValues("The file does not hold named settings.")
     values: dict[str, Any] = _plain(data)
-    for path, name, value in _PARTS[kind]:
-        _listed(values, path, name, value)
-    if kind == "contest" and isinstance(values.get("leaderboards"), list):
+    _listed(values, *_BOARDS)
+    if isinstance(values.get("leaderboards"), list):
         for board in values["leaderboards"]:
             _listed(board, *_COLUMNS)
     return values
 
 
-def settings_of(kind: Kind, values: Mapping[str, Any]) -> dict[str, Any]:
+def settings_of(values: Mapping[str, Any]) -> dict[str, Any]:
     """The settings `values` give, each list of named entries a mapping
     again; `InvalidDefinition` naming each entry whose name an earlier one
     has, or that has none as text."""
     settings: dict[str, Any] = copy.deepcopy(dict(values))
-    problems: list[Problem] = []
-    for path, name, value in _PARTS[kind]:
-        problems += _keyed(settings, path, name, value)
-    if kind == "contest":
-        boards = settings.get("leaderboards")
-        if isinstance(boards, Mapping):
-            for key in boards:
-                if isinstance(boards[key], Mapping):
-                    found = _keyed(boards[key], *_COLUMNS)
-                    problems += [
-                        Problem(path=("leaderboards", key, *p["path"]), message=p["message"])
-                        for p in found
-                    ]
+    problems = _keyed(settings, *_BOARDS)
+    boards = settings.get("leaderboards")
+    if isinstance(boards, Mapping):
+        for key in boards:
+            if isinstance(boards[key], Mapping):
+                found = _keyed(boards[key], *_COLUMNS)
+                problems += [
+                    Problem(path=("leaderboards", key, *p["path"]), message=p["message"])
+                    for p in found
+                ]
     if problems:
-        raise InvalidDefinition(FILES[kind], problems)
-    if kind == "task":
-        _retype_weights(settings)
-    if kind == "workflow":
-        for key in ("inputs", "outputs"):
-            if isinstance(settings.get(key), Mapping):
-                settings[key] = Ordered(settings[key])
+        raise InvalidDefinition(CONTEST_FILE, problems)
     return settings
 
 
@@ -175,107 +148,28 @@ def _keyed(values: Any, path: Path, name: str, value: str | None) -> list[Proble
     return problems
 
 
-def _retype_weights(settings: dict[str, Any]) -> None:
-    """Each `weights` key a fold names a repeated input's value by, as that
-    value's own type: the number 1 for a number input's 1, not the text."""
-    repeated = _repeated(settings.get("repeat"))
-    scoring = settings.get("scoring")
-    formulas = scoring.get("values") if isinstance(scoring, Mapping) else None
-    if not isinstance(formulas, Mapping):
-        return
-    for node in _nodes(formulas):
-        weights = node.get("weights")
-        if not isinstance(weights, Mapping):
-            continue
-        node["weights"] = {
-            name: (
-                {_typed(key, repeated.get(name, [])): w for key, w in table.items()}
-                if isinstance(table, Mapping)
-                else table
-            )
-            for name, table in weights.items()
-        }
-
-
-def _nodes(value: object) -> Iterator[dict[str, Any]]:
-    if isinstance(value, dict):
-        yield value
-        for item in value.values():
-            yield from _nodes(item)
-    elif isinstance(value, list):
-        for item in value:
-            yield from _nodes(item)
-
-
-def _repeated(axes: object) -> dict[str, list[object]]:
-    found: dict[str, list[object]] = {}
-    if not isinstance(axes, list):
-        return found
-    for axis in axes:
-        if not isinstance(axis, Mapping):
-            continue
-        inputs, rows = axis.get("inputs"), axis.get("tuples")
-        if not isinstance(inputs, list) or not isinstance(rows, list):
-            continue
-        for row in rows:
-            for column, name in enumerate(inputs):
-                if isinstance(row, Mapping):
-                    cell = row.get(name)
-                elif isinstance(row, list):
-                    cell = row[column] if column < len(row) else None
-                else:
-                    cell = row if len(inputs) == 1 else None
-                if isinstance(name, str):
-                    found.setdefault(name, []).append(cell)
-    return found
-
-
-def _typed(key: object, given: Sequence[object]) -> object:
-    if not isinstance(key, str):
-        return key
-    for value in given:
-        if isinstance(value, bool):
-            if key == ("true" if value else "false"):
-                return value
-        elif isinstance(value, int | float) and same(_number(key), value):
-            return value
-    return key
-
-
-def _number(text: str) -> Decimal | None:
-    try:
-        number = Decimal(text)
-    except InvalidOperation:
-        return None
-    return number if number.is_finite() else None
-
-
 UNWRITABLE = (
     "These settings cannot be saved from the form without losing part of the file. "
     "Change them in the stored settings."
 )
-UNWRITABLE_DRAFT = "These changes cannot be saved into workflow.yaml without losing part of it."
 
 
-def written_values(kind: Kind, content: bytes, values: Mapping[str, Any]) -> bytes:
+def written_values(content: bytes, values: Mapping[str, Any]) -> bytes:
     """The file `content` with `values` as its settings; `Rejected` for values
     over `MAX_FILE` as JSON, `InvalidDefinition` when an entry's name repeats,
     or the values cannot be written into it."""
-    _sized(kind, values)
-    settings = settings_of(kind, values)
+    _sized(values)
+    settings = settings_of(values)
     try:
         return write_values(content.decode(), settings).encode()
     except Unwritable, UnicodeDecodeError:
-        message = UNWRITABLE_DRAFT if kind == "workflow" else UNWRITABLE
-        raise InvalidDefinition(FILES[kind], [Problem(path=(), message=message)]) from None
+        raise InvalidDefinition(CONTEST_FILE, [Problem(path=(), message=UNWRITABLE)]) from None
 
 
-def _sized(kind: Kind, values: Mapping[str, Any]) -> None:
+def _sized(values: Mapping[str, Any]) -> None:
     size = 0
     for chunk in json.JSONEncoder(default=str).iterencode(values):
         size += len(chunk.encode())
         if size > MAX_FILE:
             most = MAX_FILE // 1024
-            if kind == "workflow":
-                raise Rejected(f"A workflow can be at most {most} KB. Make it smaller.")
             raise Rejected(f"Settings can be at most {most} KB. Make them smaller.")

@@ -1,16 +1,13 @@
 from collections.abc import Collection, Mapping
-from typing import Any
 
 from forge.domain.content import has_path, path_problem
-from forge.domain.definitions import ENTRANT
-from forge.domain.plan_basics import PLANS_FOLDER
-from forge.domain.port_values import is_reserved, scalar_to_text
+from forge.domain.definitions import ENTRANT, Part
+from forge.domain.port_values import scalar_to_text
 from forge.domain.program_manifest import ProgramManifest, parse_program
-from forge.domain.run_task.records import RUN_ID, Part
 from forge.domain.run_workflow import Program
 from forge.domain.types import Type
 from forge.domain.workflow_definition import RunInput
-from forge.domain.yaml_models import InvalidDefinition, Path, is_number
+from forge.domain.yaml_models import InvalidDefinition, is_number
 
 
 def _entrant_form(given: object) -> object:
@@ -41,13 +38,6 @@ def _value_problem(wanted: RunInput, given: object, paths: Collection[str]) -> s
             if problem is not None:
                 return problem
             assert isinstance(given, str)
-            if is_reserved(given):
-                # What Unicon writes there, such as the runs file's ids
-                # and keys, is never a run's to read or `show`'s to serve.
-                return (
-                    f"Unicon writes the files in {PLANS_FOLDER} itself, so an input cannot be "
-                    f"given from there. Give another {'folder' if folder else 'file'}."
-                )
             if not has_path(paths, given):
                 return (
                     f"The task has no files in {given}. Add them, or give another folder."
@@ -70,16 +60,6 @@ def _read_manifest(
         return None
 
 
-def _cell(index: int, row: int, column: int, name: str, given: object) -> Path:
-    """Where one value of a tuple is written."""
-    at: Path = ("repeat", index, "tuples", row)
-    if isinstance(given, list):
-        return (*at, column)
-    if isinstance(given, dict):
-        return (*at, name)
-    return at
-
-
 def _described(kind: Type) -> str:
     return {
         Type.TEXT: "some text",
@@ -99,35 +79,4 @@ def key_json(key: Mapping[str, object]) -> dict[str, object]:
     return {
         name: {"part": value.number} if isinstance(value, Part) else value
         for name, value in key.items()
-    }
-
-
-def _run_id(value: object) -> str:
-    if not isinstance(value, str) or not RUN_ID.fullmatch(value):
-        raise ValueError(f"{value!r} is no run id")
-    return value
-
-
-def _flag(value: object) -> bool:
-    if not isinstance(value, bool):
-        raise ValueError(f"{value!r} is not true or false")
-    return value
-
-
-def _parts(value: object) -> int | None:
-    if value is None or (isinstance(value, int) and not isinstance(value, bool) and value > 0):
-        return value
-    raise ValueError(f"{value!r} is no number of parts")
-
-
-def _text(value: object) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{value!r} is not text")
-    return value
-
-
-def _key_read(document: Mapping[str, Any]) -> dict[str, object]:
-    return {
-        str(name): Part(int(value["part"])) if isinstance(value, dict) else value
-        for name, value in document.items()
     }

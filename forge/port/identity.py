@@ -5,11 +5,9 @@ itself: a person's when sign-up is closed, and an org's service account.
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, Protocol
+from typing import Protocol
 
 from forge.domain.identity import Credential, User
-
-AccountVisibility = Literal["public", "private"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -83,10 +81,8 @@ class IdentityPort(Protocol):
         password: str,
         *,
         must_change_password: bool,
-        visibility: AccountVisibility = "public",
     ) -> User:
-        """Make an account at the host, as the platform. `private` keeps it out
-        of the host's own listings, for a service account. `Conflict` when the
+        """Make an account at the host, as the platform. `Conflict` when the
         username or the email is taken.
         """
         ...

@@ -8,16 +8,13 @@ from collections.abc import Awaitable, Callable
 
 import pytest
 
-from forge.adapters.ci.fake import token_in
 from forge.adapters.fakes import FakeForge
 from forge.domain.content import ConflictToken
 from forge.domain.errors import Conflict, Forbidden, NotFound, Rejected
-from forge.domain.grading import PipelineRun
-from forge.domain.identity import PLATFORM, AsOrgAccount, AsUser, CiState, OrgAccountRef, Platform
+from forge.domain.identity import PLATFORM, AsUser, OrgAccountRef, Platform
 from forge.domain.ids import (
     ContestId,
     OrgId,
-    SubmissionId,
     TaskId,
     ThreadId,
     VersionId,
@@ -27,7 +24,7 @@ from forge.domain.ids import (
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.threads import ThreadKind
-from forge.domain.workflows import Visibility
+from forge.port.uploads import WorkflowPlace
 
 U8 = EntrantOwner(uuid.UUID(int=8)).segment
 """The workspace segments of the entrants these tests name by number."""
@@ -35,9 +32,6 @@ U8 = EntrantOwner(uuid.UUID(int=8)).segment
 
 def _as(fake: FakeForge, user_id: int) -> AsUser:
     return AsUser(user_id=user_id, credential=fake.mint(user_id))
-
-
-CI_STATE = CiState('{"user_id": 1, "token": "c", "signed_in_at": null}')
 
 
 async def test_a_path_from_org_to_submission_completes(fake: FakeForge) -> None:
@@ -107,46 +101,6 @@ async def test_a_malformed_id_names_nothing(
         await call(fake)
 
 
-async def test_grading_is_done_as_the_org_account_handed_in(fake: FakeForge) -> None:
-    await fake.orgs.create_org(OrgId("acme"), description="Acme")
-    await fake.content.create_dispatch(OrgId("acme"))
-    acme = AsOrgAccount("acme", forge_token="f", ci_state=CI_STATE)
-
-    assert await fake.grading.activate_dispatch(acme, OrgId("acme"))
-    assert not await fake.grading.activate_dispatch(acme, OrgId("acme"))
-    await fake.grading.start_pipeline(acme, _pipeline())
-
-    assert [call.identity for call in fake.calls_to("activate_dispatch")] == [acme, acme]
-    assert [call.identity for call in fake.calls_to("start_pipeline")] == [acme]
-    with pytest.raises(Forbidden):
-        await fake.grading.activate_dispatch(
-            AsOrgAccount("other", forge_token="f", ci_state=CI_STATE), OrgId("acme")
-        )
-
-
-def _pipeline() -> PipelineRun:
-    return PipelineRun(
-        grading=uuid.uuid4(),
-        org=OrgId("acme"),
-        publication_version=VersionId("0" * 40),
-        submission=SubmissionId(f"acme/spring/@{U8}/sum#1"),
-        submission_version=VersionId("1" * 40),
-        compute="pool:platform",
-    )
-
-
-async def test_a_pipeline_on_a_dispatch_place_the_ci_does_not_know_is_not_found(
-    fake: FakeForge,
-) -> None:
-    await fake.orgs.create_org(OrgId("acme"), description="Acme")
-    await fake.content.create_dispatch(OrgId("acme"))
-    acme = AsOrgAccount("acme", forge_token="f", ci_state=CI_STATE)
-
-    with pytest.raises(NotFound):
-        await fake.grading.start_pipeline(acme, _pipeline())
-    assert fake.ci.runs == {}
-
-
 async def test_every_call_is_recorded_with_its_identity(fake: FakeForge) -> None:
     await fake.orgs.create_org(OrgId("acme"), description="Acme")
     await fake.orgs.grant_role(7, Scope("acme"), Role.MANAGER)
@@ -182,9 +136,7 @@ async def test_a_stale_conflict_check_is_refused(fake: FakeForge) -> None:
 
 async def test_a_protected_version_by_anyone_but_the_platform_is_refused(fake: FakeForge) -> None:
     ada = _as(fake, 7)
-    workflow = await fake.workflows.create_workflow(
-        ada, "ada", "classic", {"workflow.yaml": b""}, Visibility.PRIVATE
-    )
+    workflow = await fake.workflows.create_workflow(ada, "ada", "classic", {"workflow.yaml": b""})
     await fake.workflows.create_workflow_version(ada, workflow, "v1")
 
     with pytest.raises(Forbidden):
@@ -204,41 +156,39 @@ async def test_only_the_platform_creates_a_repository(fake: FakeForge) -> None:
     assert (made.owner, made.name) == ("ada", "made.workflow")
 
 
-async def test_a_persons_workflow_is_theirs_to_read_name_a_version_of_and_share(
+async def test_a_persons_workflow_is_public_and_written_as_the_platform_in_their_name(
     fake: FakeForge,
 ) -> None:
     ada, bob = _as(fake, 7), _as(fake, 8)
-    fake.add_user(9, "eve")
-    eve = _as(fake, 9)
 
     workflow = await fake.workflows.create_workflow(
-        ada, "ada", "own", {"workflow.yaml": b"steps: []"}, Visibility.PRIVATE
+        ada, "ada", "own", {"workflow.yaml": b"steps: []"}
     )
+    assert await fake.content.secure(WorkflowPlace(workflow)) == 2
+    assert await fake.content.secure(WorkflowPlace(workflow)) == 0
     await fake.workflows.create_workflow_version(ada, workflow, "v1")
+    await fake.workflows.write_workflow_file(
+        ada, workflow, "README.md", b"hi", expected=None, message="Edit"
+    )
 
-    read = await fake.workflows.read_workflow_file(ada, workflow, "v1", "workflow.yaml")
+    read = await fake.workflows.read_workflow_file(bob, workflow, "v1", "workflow.yaml")
     assert read.content == b"steps: []"
     (owned,) = await fake.workflows.workflows_owned_by(7)
-    assert (owned.id, owned.owner, owned.visibility) == (workflow, "ada", Visibility.PRIVATE)
-    assert fake.state.repo("ada", "own.workflow").history[0].author_id == 7
+    assert (owned.id, owned.owner) == (workflow, "ada")
+    repo = fake.state.repo("ada", "own.workflow")
+    assert [change.author_id for change in repo.history] == [7, 7]
+    assert (repo.platform_only, repo.rewrites_refused, repo.reserved, repo.actions) == (
+        True,
+        True,
+        {""},
+        False,
+    )
+    assert repo.every_branch_platform_only is True
+    await fake.workflows.require_workflow_write(ada, workflow)
     with pytest.raises(Forbidden):
-        await fake.workflows.read_workflow_file(bob, workflow, "v1", "workflow.yaml")
-
-    await fake.workflows.share_workflow(ada, workflow, 8)
-    assert (await fake.workflows.read_workflow_file(bob, workflow, "v1", "workflow.yaml")).content
-    assert (await fake.workflows.workflows_owned_by(7))[0].visibility is Visibility.SHARED
-    for refused in (
-        fake.workflows.share_workflow(bob, workflow, 9),
-        fake.workflows.set_workflow_visibility(eve, workflow, Visibility.PUBLIC),
-        fake.workflows.create_workflow_version(bob, workflow, "v2"),
-    ):
-        with pytest.raises(Forbidden):
-            await refused
-    await fake.workflows.unshare_workflow(ada, workflow, 8)
+        await fake.workflows.require_workflow_write(bob, workflow)
     with pytest.raises(Forbidden):
-        await fake.workflows.read_workflow_file(bob, workflow, "v1", "workflow.yaml")
-    await fake.workflows.set_workflow_visibility(ada, workflow, Visibility.PUBLIC)
-    assert (await fake.workflows.read_workflow_file(eve, workflow, "v1", "workflow.yaml")).content
+        await fake.workflows.create_workflow_version(bob, workflow, "v2")
 
 
 async def test_a_workflows_files_are_listed_and_read_at_one_commit(fake: FakeForge) -> None:
@@ -248,7 +198,6 @@ async def test_a_workflows_files_are_listed_and_read_at_one_commit(fake: FakeFor
         "ada",
         "own",
         {"workflow.yaml": b"steps: []", "diff/diff.py": b"old"},
-        Visibility.PRIVATE,
     )
     repo = fake.state.repo("ada", "own.workflow")
     first = VersionId(repo.head)
@@ -262,58 +211,43 @@ async def test_a_workflows_files_are_listed_and_read_at_one_commit(fake: FakeFor
     assert read.content == b"old"
     with pytest.raises(NotFound):
         await fake.workflows.read_workflow_at(ada, workflow, first, "diff/program.yaml")
-    for refused in (
-        fake.workflows.workflow_files(bob, workflow, first),
-        fake.workflows.read_workflow_at(bob, workflow, first, "workflow.yaml"),
-    ):
-        with pytest.raises(Forbidden):
-            await refused
+    assert (await fake.workflows.read_workflow_at(bob, workflow, first, "workflow.yaml")).content
 
 
 async def test_a_workflow_version_is_the_commit_it_names(fake: FakeForge) -> None:
     ada, bob = _as(fake, 7), _as(fake, 8)
     workflow = await fake.workflows.create_workflow(
-        ada, "ada", "own", {"workflow.yaml": b"steps: []"}, Visibility.PRIVATE
+        ada, "ada", "own", {"workflow.yaml": b"steps: []"}
     )
     await fake.workflows.create_workflow_version(ada, workflow, "v1")
     first = fake.state.repo("ada", "own.workflow").head
     fake.state.commit(fake.state.repo("ada", "own.workflow"), {"a": b"b"}, "edit", 7)
 
-    assert await fake.workflows.workflow_version(ada, workflow, "v1") == first
+    assert await fake.workflows.workflow_version(bob, workflow, "v1") == first
     with pytest.raises(NotFound):
         await fake.workflows.workflow_version(ada, workflow, "v2")
-    with pytest.raises(Forbidden):
-        await fake.workflows.workflow_version(bob, workflow, "v1")
 
 
-async def test_an_org_workflow_reaches_the_org_roles_and_nobody_else(fake: FakeForge) -> None:
+async def test_an_org_workflow_is_written_by_its_managers_and_read_by_anyone(
+    fake: FakeForge,
+) -> None:
     await fake.orgs.create_org(OrgId("acme"), description="Acme")
     fake.add_user(9, "eve")
-    fake.add_user(10, "cat")
     await fake.orgs.grant_role(7, Scope("acme"), Role.MANAGER)
     await fake.orgs.grant_role(8, Scope("acme"), Role.OBSERVER)
-    await fake.orgs.grant_role(10, Scope("acme", "spring"), Role.ADMIN)
-    manager, observer, eve, cat = (_as(fake, user) for user in (7, 8, 9, 10))
+    manager, observer, eve = (_as(fake, user) for user in (7, 8, 9))
 
     workflow = await fake.workflows.create_workflow(
-        manager, "acme", "grading", {"workflow.yaml": b"steps: []"}, Visibility.PRIVATE
+        manager, "acme", "grading", {"workflow.yaml": b"steps: []"}
     )
     await fake.workflows.create_workflow_version(manager, workflow, "v1")
 
-    assert (
-        await fake.workflows.read_workflow_file(observer, workflow, "v1", "workflow.yaml")
-    ).content
-    for outsider in (eve, cat):
+    for reader in (observer, eve):
+        read = await fake.workflows.read_workflow_file(reader, workflow, "v1", "workflow.yaml")
+        assert read.content == b"steps: []"
+    for writer in (observer, eve):
         with pytest.raises(Forbidden):
-            await fake.workflows.read_workflow_file(outsider, workflow, "v1", "workflow.yaml")
-    with pytest.raises(Forbidden):
-        await fake.workflows.share_workflow(observer, workflow, 9)
-    await fake.workflows.share_workflow(manager, workflow, 9)
-    assert (await fake.workflows.read_workflow_file(eve, workflow, "v1", "workflow.yaml")).content
-    with pytest.raises(Forbidden):
-        await fake.workflows.create_workflow(
-            observer, "acme", "other", {"workflow.yaml": b""}, Visibility.PRIVATE
-        )
+            await fake.workflows.create_workflow_version(writer, workflow, "v2")
 
 
 async def test_a_read_without_access_is_refused(fake: FakeForge) -> None:
@@ -351,22 +285,19 @@ async def test_a_contest_manager_reads_a_clarification_and_a_stranger_does_not(
 
 async def test_a_copy_carries_the_mark_and_belongs_to_the_copier(fake: FakeForge) -> None:
     ada, bob = _as(fake, 7), _as(fake, 8)
-    source = await fake.workflows.create_workflow(
-        ada, "ada", "classic", {"workflow.yaml": b"v"}, Visibility.PUBLIC
-    )
+    source = await fake.workflows.create_workflow(ada, "ada", "classic", {"workflow.yaml": b"v"})
     await fake.workflows.create_workflow_version(ada, source, "v1")
 
     copied = await fake.workflows.copy_workflow(bob, source, "v1", "bob", "mine")
 
     owned = await fake.workflows.workflows_owned_by(8)
     assert [workflow.id for workflow in owned] == [copied]
-    assert owned[0].visibility is Visibility.PRIVATE
     assert (await fake.workflows.search_public_workflows("classic"))[0].id == source
 
 
 async def test_deleting_a_user_removes_them_and_what_they_own(fake: FakeForge) -> None:
     ada = _as(fake, 7)
-    await fake.workflows.create_workflow(ada, "ada", "classic", {}, Visibility.PRIVATE)
+    await fake.workflows.create_workflow(ada, "ada", "classic", {})
     await fake.identity.delete_user(7)
 
     with pytest.raises(NotFound):
@@ -394,7 +325,7 @@ async def test_a_deleted_users_questions_still_read_as_nobodys(fake: FakeForge) 
     assert [comment.body for comment in listed.comments] == ["A", "Thanks"]
 
 
-async def test_a_service_account_is_made_placed_and_signed_in_at_the_ci(
+async def test_a_service_account_is_made_placed_and_set_up_at_the_ci(
     fake: FakeForge,
 ) -> None:
     await fake.orgs.create_org(OrgId("acme"), description="Acme")
@@ -419,25 +350,16 @@ async def test_a_service_account_is_made_placed_and_signed_in_at_the_ci(
     assert fake.state.tokens[token] == account.id
     with pytest.raises(Forbidden):
         await fake.identity.mint_token("unicon-ci-acme", "wrong", name="unicon", scopes=["a"])
-    fake.state.passwords[account.id] = "pw-2"
-    with pytest.raises(Forbidden):
-        await fake.grading.set_up_org(
-            OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-1")
-        )
-
-    state = await fake.grading.set_up_org(
-        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-2")
+    await fake.grading.set_up_org(
+        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-1")
     )
-    again = await fake.grading.set_up_org(
-        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-2")
+    await fake.grading.set_up_org(
+        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-1")
     )
-    assert fake.ci.ci_users == {"unicon-ci-acme": 1}
-    assert fake.ci.ci_tokens[token_in(state)] == "unicon-ci-acme"
-    assert token_in(again) != token_in(state)
+    assert fake.ci.checkout_keys == {OrgId("acme"): "unicon-ci-acme"}
 
-    await fake.grading.tear_down_org(OrgId("acme"), state)
-    assert fake.ci.ci_users == {}
-    assert fake.ci.ci_tokens == {}
+    await fake.grading.tear_down_org(OrgId("acme"))
+    assert fake.ci.checkout_keys == {}
 
 
 async def test_anyones_roles_are_read_as_the_platform(fake: FakeForge) -> None:
@@ -507,7 +429,10 @@ async def test_a_contest_role_reaches_a_task_only_once_it_is_secured(fake: FakeF
     repo = fake.state.repos[("acme", "spring.sum.task")]
     assert repo.teams == {Scope("acme", "spring"), Scope("acme", "spring", "sum")}
     assert (repo.rewrites_refused, repo.platform_only) == (True, True)
-    assert repo.reserved == {"published/"}
+    assert (repo.every_branch_platform_only, repo.actions) == (True, True)
+    assert repo.reserved == {""}
+    contest_repo = fake.state.repos[("acme", "spring.contest")]
+    assert (contest_repo.every_branch_platform_only, contest_repo.actions) == (False, False)
     assert fake.state.repos[("acme", "spring.contest")].reserved == set()
     repo.teams.discard(Scope("acme", "spring"))
     assert await fake.content.secure(task) == 3

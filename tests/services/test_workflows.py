@@ -1,8 +1,7 @@
 """Making a workflow is open to anyone signed in, under their own name or
 under an org where they hold the manager role or above. The platform makes
-the place and the person writes its first commit, a `workflow.yaml` in the
-current format, empty under a comment naming it
-`<owner>/<name>`; the workflow is private. An observer of the
+the place and the person writes its first commit, a `main.yml` built from
+an empty request; the workflow is public. An observer of the
 org, a person with no role there, a role held only at one of its contests,
 an org that is not there and another person's name are all refused the same
 way, before the forge is asked; a name that breaks the rules is refused, a
@@ -15,16 +14,17 @@ from dataclasses import replace
 
 import pytest
 
+from forge.domain.ci_files.main_file import MAIN_FILE
 from forge.domain.errors import Conflict, Forbidden, InvalidName, Unavailable
 from forge.domain.identity import AsUser
 from forge.domain.ids import ContestId, WorkflowId
 from forge.domain.roles import Role, Scope
-from forge.domain.workflow_definition import WORKFLOW_FILE
+from forge.domain.workflow_definition import VALUES_FILE
 from forge.domain.yaml_models import InvalidDefinition
 from forge.runtime.setup import Setup
 from forge.services import workflows
 from forge.services.workflows import NewWorkflow
-from forge.testing import logged
+from forge.testing import logged, request_of
 from tests.services.conftest import Acme, signed_in
 
 
@@ -35,11 +35,9 @@ async def test_a_person_makes_a_workflow_under_their_own_name(setup: Setup, acme
 
     assert made == NewWorkflow(WorkflowId("bob/tuned"), "bob", "tuned")
     repo = acme.fake.state.repos[("bob", "tuned.workflow")]
-    assert repo.private is True
-    assert repo.readers == set()
+    assert repo.private is False
     assert [change.author_id for change in repo.history] == [8]
-    assert repo.files["workflow.yaml"].startswith(b"# bob/tuned, a workflow.")
-    assert repo.files["workflow.yaml"].endswith(b"steps: []\n")
+    assert request_of(repo.files)["steps"] == []
     (call,) = acme.fake.calls_to("create_workflow")
     assert isinstance(call.identity, AsUser)
     assert call.identity.user_id == 8
@@ -52,11 +50,11 @@ async def test_a_new_workflow_is_an_empty_draft_that_cannot_be_versioned(
     await workflows.create(setup, bob, "bob", "tuned")
     page = await workflows.view(setup, bob, "bob", "tuned")
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
-    assert page.summary.versions == ()
-    assert acme.fake.state.repos[("bob", "tuned.workflow")].files == {
-        WORKFLOW_FILE: draft.text.encode()
-    }
-    checked = await workflows.check(setup, bob, draft.text)
+    assert page.versions == ()
+    files = acme.fake.state.repos[("bob", "tuned.workflow")].files
+    assert set(files) == {MAIN_FILE, VALUES_FILE}
+    assert request_of(files) == draft.request
+    checked = await workflows.check(setup, bob, draft.request)
     assert list(checked) == [
         {
             "path": ("steps",),
@@ -114,9 +112,9 @@ async def test_a_manager_or_admin_of_the_org_makes_one_in_the_org(
 
     assert made == NewWorkflow(WorkflowId("acme/tuned"), "acme", "tuned")
     repo = acme.fake.state.repos[("acme", "tuned.workflow")]
-    assert repo.private is True
+    assert repo.private is False
     assert [change.author_id for change in repo.history] == [8]
-    assert repo.files["workflow.yaml"].startswith(b"# acme/tuned, a workflow.")
+    assert MAIN_FILE in repo.files
 
 
 async def test_the_orgs_first_admin_makes_one_in_the_org(setup: Setup, acme: Acme) -> None:

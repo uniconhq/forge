@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from sqlalchemy import select, text, update
 
 from forge.db.tables import EnvironmentPreparation, Grading
+from forge.domain.ci_files.task_file import GRADE_PATH, LOCK_FILE, SAVE_PATH
 from forge.domain.content import ConflictToken
 from forge.domain.environment import PLATFORMS, Environment, EnvironmentLock
 from forge.domain.errors import ConfirmationRequired, Rejected, TooLarge
@@ -20,9 +21,9 @@ from forge.domain.yaml_models import problems_of
 from forge.port.content import ContentPlace
 from forge.port.packages import PreparedEnvironment
 from forge.runtime.setup import Setup
-from forge.services.task_save import preparing
+from forge.services.task_save import environments, preparing
 from forge.services.task_save.records import Draft, Preparing, Published
-from forge.testing import FakeClock
+from forge.testing import FakeClock, head_request
 from tests.services.conftest import RUNNING, Acme
 from tests.services.test_run_task_saves import _published, _save
 
@@ -56,16 +57,19 @@ def test_names_extras_and_pep508_specifiers_are_kept() -> None:
     ]
 
 
+async def _lock(setup: Setup, task: TaskId, at: VersionId) -> EnvironmentLock | None:
+    """The lock inside the task's `grade.yml` at `at`."""
+    async with setup.unit_of_work() as ctx:
+        return await environments.at(ctx, task, at)
+
+
 async def _change(setup: Setup, acme: Acme, task: TaskId, package: str = "numpy") -> Preparing:
-    file = await acme.fake.content.read_file(PLATFORM, task, "task.yaml")
+    request = await head_request(setup, task)
     result = await _save(
         setup,
         acme,
         task,
-        {
-            "task.yaml": file.content
-            + f"\nenvironment:\n  python:\n    packages: [{package}]\n".encode()
-        },
+        {"task.yaml": request + f"environment:\n  python:\n    packages: [{package}]\n".encode()},
         confirm=True,
         wait_for_preparation=False,
     )
@@ -105,10 +109,13 @@ async def test_save_answers_before_resolution_then_publishes_its_dual_platform_l
     assert done.id == made.preparation and done.status == "ready", done.reason
     publications = await acme.fake.workspaces.list_publications(sum_task)
     assert len(publications) == 2
-    lock = await acme.fake.content.read_file(
-        PLATFORM, sum_task, "environment.lock", at=publications[-1].version
-    )
-    parsed = EnvironmentLock.model_validate_json(lock.content)
+    # The lock is written, and passed to the calls, in the one change that is published.
+    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
+    (prepared,) = [each for each in repo.history if each.version == publications[-1].version]
+    assert prepared.message == "Prepare task plan"
+    assert repo.touched[prepared.version] == {LOCK_FILE, GRADE_PATH, SAVE_PATH}
+    parsed = await _lock(setup, sum_task, publications[-1].version)
+    assert parsed is not None
     assert set(parsed.platforms) == set(PLATFORMS)
     assert all(
         language["python"].asked == {"packages": ["numpy"]}
@@ -117,6 +124,24 @@ async def test_save_answers_before_resolution_then_publishes_its_dual_platform_l
     same = await _save(setup, acme, sum_task, {}, confirm=True)
     assert isinstance(same, Published)
     assert len(acme.fake.packages.calls) == calls_before + 1
+
+
+async def test_a_draft_with_errors_keeps_the_lock_its_head_was_prepared_with(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task, "islands")
+    await _change(setup, acme, sum_task)
+    await setup.settle()
+    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
+    locked = await _lock(setup, sum_task, repo.history[-1].version)
+    assert locked is not None
+
+    request = await head_request(setup, sum_task)
+    broken = request.replace(b"inputs:\n", b"inputs:\n  nonsense: 1\n", 1)
+    draft = await _save(setup, acme, sum_task, {"task.yaml": broken})
+
+    assert isinstance(draft, Draft)
+    assert await _lock(setup, sum_task, repo.history[-1].version) == locked
 
 
 async def test_first_packages_warn_about_the_python_steps_before_preparing(
@@ -128,11 +153,14 @@ async def test_first_packages_warn_about_the_python_steps_before_preparing(
     await _published(
         setup, acme, sum_task, "islands", contest=RUNNING.format(visibility="everyone")
     )
-    file = await acme.fake.content.read_file(PLATFORM, sum_task, "task.yaml")
-    content = file.content + b"\nenvironment:\n  python:\n    packages: [numpy]\n"
+    content = (
+        await head_request(setup, sum_task) + b"environment:\n  python:\n    packages: [numpy]\n"
+    )
 
-    async def five(ctx: Context, task: TaskId, *, limit: int | None = None) -> int:
-        return 5
+    async def five(
+        ctx: Context, task: TaskId, *, limit: int | None = None, scores: bool = False
+    ) -> tuple[int, int]:
+        return 5, 0
 
     monkeypatch.setattr(gradings, "to_regrade", five)
     with pytest.raises(ConfirmationRequired) as asked:
@@ -223,7 +251,8 @@ async def test_a_later_save_replaces_work_before_it_can_write_or_publish(
     setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _published(setup, acme, sum_task, "islands")
-    previous_lock = await acme.fake.content.read_file(PLATFORM, sum_task, "environment.lock")
+    repo = acme.fake.state.repos[("acme", "spring.sum.task")]
+    before = len(repo.history)
     entered, release = asyncio.Event(), asyncio.Event()
     resolver = acme.fake.packages.prepare
 
@@ -256,9 +285,7 @@ async def test_a_later_save_replaces_work_before_it_can_write_or_publish(
     assert acme.fake.uploads.held.get("unicon/packages", {}) == held
     head = await acme.fake.content.list_files(PLATFORM, sum_task)
     assert head.version == second.version
-    assert (
-        await acme.fake.content.read_file(PLATFORM, sum_task, "environment.lock")
-    ).content == previous_lock.content
+    assert "Prepare task plan" not in [each.message for each in repo.history[before:]]
 
 
 async def test_a_publication_going_live_during_preparation_is_not_published_over(
@@ -302,9 +329,8 @@ async def test_a_publication_going_live_during_preparation_is_not_published_over
     assert (await acme.fake.workspaces.list_publications(sum_task))[-1].id == waiting.publication
 
 
-@pytest.mark.parametrize("during", ["Prepare packages", "Prepare task plan"])
 async def test_an_edit_landing_during_the_lock_write_is_not_published(
-    setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch, during: str
+    setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     previous = await _published(setup, acme, sum_task, "islands")
     original = acme.fake.content.save_files
@@ -318,7 +344,7 @@ async def test_an_edit_landing_during_the_lock_write_is_not_published(
         message: str,
         author: int | None = None,
     ) -> VersionId:
-        if message == during:
+        if message == "Prepare task plan":
             head = await acme.fake.content.list_files(PLATFORM, place)
             await original(
                 PLATFORM,
@@ -479,10 +505,3 @@ def test_only_supported_languages_and_registry_keys_are_accepted(
 ) -> None:
     with pytest.raises(ValidationError):
         Environment.model_validate(asked)
-
-
-async def test_a_hand_edited_lock_is_refused(setup: Setup, acme: Acme, sum_task: TaskId) -> None:
-    from forge.domain.errors import ReservedPath
-
-    with pytest.raises(ReservedPath):
-        await _save(setup, acme, sum_task, {"environment.lock": b"{}"})

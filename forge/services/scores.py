@@ -1,6 +1,6 @@
 """Which attempt of a submission counts, the one rule for its row, the
 leaderboards and `submissions.max` (`counted`); and a task's values, worked
-out on every read from its row (`run_scored`).
+out on every read from its row and its score rows (`run_scored`).
 
 One rule says which of a submission's attempts counts, on a leaderboard, to its
 row and against `submissions.max`: the latest that finished with a result,
@@ -13,15 +13,19 @@ it then counts on no leaderboard.
 """
 
 import uuid
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
 from typing import Any
 
+from sqlalchemy import select
+
 from forge.db.tables import Grading
+from forge.db.tables.gradings import SCORE
 from forge.domain.definitions import ContestDefinition, Scoring
 from forge.domain.grading import GradingStatus
+from forge.domain.publication_record import Publication
 from forge.domain.release import Extension, due_of
 from forge.domain.run_plan import RunPlan
 from forge.domain.run_results import (
@@ -71,7 +75,7 @@ def counted(rows: Sequence[Grading]) -> Grading:
     return gradings.latest_with_result(rows) or max(rows, key=lambda row: row.attempt)
 
 
-def usable(ctx: Context, rows: Sequence[Grading], lost: Collection[uuid.UUID]) -> Usable:
+def usable(rows: Sequence[Grading]) -> Usable:
     """Which of one submission's attempts a leaderboard reads, and where the
     submission stands by it: the latest attempt that finished with a
     result, a candidate; with none, still grading while the latest attempt
@@ -81,7 +85,7 @@ def usable(ctx: Context, rows: Sequence[Grading], lost: Collection[uuid.UUID]) -
     row = counted(rows)
     if gradings.has_result(row):
         return Usable(State.CANDIDATE, row)
-    if gradings.status_of(ctx, row, lost) in (GradingStatus.CANCELLED, GradingStatus.OVER_LIMIT):
+    if row.status in (GradingStatus.CANCELLED, GradingStatus.OVER_LIMIT):
         return Usable(State.VOID, None)
     return Usable(State.GRADING, None)
 
@@ -104,12 +108,31 @@ class RunScored:
     hidden: frozenset[str] = frozenset()
 
 
+async def score_rows(ctx: Context, rows: Iterable[Grading]) -> dict[uuid.UUID, list[Grading]]:
+    """Each of `rows`' own score rows, by the grading they score."""
+    ids = sorted({row.id for row in rows})
+    found: dict[uuid.UUID, list[Grading]] = {}
+    if not ids:
+        return found
+    for each in await ctx.db.scalars(
+        select(Grading).where(
+            Grading.pipeline == SCORE,
+            Grading.scored_id.in_(ids),
+            Grading.scored_check.is_(None),
+        )
+    ):
+        assert each.scored_id is not None
+        found.setdefault(each.scored_id, []).append(each)
+    return found
+
+
 async def run_scored(
     ctx: Context,
     current: PublishedTask,
     settings: ContestDefinition,
     extension: Extension,
     row: Grading,
+    scored: Sequence[Grading],
     marks: Mapping[str, Fraction] | None = None,
 ) -> RunScored:
     """The values of a task's submission (SIMPLER-CORE.md 9.2): the live
@@ -117,25 +140,35 @@ async def run_scored(
     result, matched by run id, with the facts of the row's due, its
     extension included, and the contest's start; and the same from the
     row's shown runs alone, which is all an entrant reads until the reveal
-    (`run_showing`). A run the row does not hold, or a value's program it
-    does not give, waits only when the row's own plan holds it and the row
-    failed. Any other, such as one a later save added, never ran
-    (`run_results`). The marks entered for the submission's `entered` values
-    are read with them (`entries`), unless the caller read them already, as
-    `marks`. Every value is worked out, one reading a mark among them: an
-    entrant's page gives no marks while what the leaderboards' cells counted
-    holds them back (`submissions`). A program waits while its row failed,
-    and for staff once its row ended with a fault and no number for it;
-    `compiled` waits while its row, whose plan holds its compile, failed.
-    Worked out on every read, never stored (stage 5 section 6, item 1).
+    (`run_showing`). A run the row does not hold waits only when the row's
+    own plan holds it and the row failed. Any other, such as one a later
+    save added, never ran (`run_results`). The programs' numbers are those
+    of the latest of `scored`, the row's score rows read, that ended: a
+    program the publication of the latest of them runs waits while that
+    one gives no number for it, and every one waits while the row failed.
+    The marks entered for the submission's `entered` values are read with
+    them (`entries`), unless the caller read them already, as `marks`.
+    Every value is worked out, one reading a mark among them: an entrant's
+    page gives no marks while what the leaderboards' cells counted holds
+    them back (`submissions`). `compiled` waits while its row, whose plan
+    holds its compile, failed. Worked out on every read, never stored
+    (stage 5 section 6, item 1).
     """
     scoring = current.definition.scoring
     held = await entrant_view.runs_held(ctx, current)
     failed = row.status != GradingStatus.DONE
-    planned, programs, compiles = await _planned(ctx, current, row, held)
+    latest = max(scored, key=lambda each: each.attempt, default=None)
+    ended = max(
+        (each for each in scored if each.status in FINISHED_WITH_RESULT),
+        key=lambda each: each.attempt,
+        default=None,
+    )
+    numbers = ended.result if ended is not None else None
+    scoring_at = latest.publication_id if latest is not None else row.publication_id
+    planned, programs, compiles = await _planned(ctx, current, row, held, scoring_at)
     shown = frozenset(run for run, early in planned.items() if early)
     hidden = frozenset(run for run, early in planned.items() if not early)
-    programs_waiting = programs if failed else unreported(row.result, programs)
+    programs_waiting = programs if failed else unreported(numbers, programs)
     entry = settings.entry(current.name)
     due = due_of(settings, entry, extension) if entry is not None else None
     if marks is None:
@@ -155,7 +188,8 @@ async def run_scored(
         outcomes = worked_out(scoring, held.runs, grading, facts, held.columns, marks)
         return Worked(grading, outcomes, facts)
 
-    whole = work(row.result, planned)
+    given = _with_values(row.result, numbers)
+    whole = work(given, planned)
     if not hidden:
         # Every run is shown, so the shown runs alone work out the same.
         return RunScored(held, whole, lambda: whole, held.self_reported)
@@ -163,7 +197,7 @@ async def run_scored(
 
     def alone() -> Worked:
         if not kept:
-            kept.append(work(_only(row.result, shown), shown))
+            kept.append(work(_only(given, shown), shown))
         return kept[0]
 
     return RunScored(held, whole, alone, held.self_reported, hidden)
@@ -195,6 +229,16 @@ def sample_scored(
     return RunScored(held, whole, lambda: alone, held.self_reported, hidden)
 
 
+def _with_values(
+    result: Mapping[str, Any] | None, score: Mapping[str, Any] | None
+) -> Mapping[str, Any] | None:
+    """A grading's `result` read with its score row's numbers, none while
+    no score row ended."""
+    if result is None:
+        return None
+    return {**result, "values": (score or {}).get("values") or {}}
+
+
 def _only(result: Mapping[str, Any] | None, runs: Collection[str]) -> Mapping[str, Any] | None:
     """`result` with only the runs `runs` names: what the steps done once
     gave and the values' programs' numbers are kept (#648)."""
@@ -204,25 +248,41 @@ def _only(result: Mapping[str, Any] | None, runs: Collection[str]) -> Mapping[st
 
 
 async def _planned(
-    ctx: Context, current: PublishedTask, row: Grading, held: RunsHeld
+    ctx: Context, current: PublishedTask, row: Grading, held: RunsHeld, scoring: str
 ) -> tuple[dict[str, bool], frozenset[str], frozenset[str]]:
     """Each run of the publication `row` grades against, by id, with whether
     its plan shows it during the contest in the split `row` was made with,
-    each value whose program it runs, and each step it runs that
-    `compiled` reads; the live publication's runs when that one is gone,
-    and no program or step."""
-    found = next((each for each in current.publications if each.id == row.publication_id), None)
+    each value whose program the publication `scoring` runs, and each step
+    `row` runs that `compiled` reads; the live publication's runs when that
+    one is gone, and no program or step."""
+    found = _publication(current, row.publication_id)
     if found is None:
         log.warning("scores.publication_gone", task=current.id, publication=row.publication_id)
         return {run.id: run.early for run in held.runs}, frozenset(), frozenset()
     plan = (await entrant_view.plan_at(ctx, current.id, found.version)).for_split(
         row.released_split
     )
-    steps = plan.pipeline("grading")
-    programs = frozenset(
-        value.name
-        for each in steps
-        if (value := plan.steps[each.step].value) is not None and value.report is not None
+    scored_at = _publication(current, scoring)
+    if scored_at is None:
+        programs: frozenset[str] = frozenset()
+    elif scored_at.id == found.id:
+        programs = _programs(plan)
+    else:
+        programs = _programs(await entrant_view.plan_at(ctx, current.id, scored_at.version))
+    compiles = frozenset(
+        each.step for each in plan.pipeline("grading") if each.step in held.compiling
     )
-    compiles = frozenset(each.step for each in steps if each.step in held.compiling)
     return {run.id: run.early for run in plan.runs}, programs, compiles
+
+
+def _programs(plan: RunPlan) -> frozenset[str]:
+    """Each value whose program the plan's score run runs."""
+    return frozenset(
+        value.name
+        for each in plan.pipeline("score")
+        if (value := plan.steps[each.step].value) is not None
+    )
+
+
+def _publication(current: PublishedTask, publication: str) -> Publication | None:
+    return next((each for each in current.publications if each.id == publication), None)

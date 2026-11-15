@@ -5,7 +5,6 @@ record of every call and the outage switch are the world's it shares with
 the other fakes (`adapters.fake_world`).
 """
 
-import hashlib
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -15,7 +14,7 @@ from typing import Any
 from forge.adapters.fake_world import Call, FakeWorld
 from forge.adapters.ids import PROTECTED_PREFIXES
 from forge.domain.clock import Clock
-from forge.domain.content import Change, ConflictToken, Files
+from forge.domain.content import Change, ConflictToken, Files, blob_id
 from forge.domain.errors import Conflict, Forbidden, NotFound
 from forge.domain.identity import AsUser, Credential, Identity, Platform, User
 from forge.domain.ids import ThreadId, VersionId
@@ -32,9 +31,12 @@ class Repo:
     every place in the org, a contest's or a task's only the places they are
     attached to. `snapshots` holds every file at every version, and
     `touched` the paths each version wrote or removed. `reserved` is the
-    protected versions' prefixes only the platform may create here,
-    `rewrites_refused` whether its history is kept from being rewritten, and
-    `platform_only` whether the platform alone writes its files (#443).
+    protected versions' prefixes only the platform may create here, the
+    empty one for all of them, `rewrites_refused` whether its history is kept
+    from being rewritten, `platform_only` whether the platform alone writes
+    its files (#443), `every_branch_platform_only` whether that holds for
+    every branch and not only the default one, and `actions` whether the CI
+    runs there, off for a new repository as deploy's forge has it.
     """
 
     owner: str
@@ -59,6 +61,8 @@ class Repo:
     reserved: set[str] = field(default_factory=set)
     rewrites_refused: bool = False
     platform_only: bool = False
+    every_branch_platform_only: bool = False
+    actions: bool = False
 
     @property
     def head(self) -> str:
@@ -273,7 +277,8 @@ class State:
     def require_write(self, as_: Identity, repo: Repo, *, code: bool = True) -> None:
         """Refuse a write the user may not make: to the repository's files
         (`code`), which a place the platform alone writes refuses to anyone
-        but the platform, or to its threads, which it does not.
+        but the platform, or to its threads or to what the platform writes
+        for them, which it does not.
         """
         user_id = self.author(as_)
         if user_id is None:
@@ -333,5 +338,5 @@ class State:
 
 
 def token_of(content: bytes) -> ConflictToken:
-    """The token a file is read with: the same for the same content."""
-    return ConflictToken(hashlib.sha1(content).hexdigest())
+    """The token a file is read with: its git blob id, as Forgejo's."""
+    return blob_id(content)

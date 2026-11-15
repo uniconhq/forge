@@ -3,14 +3,17 @@ import uuid
 from sqlalchemy import select
 
 from forge.db.tables import Grading
-from forge.db.tables.gradings import SAVE
+from forge.db.tables.gradings import GRADING, SAVE, SCORE
 from forge.domain.errors import NotFound
 from forge.domain.grading import GradingStatus
 from forge.domain.ids import OrgId, TaskId, WorkspaceId
 from forge.domain.live import Nudge, NudgeKind
 from forge.domain.publication_record import Publication
 from forge.domain.roles import task_scope
+from forge.domain.run_plan import PipelineKind
 from forge.runtime.context import Context
+
+KINDS: dict[str, PipelineKind] = {GRADING: "grading", SAVE: "save", SCORE: "score"}
 
 
 async def find(ctx: Context, grading: uuid.UUID, *, lock: bool = False) -> Grading | None:
@@ -35,6 +38,11 @@ async def publication_of(ctx: Context, row: Grading) -> Publication:
 
 def org_of(row: Grading) -> OrgId:
     return OrgId(task_scope(TaskId(row.task_id)).org)
+
+
+def kind_of(row: Grading) -> PipelineKind:
+    """The plan's pipeline the row runs."""
+    return KINDS[row.pipeline]
 
 
 def finish(ctx: Context, row: Grading, status: GradingStatus, *, error: str | None = None) -> None:
@@ -63,8 +71,11 @@ def changed(ctx: Context, row: Grading) -> None:
     calls this, which is what moves a contestant's submissions while they
     watch; a grading is the platform's own and no push from the forge will
     ever name one. Every move of a save row goes to the organisers alone,
-    since it grades no entrant's submission.
+    since it grades no entrant's submission; a score row's to no one, since
+    the grading it scores is nudged once it ends (`scored_ended`).
     """
+    if row.pipeline == SCORE:
+        return
     owner = (
         None
         if row.pipeline == SAVE
@@ -78,6 +89,25 @@ def changed(ctx: Context, row: Grading) -> None:
             scope=task_scope(TaskId(row.task_id)),
         )
     )
+
+
+async def scored_ended(ctx: Context, row: Grading) -> None:
+    """Nudge whoever may hear of the grading an ended score row of its own
+    scores, since its values moved."""
+    if row.scored_id is None or row.scored_check is not None:
+        return
+    scored = await find(ctx, row.scored_id)
+    assert scored is not None
+    changed(ctx, scored)
+
+
+async def scored_cancelled(ctx: Context, row: Grading) -> bool:
+    """Whether `row` is a score row whose scored row was cancelled, so it
+    is neither started nor retried."""
+    if row.scored_id is None:
+        return False
+    status = await ctx.db.scalar(select(Grading.status).where(Grading.id == row.scored_id))
+    return status == GradingStatus.CANCELLED
 
 
 def staff_cancelled(row: Grading) -> bool:

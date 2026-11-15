@@ -22,7 +22,8 @@ closes when its block ends.
 """
 
 import asyncio
-from collections.abc import AsyncIterable, Mapping
+from collections.abc import AsyncGenerator, AsyncIterable, Mapping
+from contextlib import aclosing
 from typing import Any, Protocol
 from urllib.parse import quote
 
@@ -139,25 +140,13 @@ class Http[C]:
         `max_size` bytes: `Rejected` past that, before the rest is read, so a
         big file never sits in memory whole. Not retried.
         """
-        headers = {"Authorization": await self._auth.header(as_)}
-        try:
-            async with self._client.stream("GET", path, params=params, headers=headers) as response:
-                if response.status_code >= SERVER_ERROR:
-                    raise Unavailable(f"{path} answered {response.status_code}")
-                if not response.is_success:
-                    await response.aread()
-                    raise refusal(response)
-                declared = response.headers.get("content-length")
-                if declared is not None and declared.isdigit() and int(declared) > max_size:
+        body = bytearray()
+        async with aclosing(self.stream(as_, path, params=params)) as chunks:
+            async for chunk in chunks:
+                body.extend(chunk)
+                if len(body) > max_size:
                     raise Rejected(f"{path} is larger than {max_size} bytes")
-                body = bytearray()
-                async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) > max_size:
-                        raise Rejected(f"{path} is larger than {max_size} bytes")
-                return bytes(body)
-        except httpx.HTTPError as exc:
-            raise Unavailable(f"no answer from {path}: {type(exc).__name__}") from exc
+        return bytes(body)
 
     async def read_prefix(self, as_: C, path: str, *, params: Params | None, size: int) -> bytes:
         """The first `size` bytes of a GET's body as `as_`, or the whole body
@@ -166,20 +155,36 @@ class Http[C]:
         and closes the connection, and a large file is never refused. Not
         retried.
         """
-        headers = {"Authorization": await self._auth.header(as_), "Range": f"bytes=0-{size - 1}"}
+        body = bytearray()
+        ranged = {"Range": f"bytes=0-{size - 1}"}
+        async with aclosing(self.stream(as_, path, params=params, headers=ranged)) as chunks:
+            async for chunk in chunks:
+                body.extend(chunk)
+                if len(body) >= size:
+                    break
+        return bytes(body[:size])
+
+    async def stream(
+        self,
+        as_: C,
+        path: str,
+        *,
+        params: Params | None = None,
+        headers: Mapping[str, str] | None = None,
+    ) -> AsyncGenerator[bytes]:
+        """A GET's body as `as_`, in chunks, read only as far as the caller
+        reads; its connection is free again once the caller closes it. Not
+        retried."""
+        sent = {**(headers or {}), "Authorization": await self._auth.header(as_)}
         try:
-            async with self._client.stream("GET", path, params=params, headers=headers) as response:
+            async with self._client.stream("GET", path, params=params, headers=sent) as response:
                 if response.status_code >= SERVER_ERROR:
                     raise Unavailable(f"{path} answered {response.status_code}")
                 if not response.is_success:
                     await response.aread()
                     raise refusal(response)
-                body = bytearray()
                 async for chunk in response.aiter_bytes():
-                    body.extend(chunk)
-                    if len(body) >= size:
-                        break
-                return bytes(body[:size])
+                    yield chunk
         except httpx.HTTPError as exc:
             raise Unavailable(f"no answer from {path}: {type(exc).__name__}") from exc
 

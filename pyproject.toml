@@ -120,9 +120,9 @@ modules = [
 name = "the shared adapter modules import no group, so only build and the fakes join them"
 type = "forbidden"
 source_modules = [
-    "forge.adapters.browser",
     "forge.adapters.cached",
     "forge.adapters.fake_world",
+    "forge.adapters.forgejo_http",
     "forge.adapters.http",
     "forge.adapters.ids",
 ]
@@ -174,5 +174,5 @@ ignore_imports = [
   "forge.services.entries -> forge.services.leaderboards",
   "forge.services.invites -> forge.services.entrants",
   "forge.services.pipelines -> forge.services.gradings",
-  "forge.services.pipelines -> forge.services.steps",
+  "forge.services.run_read -> forge.services.gradings",
 ]

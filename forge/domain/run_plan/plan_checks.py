@@ -4,9 +4,8 @@ from forge.domain.checks import check_paths
 from forge.domain.grading import Slot
 from forge.domain.run_plan.models import FilesNamed, PipelineStep
 from forge.domain.run_plan.plan_helpers import _references_in
-from forge.domain.run_plan.records import _READS, BOXED, CLASS_WORDS, StepClass
+from forge.domain.run_plan.records import _READS, CLASS_WORDS, StepClass
 from forge.domain.run_task import RunTask
-from forge.domain.run_workflow import RunWorkflowCheck
 from forge.domain.types import FILES
 from forge.domain.workflow_definition import RunWorkflow
 from forge.domain.yaml_models import Problem
@@ -67,24 +66,6 @@ def order_problems(
                     )
                 )
     return problems
-
-
-def cache_problems(checked: RunWorkflowCheck) -> list[Problem]:
-    """A problem for each step whose primitive reads the task's files
-    through the machine's cache but makes no isolate boxes: the cache is
-    root's, and only `exec` runs as root, every other step as
-    the grading's own user, which cannot read it.
-    """
-    return [
-        Problem(
-            path=("workflow",),
-            message=f"The step {step.id} uses {step.use}, which reads the task's files "
-            "through the machine's cache, but only primitives that run programs in boxes "
-            "may, such as unicon/exec.",
-        )
-        for step in checked.steps.values()
-        if step.declaration.cache and step.use.partition("@")[0] not in BOXED
-    ]
 
 
 def slot_of(steps: Sequence[PipelineStep], slots: Iterable[Slot]) -> Slot | None:

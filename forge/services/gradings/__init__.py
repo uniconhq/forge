@@ -1,15 +1,22 @@
 """The rows of a submission's attempts, and the organiser's controls over them.
 
-`starting` makes a row and starts its run, `watchdog` retries a lost or
-failed one, `controls` cancels, retries and rejudges, `listing` and `room`
-read them, and `regrading` makes the attempts a save asks for. A retry and
+`starting` makes a row and starts its run, `sweep` reads its run and
+ends it, `watchdog` retries a failed one, `controls` cancels, retries
+and rejudges, `listing` and `room` read them, and `regrading` makes the
+attempts a save asks for. A retry and
 a rejudge are new rows; nothing about one row is written into another.
 `row_state` says which attempt counts. See SIMPLER-CORE.md.
 """
 
-from forge.services.gradings.attempt_history import _next_attempt, last_goods, latest_of, record
-from forge.services.gradings.controls import cancel, free_user, rejudge, retry
-from forge.services.gradings.following import behind, stop
+from forge.services.gradings.attempt_history import (
+    _next_attempt,
+    last_goods,
+    latest_of,
+    queue_score,
+    record,
+)
+from forge.services.gradings.controls import cancel, rejudge, retry
+from forge.services.gradings.following import behind, stop, stop_scores
 from forge.services.gradings.listing import (
     _is_latest,
     _settings,
@@ -27,23 +34,27 @@ from forge.services.gradings.lookups import (
     changed,
     find,
     finish,
+    kind_of,
     org_of,
     publication_of,
+    scored_cancelled,
+    scored_ended,
     staff_cancelled,
 )
 from forge.services.gradings.records import (
     ACCOUNT_NOT_READY,
-    CI_CONFIG_PATH,
-    DISPATCH_UNKNOWN,
     LIST_LIMIT,
     NO_ANSWER,
     NO_RUN,
+    NO_SLOT,
     NO_SUCH_GRADING,
     NOTICED_KEPT,
     PUBLICATION_GONE,
     REFUSED,
-    RUN_STATE_KEPT,
+    RETRY_CATCH_UP,
     START_RETRY_WAIT,
+    UNREAD_RUN,
+    WITHDRAWN,
     FeedEntry,
     GradingRecord,
     QueueDepth,
@@ -62,39 +73,24 @@ from forge.services.gradings.room import (
 )
 from forge.services.gradings.row_state import (
     HAS_RESULT,
-    _may_read_as,
-    _overdue,
-    _run_state,
-    _worth_asking,
     has_result,
     latest_with_result,
-    lost,
-    overdue_of,
     previous_with_result,
-    status_of,
     task_of,
 )
-from forge.services.gradings.row_steps import (
-    _cancel_after_commit,
-    _line,
-    _managed,
-    _regraded,
-    _settle,
-)
+from forge.services.gradings.row_steps import _line, _managed, _regraded
 from forge.services.gradings.starting import (
-    _cancel_quietly,
     _not_started,
+    _nothing_to_run,
     _on_line,
     _start_failure,
-    _start_on_dispatch,
-    _start_pipeline,
-    _start_signed_in,
-    _superseded,
+    _start_run,
     new_row,
     newest_on_line,
     queue_submission,
     start,
 )
+from forge.services.gradings.sweep import SWEEP_EVERY, sweep, sweeping
 from forge.services.gradings.watchdog import (
     _first_to_notice,
     notice,
@@ -104,49 +100,42 @@ from forge.services.gradings.watchdog import (
 
 __all__ = [
     "ACCOUNT_NOT_READY",
-    "CI_CONFIG_PATH",
-    "DISPATCH_UNKNOWN",
     "HAS_RESULT",
     "LIST_LIMIT",
     "NOTICED_KEPT",
     "NO_ANSWER",
     "NO_RUN",
+    "NO_SLOT",
     "NO_SUCH_GRADING",
     "PUBLICATION_GONE",
     "REFUSED",
-    "RUN_STATE_KEPT",
+    "RETRY_CATCH_UP",
     "START_RETRY_WAIT",
+    "SWEEP_EVERY",
+    "UNREAD_RUN",
+    "WITHDRAWN",
     "FeedEntry",
     "GradingRecord",
     "QueueDepth",
     "Rejudged",
     "Submitter",
-    "_cancel_after_commit",
-    "_cancel_quietly",
     "_first_to_notice",
     "_is_latest",
     "_line",
     "_managed",
-    "_may_read_as",
     "_next_attempt",
     "_not_started",
+    "_nothing_to_run",
     "_on_line",
     "_over_limit",
-    "_overdue",
     "_places",
     "_regraded",
-    "_run_state",
     "_settings",
-    "_settle",
     "_start_failure",
-    "_start_on_dispatch",
-    "_start_pipeline",
-    "_start_signed_in",
+    "_start_run",
     "_submitters",
-    "_superseded",
     "_without_room",
     "_workspace",
-    "_worth_asking",
     "behind",
     "cancel",
     "changed",
@@ -154,25 +143,24 @@ __all__ = [
     "feed",
     "find",
     "finish",
-    "free_user",
     "has_result",
     "in_contest",
+    "kind_of",
     "last_goods",
     "latest_of",
     "latest_with_result",
     "list_gradings",
-    "lost",
     "narrowed",
     "new_row",
     "newest_on_line",
     "notice",
     "observed_tasks",
     "org_of",
-    "overdue_of",
     "place_of",
     "previous_with_result",
     "publication_of",
     "queue_depth",
+    "queue_score",
     "queue_submission",
     "record",
     "regrade",
@@ -180,11 +168,15 @@ __all__ = [
     "retry",
     "retry_by_itself",
     "retry_limits",
+    "scored_cancelled",
+    "scored_ended",
     "staff_cancelled",
     "start",
     "start_waits",
-    "status_of",
     "stop",
+    "stop_scores",
+    "sweep",
+    "sweeping",
     "task_limit",
     "task_of",
     "to_regrade",

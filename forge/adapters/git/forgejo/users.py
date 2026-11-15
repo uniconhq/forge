@@ -7,10 +7,10 @@ import base64
 from collections.abc import Sequence
 from typing import Any
 
-from forge.adapters.git.forgejo.http import Http, json_of, list_of, segment
+from forge.adapters.forgejo_http import Http
+from forge.adapters.http import json_of, list_of, segment
 from forge.domain.errors import Conflict, NotFound, Rejected
 from forge.domain.identity import PLATFORM, Identity, User
-from forge.port.identity import AccountVisibility
 
 EMAIL_IN_USE = "e-mail already in use"
 """What Forgejo answers a new account whose email another holds."""
@@ -61,7 +61,6 @@ class Users:
         password: str,
         *,
         must_change_password: bool,
-        visibility: AccountVisibility,
     ) -> User:
         try:
             created = await self._http.call(
@@ -73,7 +72,6 @@ class Users:
                     "email": email,
                     "password": password,
                     "must_change_password": must_change_password,
-                    "visibility": visibility,
                     "send_notify": False,
                 },
             )

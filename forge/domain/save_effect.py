@@ -46,7 +46,7 @@ from forge.domain.yaml_models import joined
 
 RESULTS_CHANGE = "Results change."
 NO_RESULT_CHANGES = "Nobody's result changes."
-NOTHING_RUNS_AGAIN = "No submission runs again: the tests and how they run are the same."
+NOTHING_RUNS_AGAIN = "No submission runs again: what runs, and how, is the same."
 FIRST_PUBLICATION = "No submission runs again: this is the task's first publication."
 NONE_MADE = "No submission runs again: there are none yet."
 NONE_REGRADED = "No submission runs again: none of those made is graded again."
@@ -95,31 +95,42 @@ def effect_of(
     regrades: int,
     graded: bool,
     read: ReadChanges,
+    rescores: int = 0,
     submitted: bool = False,
     unread: bool = False,
     steps: Sequence[str] = (),
+    scored_steps: Sequence[str] = (),
     checked_first: bool = False,
     programs: Sequence[str] = (),
 ) -> SaveEffect:
     """What saving `after` over the latest publication's `before` (none for
     a first publication, or `unread` when the latest publication's settings
     no longer read) does to the task named `task` in `contest`, given what
-    changed how it grades, how many submissions that grades again, whether
-    the task has a graded submission, and whether it has any. `steps` are
-    the steps a submission runs again, `checked_first` that
-    the regrade waits for the save's check to pass, and `programs` the
-    values whose `exec` program runs again, each in a container per
-    submission, which the save says the cost of.
+    changed how it grades, how many submissions that grades again and how
+    many it only scores again, `rescores`, whether the task has a graded
+    submission, and whether it has any. `steps` are the steps a submission
+    graded again runs again, `scored_steps` those one scored again runs,
+    `checked_first` that the regrade waits for the save's check to pass,
+    and `programs` the values whose `exec` program runs again, each in a
+    container per submission, which the save says the cost of.
     """
     first = before is None and not unread
     scores, moves = _scores(task, before, after, contest, unread)
-    changes_results = (bool(changes) and regrades > 0) or (graded and moves)
+    again = regrades + rescores
+    changes_results = (bool(changes) and again > 0) or (graded and moves)
     return SaveEffect(
         results_change=changes_results,
         summary=RESULTS_CHANGE if changes_results else NO_RESULT_CHANGES,
         runs_again=(
-            *_runs_again(first, changes, regrades, submitted, steps, checked_first),
-            *(_program_cost(name, regrades) for name in programs if changes and regrades),
+            *_runs_again(
+                first,
+                changes,
+                (regrades, steps),
+                (rescores, scored_steps),
+                submitted,
+                checked_first,
+            ),
+            *(_program_cost(name, again) for name in programs if changes and again),
         ),
         scores=tuple(scores) or (NO_SCORE_CHANGES,),
         reading=_reading(first, before, after, read, _input_moves(before, after)),
@@ -129,29 +140,35 @@ def effect_of(
 def _runs_again(
     first: bool,
     changes: Sequence[str],
-    regrades: int,
+    graded: tuple[int, Sequence[str]],
+    scored: tuple[int, Sequence[str]],
     submitted: bool,
-    steps: Sequence[str],
     checked_first: bool,
 ) -> tuple[str, ...]:
     if first:
         return (FIRST_PUBLICATION,)
     if not changes:
         return (NOTHING_RUNS_AGAIN,)
-    if regrades == 0:
+    if graded[0] == 0 and scored[0] == 0:
         return (NONE_REGRADED if submitted else NONE_MADE, *changes)
-    counted = (
-        "1 submission is graded again"
-        if regrades == 1
-        else f"{regrades} submissions are graded again"
+    counted = ", and ".join(
+        _counted(count, how, steps)
+        for (count, steps), how in ((graded, "graded"), (scored, "scored"))
+        if count
     )
-    if steps:
-        counted += f", running {joined(steps)} again"
     if checked_first:
         counted = f"Once the save's check passes, {counted[0].lower()}{counted[1:]}"
     if len(changes) == 1:
         return (f"{counted}: {_lowered(changes[0])}",)
     return (f"{counted}, for these changes:", *changes)
+
+
+def _counted(count: int, how: str, steps: Sequence[str]) -> str:
+    """How many submissions are `how` again, and the steps each runs again."""
+    said = f"1 submission is {how} again" if count == 1 else f"{count} submissions are {how} again"
+    if steps:
+        said += f", running {joined(steps)} again"
+    return said
 
 
 def _program_cost(value: str, regrades: int) -> str:
@@ -242,8 +259,8 @@ def _run_scores(
     """A task's scoring changes in words: each group and value added,
     removed or changed, a value changed when its tree is or when a group or
     value it reads, directly or through others, changed; each value, output
-    and run's result `show` shows at another moment, `columns` the task's
-    repeated inputs; then the leaderboards reading a value that changed,
+    and run's result `show` shows at another moment, `columns` the inputs
+    set for each run; then the leaderboards reading a value that changed,
     which count again, or at a first publication each leaderboard reading the
     task. Whether any of it moves what a result is or shows. A value is
     named, never written out: the editor shows its tree."""
@@ -325,10 +342,10 @@ def _read_names(node: object) -> set[str]:
 
 
 def _columns(definition: TaskDefinition | None) -> set[str]:
-    """The task's repeated inputs, a run's own inputs."""
+    """The inputs set for each run, a run's own inputs."""
     if definition is None:
         return set()
-    return {name for axis in definition.repeat for name in axis.inputs}
+    return set(definition.columns)
 
 
 def _shown(

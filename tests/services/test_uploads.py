@@ -49,10 +49,11 @@ from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, Scope
 from forge.domain.submissions import SubmittedInput
 from forge.domain.uploads import UploadStatus
+from forge.domain.yaml_models import load_mapping
 from forge.port.uploads import SubmissionPlace
 from forge.runtime.setup import Setup
 from forge.services import entrants, submissions, submitters, task_save, uploads
-from forge.testing import FakeClock
+from forge.testing import FakeClock, head_request, request_text, save_task
 from tests.services.conftest import (
     SPRING,
     Acme,
@@ -271,17 +272,13 @@ async def test_a_file_input_checks_the_size_its_task_gives_it(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:
     head = await acme.fake.content.list_files(PLATFORM, entered.task)
-    current = await acme.fake.content.read_file(PLATFORM, entered.task, "task.yaml")
-    text = current.content.replace(
-        b"code: {entrant: {label: Your solution}}",
-        b"code: {entrant: {label: Your solution, max_size: 1KB}}",
-    )
-    assert text != current.content
-    saved = await task_save.save(
+    request = load_mapping("task.yaml", await head_request(setup, entered.task))
+    request["inputs"]["code"]["entrant"]["max_size"] = "1KB"
+    saved = await save_task(
         setup,
         acme.ada,
         entered.task,
-        {"task.yaml": Edit(text, head.tokens["task.yaml"])},
+        {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])},
         confirm=True,
     )
     assert isinstance(saved, task_save.Published), saved

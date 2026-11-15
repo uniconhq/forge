@@ -19,27 +19,33 @@ makes `setup` the one forge holds for the test and lets go of it afterwards.
 A dependant imports `forge.api` and this module and nothing else of the
 package, so this module also re-exports what a dependant's test needs to
 arrange the fake: `FakeForge`, `Settings` for a settings override, and the
-domain types a test builds, `OrgId`, `AsUser` and `Visibility`, and `Setup`
+domain types a test builds, `OrgId`, `RunId` and `AsUser`, and `Setup`
 to type the setup a fixture hands over. `logged` reads back the records a
 test caused, in the shape they are written. `register_entrant` writes the
 rows that put people in an entrant of a contest, for a test of what
 registration decides; `name_places` gives the org,
 contest and task ids a test made straight at the fake the names a route
 finds them by, each its own last part; and `seed_classic` puts the
-built-in workflow `unicon/classic@v6` and the primitive it uses at the fake
-the way deploy's bootstrap puts them at a real forge, from `CLASSIC`, a copy
-of `deploy/workflows/classic/v6`, and `PRIMITIVES`, a copy of the
+workflow `unicon/classic@v6`, a test's own, and the primitive it uses at
+the fake, from `CLASSIC`, a copy of deploy's dev seed's
+`devseed/workflows/judgekit/classic/v1`, and `PRIMITIVES`, a copy of the
 primitive's `primitive.yaml`. The package's own tests check the copies
 agree with their repos when those are checked out beside this one.
-`RUN_WORKFLOWS` names the folder in deploy's checkout of each built-in
-workflow, by its reference, for a test that reads one with its own files.
+`classic_task` is a task on that workflow, and `start_classic` writes it
+at a new task as its draft.
+`RUN_WORKFLOWS` names the folder in deploy's checkout of each workflow its
+dev seed makes, by the reference a test gives it, for a test that reads one
+with its own files.
+`machine_steps` gives what a machine does for the run of a grading the
+fake CI started, for a dependant's test that plays the machine and uploads
+the run's artifacts.
 """
 
 import hashlib
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from pathlib import Path
@@ -50,13 +56,20 @@ import pytest
 
 from forge.adapters.fakes import FakeForge
 from forge.db.migrations import upgrade_to_head
-from forge.db.tables import Entrant, EntrantMember, Name, metadata
+from forge.db.tables import Entrant, EntrantMember, Grading, Name, metadata
+from forge.domain import exact_json
+from forge.domain.ci_files.jobs import PORT_ENV
+from forge.domain.ci_files.main_file import MAIN_FILE, MainFacts, Use, read_request
+from forge.domain.ci_files.main_file import workflow_files as built_files
+from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.clock import FakeClock
+from forge.domain.content import ConflictToken, Edit
+from forge.domain.definitions import STARTER_STATEMENT, STATEMENT_FILE, TASK_FILE
 from forge.domain.identity import PLATFORM, AsUser
-from forge.domain.ids import ContestId, OrgId, TaskId
+from forge.domain.ids import ContestId, OrgId, RunId, TaskId, VersionId
 from forge.domain.keys import key_from_name, random_key
-from forge.domain.workflow_definition import classic_files
-from forge.domain.workflows import Visibility
+from forge.domain.workflow_definition import VALUES_FILE
+from forge.domain.yaml_models import dump_yaml, load_mapping
 from forge.log import JsonFormatter
 from forge.runtime.context import Context
 from forge.runtime.held import hold, release
@@ -72,6 +85,7 @@ __all__ = [
     "CALLBACK",
     "CALLBACK_PATH",
     "CLASSIC",
+    "CLASSIC_REQUEST",
     "FORGE_URL",
     "PLACEHOLDER_DIGEST",
     "PRIMITIVES",
@@ -79,16 +93,24 @@ __all__ = [
     "AsUser",
     "FakeClock",
     "FakeForge",
+    "MachineStep",
     "OrgId",
+    "RunId",
     "Settings",
     "Setup",
-    "Visibility",
+    "classic_task",
+    "head_request",
     "logged",
+    "machine_steps",
     "name_places",
     "prepared",
     "register_entrant",
+    "request_text",
+    "save_task",
     "seed_classic",
     "seed_primitives",
+    "start_classic",
+    "workflow_files",
 ]
 
 SERVER_URL_VARIABLE = "UNICON_TEST_DATABASE_URL"
@@ -99,23 +121,16 @@ CALLBACK = f"{APP_URL}{CALLBACK_PATH}"
 
 _FORMATTER = JsonFormatter()
 
-CLASSIC = classic_files()
-"""`unicon/classic@v6`'s files, by their paths in the workflow, as deploy's
-bootstrap seeds them from `deploy/workflows/classic/v6`."""
+_TESTING_DATA = Path(__file__).parent / "testing_data"
+_CLASSIC = _TESTING_DATA / "classic"
+CLASSIC_REQUEST = load_mapping("the workflow", (_CLASSIC / "request.yaml").read_bytes())
+"""`unicon/classic@v6`'s request, a copy of deploy's
+`devseed/workflows/judgekit/classic/v1`."""
 
-RUN_WORKFLOWS = {
-    "unicon/classic@v6": "workflows/classic/v6",
-    "unicon/interactive@v4": "workflows/interactive/v4",
-}
-"""Where deploy keeps each built-in workflow, by the reference it has at the
-forge: a folder holding its `workflow.yaml` and the files it reads, under
-deploy's top, for a test that reads one from deploy's checkout."""
 
 PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
 """The digest the fake's primitives name. Bootstrap writes each primitive's
 real digest from the release manifest; nothing in a test runs an image."""
-
-_SEEDS = Path(__file__).parent / "seeds"
 
 
 def _declared(name: str) -> bytes:
@@ -123,18 +138,53 @@ def _declared(name: str) -> bytes:
     the placeholder digest on the first line, where bootstrap writes it.
     """
     image = f"image: ghcr.io/uniconhq/primitive-{name}@{PLACEHOLDER_DIGEST}\n".encode()
-    return image + (_SEEDS / f"{name}.yaml").read_bytes()
+    return image + (_TESTING_DATA / f"{name}.yaml").read_bytes()
 
 
 PRIMITIVES: dict[str, bytes] = {
     "unicon/exec@v4": _declared("exec"),
 }
-"""The declaration of the primitive the built-in workflow uses, by its
+"""The declaration of the primitive the classic workflow uses, by its
 reference: the primitive repo's own `primitive.yaml`, copied under
-`forge/seeds/`, with the `image` line deploy's bootstrap writes at its top,
-carrying a placeholder digest in place of the image's own. The package's own
-tests check the copy against its repo when that is checked out beside this
-one."""
+`forge/testing_data/`, with the `image` line deploy's bootstrap writes at
+its top, carrying a placeholder digest in place of the image's own. The
+package's own tests check the copy against its repo when that is checked
+out beside this one."""
+
+
+def workflow_files(request: bytes | str | dict[str, Any], **files: bytes) -> dict[str, bytes]:
+    """A workflow's files for the fake: `main.yml` and the values file built
+    from the request, given as YAML or values, with only `PRIMITIVES`
+    resolved, beside `files` by their paths."""
+    from forge.domain.primitives import parse_primitive
+    from forge.services.workflow_boxes import primitive_use
+
+    given = request if isinstance(request, dict) else load_mapping("the workflow", request)
+    uses: dict[str, Use] = {
+        use: primitive_use(parse_primitive(declaration)) for use, declaration in PRIMITIVES.items()
+    }
+    return {**built_files(given, MainFacts("", uses)), **files}
+
+
+CLASSIC = workflow_files(
+    CLASSIC_REQUEST,
+    **{
+        path.relative_to(_CLASSIC).as_posix(): path.read_bytes()
+        for path in sorted(_CLASSIC.rglob("*"))
+        if path.is_file() and path.name != "request.yaml" and "__pycache__" not in path.parts
+    },
+)
+"""`unicon/classic@v6`'s files, by their paths in the workflow, its
+`main.yml` and values file built from its request."""
+
+RUN_WORKFLOWS = {
+    "unicon/classic@v6": "devseed/workflows/judgekit/classic/v1",
+    "unicon/interactive@v4": "devseed/workflows/judgekit/interactive/v1",
+}
+"""Where deploy's dev seed keeps each workflow a test reads, by the
+reference it has at the fake: a folder holding its request and the files it
+reads, under deploy's top, for a test that reads one from deploy's
+checkout."""
 
 
 async def seed_primitives(fake: FakeForge) -> None:
@@ -152,10 +202,63 @@ async def seed_classic(fake: FakeForge) -> None:
     workflow its organiser can read and every step's image.
     """
     await seed_primitives(fake)
-    workflow = await fake.workflows.create_workflow(
-        PLATFORM, "unicon", "classic", CLASSIC, Visibility.PUBLIC
-    )
+    workflow = await fake.workflows.create_workflow(PLATFORM, "unicon", "classic", CLASSIC)
     await fake.workflows.create_workflow_version(PLATFORM, workflow, "v6")
+
+
+CLASSIC_TASK = """\
+workflow: unicon/classic@v6
+inputs:
+  code: {entrant: {label: Your solution}}
+  language: {entrant: {label: Language, options: [python]}}
+  time_limit: 2
+  memory_limit: 256
+runs:
+  - {input: 1.in, answer: 1.ans}
+scoring:
+  values:
+    score:
+      block: div
+      of:
+        - {block: sum, over: {runs: all}, of: {run: [all, passed]}}
+        - {block: count, over: {runs: all}}
+  show:
+    always:
+      values: [score]
+      runs:
+        - {of: all, fields: [verdict, passed]}
+"""
+
+
+def classic_task(name: str) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """A task titled `name` that runs the entrant's Python with
+    `unicon/classic@v6` on one test, `1.in`, `1 2`, whose answer, `1.ans`,
+    is `3`, scored by the share of its tests accepted and shown at once,
+    each run with its verdict; and its files, those two and a placeholder
+    statement, so its first save publishes."""
+    request = load_mapping(TASK_FILE, f"name: {exact_json.dumps(name)}\n{CLASSIC_TASK}")
+    files = {STATEMENT_FILE: STARTER_STATEMENT, "1.in": b"1 2\n", "1.ans": b"3\n"}
+    return request, files
+
+
+async def start_classic(fake: FakeForge, task: str, title: str) -> None:
+    """The new task of id `task` made `classic_task(title)`, its files built
+    as a draft save builds them, written at the fake as the platform. Its
+    statement is the starter's already."""
+    request, files = classic_task(title)
+    built = build_task(request, TaskFacts())
+    written = {
+        **{path: content for path, content in files.items() if path != STATEMENT_FILE},
+        **{path: content for path, content in built.items() if content is not None},
+    }
+    head = await fake.content.list_files(PLATFORM, TaskId(task))
+    await fake.content.save_files(
+        PLATFORM,
+        TaskId(task),
+        written,
+        expected={path: head.tokens.get(path) for path in written},
+        message="A classic task",
+    )
 
 
 def logged(caplog: pytest.LogCaptureFixture, event: str) -> list[dict[str, Any]]:
@@ -206,6 +309,36 @@ async def register_entrant(
                 )
             )
         return entrant.id
+
+
+@dataclass(frozen=True, slots=True)
+class MachineStep:
+    """One step of a run: its id, the runs it does, none for a step done
+    once, and whether it compiles the entrant's code."""
+
+    step: str
+    runs: tuple[str, ...] | None
+    compiles: bool
+
+
+async def machine_steps(setup: Setup, grading: uuid.UUID) -> list[MachineStep]:
+    """The steps of the grading's run in the order they run, each with the
+    runs it did not skip, as the plan at its publication lays them out."""
+    from forge.services import gradings, run_read
+
+    async with setup.unit_of_work() as ctx:
+        row = await ctx.db.get(Grading, grading)
+        assert row is not None
+        plan, _ = await run_read.plan_of(ctx, row)
+        skipped = await run_read.skipped_of(ctx, row, plan)
+    expected = run_read.expected_steps(plan, gradings.kind_of(row), skipped)
+    return [
+        MachineStep(
+            step, None if held.runs is None else tuple(sorted(held.runs)), bool(held.step.compiled)
+        )
+        for step, held in expected.items()
+        if held.runs is None or held.runs
+    ]
 
 
 async def name_places(setup: Setup, *ids: str) -> None:
@@ -519,3 +652,65 @@ async def prepared(
     state = await preparing.read(setup, organiser, task)
     assert state.status == "ready", state.reason
     return TypeAdapter(Published).validate_python(state.result)
+
+
+def request_of(files: Mapping[str, bytes]) -> dict[str, Any]:
+    """The request a workflow's `main.yml` and values file were built from."""
+    return read_request(files[MAIN_FILE], files[VALUES_FILE])
+
+
+def request_text(request: Mapping[str, Any]) -> bytes:
+    """A task request as YAML text, as a test edits one."""
+    return dump_yaml(request)
+
+
+async def head_request(setup: Setup, task: TaskId) -> bytes:
+    """The task's request at its head, as YAML text."""
+    from forge.services import task_files
+
+    head = await setup.forge.content.list_files(PLATFORM, task)
+    async with setup.unit_of_work() as ctx:
+        return request_text((await task_files.read_at(ctx, task, head.version)).request)
+
+
+async def job_ports(
+    setup: Setup, task: TaskId, path: str, step: str, at: VersionId | None = None
+) -> dict[str, Any]:
+    """Each port's value the task's own job for `step` is given in its file
+    `path`, at `at` or the head."""
+    content = (await setup.forge.content.read_file(PLATFORM, task, path, at=at)).content
+    jobs = load_mapping(path, content)["jobs"]
+    [job] = [job for job in jobs.values() if job.get("name") == step]
+    [prep] = [each for each in job["steps"] if each.get("id") == "prep"]
+    return {
+        name.removeprefix(PORT_ENV): exact_json.loads(value)
+        for name, value in prep["env"].items()
+        if name.startswith(PORT_ENV)
+    }
+
+
+async def save_task(
+    setup: Setup,
+    organiser: Organiser,
+    task: TaskId,
+    changes: Mapping[str, Edit],
+    **options: Any,
+) -> Published | Draft | Preparing:
+    """`task_save.save` as a test writes it: a `task.yaml` edit among
+    `changes` is the whole task request as YAML text, saved as the request,
+    with the head's token when the edit names that file's token at the head,
+    else the token it names."""
+    from forge.services import task_files, task_save
+    from forge.services.task_save import RequestEdit
+
+    rest = dict(changes)
+    edit = rest.pop(TASK_FILE, None)
+    if edit is not None:
+        head = await setup.forge.content.list_files(PLATFORM, task)
+        token = edit.token
+        if token == head.tokens.get(TASK_FILE):
+            token = task_files.request_token(head)
+        assert isinstance(edit.content, bytes)
+        request = load_mapping(TASK_FILE, edit.content)
+        options["request"] = RequestEdit(request, token or ConflictToken(""))
+    return await task_save.save(setup, organiser, task, rest, **options)

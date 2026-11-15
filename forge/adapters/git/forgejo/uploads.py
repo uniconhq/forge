@@ -40,7 +40,8 @@ import base64
 from collections.abc import AsyncIterable
 from typing import Any
 
-from forge.adapters.git.forgejo.http import Http, json_of, segment
+from forge.adapters.forgejo_http import Http
+from forge.adapters.http import json_of, segment
 from forge.adapters.ids import MalformedId, parse_task, parse_workflow, parse_workspace
 from forge.domain.errors import Forbidden, Unavailable
 from forge.domain.identity import AsUser, Identity, Platform

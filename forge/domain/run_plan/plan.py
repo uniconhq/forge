@@ -2,16 +2,13 @@ import math
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from forge.domain import exact_json
 from forge.domain.checks import CHECKS_ROOM, RUNS_KEPT, TaskCheck, check_room, copy_of
 from forge.domain.content import named_by
-from forge.domain.contracts import violation
 from forge.domain.definitions import DEFAULT_MAX_SIZE, TaskDefinition
 from forge.domain.environment import EnvironmentLock
-from forge.domain.environment_plan import with_environment
 from forge.domain.grading import WALL_CEILING, Machine, wall_of
-from forge.domain.port_values import scalar_to_text
 from forge.domain.primitives import PROGRAMS, PrimitiveDeclaration
+from forge.domain.run_plan.environment_plan import with_environment
 from forge.domain.run_plan.models import (
     CheckStep,
     Confirmation,
@@ -24,7 +21,7 @@ from forge.domain.run_plan.models import (
     RunPlanCheck,
     RunStep,
 )
-from forge.domain.run_plan.plan_checks import cache_problems, order_problems
+from forge.domain.run_plan.plan_checks import order_problems
 from forge.domain.run_plan.planner import _Planner
 from forge.domain.run_plan.records import EXEC_USE
 from forge.domain.run_task import RunTask, key_json
@@ -32,15 +29,6 @@ from forge.domain.run_workflow import RunWorkflowCheck
 from forge.domain.types import FILES
 from forge.domain.workflow_definition import RunWorkflow
 from forge.domain.yaml_models import Path, Problem
-
-
-def _named(steps: dict[str, RunStep]) -> dict[str, RunStep]:
-    """Each step's Woodpecker name, `s<n>` by its place in the plan from 1,
-    a check's copies and a value's program steps included."""
-    return {
-        key: step.model_copy(update={"woodpecker": f"s{place}"})
-        for place, (key, step) in enumerate(steps.items(), start=1)
-    }
 
 
 def plan_runs(
@@ -55,6 +43,7 @@ def plan_runs(
     task_files: Mapping[str, FileFact],
     workflow_files: Mapping[str, FileFact],
     machine: Machine,
+    images: Mapping[str, str],
     inner_workflows: tuple[PinnedWorkflow, ...] = (),
     programs: Mapping[str, PrimitiveDeclaration] | None = None,
     environment: EnvironmentLock | None = None,
@@ -62,11 +51,12 @@ def plan_runs(
     """The plan of the task `definition`, as `check_run_task` checked it
     (`task`) against its workflow resolved at `commit` (`checked`).
     `task_files` and `workflow_files` hold the facts of every file
-    `files_named` names, each folder's files each by itself; `machine` is
+    `files_named` names, each folder's files each by itself; `images` is
+    each workflow step's image as its `main.yml` pins it; `machine` is
     the largest a step may take; `programs` the declarations of
     `PROGRAM_USES`, by use, when a value has an `exec` program, which is
-    compiled at the save and run once per grading in the pipeline its
-    value is shown from, after its group's runs (`_Planner.programs`), or
+    compiled at the save and run once per grading in its score run, after
+    the grading's runs (`_Planner.programs`), or
     the workflow uses `EXEC_USE`, whose sources of the task's own are
     compiled at the save too (`_Planner.builds`).
     The plan holds both splits of a grading (9.4): the one made before any
@@ -83,12 +73,12 @@ def plan_runs(
         task_files,
         workflow_files,
         machine,
+        images,
         {index: pin.files for index, pin in enumerate(inner_workflows, start=1)},
     )
     for step in workflow.steps:
         planner.bind(step.id, step.with_)
     problems = [
-        *cache_problems(checked),
         *order_problems(planner.classes, planner.reads),
         *planner.shown_outputs(),
         *planner.once_problems(),
@@ -102,16 +92,12 @@ def plan_runs(
     if problems:
         return RunPlanCheck(problems, None)
     pipelines = planner.pipelines()
-    # A release reorders the grading's runs alone, which takes the same time.
     problems = [*planner.fit(pipelines), *planner.refusals()]
     if problems:
         return RunPlanCheck(problems, None)
     early_released = task.early(released=True)
     released = (
-        ReleasedSplit(
-            early=tuple(run.id for run in task.runs if run.id in early_released),
-            grading=planner.pipelines(released=True)["grading"],
-        )
+        ReleasedSplit(early=tuple(run.id for run in task.runs if run.id in early_released))
         if early_released != task.early()
         else None
     )
@@ -126,7 +112,7 @@ def plan_runs(
     if refused:
         return RunPlanCheck(refused, None)
     if save:
-        pipelines = {"save": save, "grading": pipelines["grading"]}
+        pipelines = {"save": save, **{k: v for k, v in pipelines.items() if k != "save"}}
     plan = RunPlan(
         workflow=PinnedWorkflow(
             ref=ref, id=workflow_id, commit=commit, files=dict(sorted(workflow_files.items()))
@@ -135,10 +121,9 @@ def plan_runs(
         task_files=dict(sorted(task_files.items())),
         entrant=planner.entrant_entries(),
         runs=tuple(
-            RunEntry(id=run.id, key=key_json(run.key), early=run.early, titles=run.titles)
-            for run in task.runs
+            RunEntry(id=run.id, key=key_json(run.key), early=run.early) for run in task.runs
         ),
-        steps=_named({**planner.run_steps(), **copied}),
+        steps={**planner.run_steps(), **copied},
         pipelines=pipelines,
         reports=planner.reports(),
         notes=(*planner.notes(), *task.release_notes()),
@@ -150,18 +135,6 @@ def plan_runs(
     )
     if environment is not None:
         plan = with_environment(plan, environment, task.entrant)
-    broken = violation(exact_json.loads(plan.to_bytes()), "plan")
-    if broken is not None:
-        return RunPlanCheck(
-            [
-                Problem(
-                    path=("workflow",),
-                    message=f"Unicon cannot grade this task with {definition.workflow}: the "
-                    f"plan it makes breaks one of the runner's rules ({broken}).",
-                )
-            ],
-            None,
-        )
     return RunPlanCheck([], plan)
 
 
@@ -298,19 +271,13 @@ def _copied(
 
 def _for_check(value: Any, check: TaskCheck, rename: Mapping[str, str], task: RunTask) -> Any:
     """A bound value as a check's copy is given it: an entrant's file or
-    folder by the check's task path, any other entrant value, or text
-    written with one, by the check's value, and a step graded per
-    submission by the check's copy of it."""
+    folder by the check's task path, any other entrant value by the check's
+    value, and a step graded per submission by the check's copy of it."""
     if not isinstance(value, dict):
         return value
     if "entrant" in value:
         given = check.part(value["entrant"], value.get("part"))
         return {"task": given} if task.entrant[value["entrant"]].type in FILES else {"value": given}
-    if "template" in value:
-        parts = [
-            scalar_to_text(check.part(part["entrant"], part.get("part"))) for part in value["parts"]
-        ]
-        return {"value": value["template"].format(*parts)}
     if "step" in value and value["step"] in rename:
         return {**value, "step": rename[value["step"]]}
     if "files" in value:

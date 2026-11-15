@@ -41,20 +41,21 @@ from forge.domain.errors import (
     UploadNotReady,
     UploadNotYours,
 )
-from forge.domain.grading import LOST_CHECK_AFTER, RunState
+from forge.domain.grading import MACHINE_WAIT
 from forge.domain.identity import PLATFORM, User
-from forge.domain.ids import ContestId, RunId, TaskId
+from forge.domain.ids import ContestId, TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
+from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
 from forge.domain.uploads import pointer_text
-from forge.domain.workflows import Visibility
+from forge.domain.yaml_models import load_mapping
 from forge.port.uploads import SubmissionPlace
 from forge.runtime.setup import Setup
 from forge.services import entrants, gradings, identity, submissions, task_save, uploads
 from forge.services.access import Organiser
-from forge.testing import FakeClock
+from forge.testing import FakeClock, head_request, request_text, save_task
 from tests.services.conftest import (
     RUNNING,
     SPRING,
@@ -107,7 +108,7 @@ async def _save(setup: Setup, acme: Acme, task: TaskId, files: Mapping[str, byte
     contest runs.
     """
     head = await acme.fake.content.list_files(PLATFORM, task)
-    saved = await task_save.save(
+    saved = await save_task(
         setup,
         acme.ada,
         task,
@@ -118,16 +119,8 @@ async def _save(setup: Setup, acme: Acme, task: TaskId, files: Mapping[str, byte
     await checked(setup, task)
 
 
-async def _task_yaml(acme: Acme, task: TaskId) -> bytes:
-    return (await acme.fake.content.read_file(PLATFORM, task, "task.yaml")).content
-
-
-async def _workflow(acme: Acme, name: str, source: bytes) -> None:
-    """`acme/<name>@v1`, public at the fake."""
-    made = await acme.fake.workflows.create_workflow(
-        PLATFORM, "acme", name, {"workflow.yaml": source}, Visibility.PUBLIC
-    )
-    await acme.fake.workflows.create_workflow_version(PLATFORM, made, "v1")
+async def _request(setup: Setup, task: TaskId) -> dict[str, Any]:
+    return load_mapping("task.yaml", await head_request(setup, task))
 
 
 async def _snapshot(acme: Acme, entered: Entered, number: int) -> dict[str, bytes]:
@@ -197,7 +190,7 @@ async def test_a_submit_commits_as_the_contestant_names_it_and_queues_one_gradin
         KEY,
         None,
     )
-    assert len(acme.fake.calls_to("start_pipeline")) == 1
+    assert len(acme.fake.calls_to("start")) == 1
     async with setup.unit_of_work() as ctx:
         used = (await ctx.db.execute(select(UploadRow))).scalar_one()
     assert (used.status, used.consumed_by) == (
@@ -522,13 +515,9 @@ async def test_someone_not_approved_is_refused(setup: Setup, acme: Acme, entered
 async def test_the_count_and_rate_limits_hold(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
-    current = await _task_yaml(acme, entered.task)
-    await _save(
-        setup,
-        acme,
-        entered.task,
-        {"task.yaml": current + b"submissions:\n  max: 2\n  rate: {count: 1, per: 60}\n"},
-    )
+    request = await _request(setup, entered.task)
+    request["submissions"] = {"max": 2, "rate": {"count": 1, "per": 60}}
+    await _save(setup, acme, entered.task, {"task.yaml": request_text(request)})
     await _submit(setup, acme, entered)
     clock.advance(timedelta(seconds=30))
 
@@ -547,8 +536,9 @@ async def test_the_count_and_rate_limits_hold(
 
 
 async def _at_most_one(setup: Setup, acme: Acme, entered: Entered) -> None:
-    current = await _task_yaml(acme, entered.task)
-    await _save(setup, acme, entered.task, {"task.yaml": current + b"submissions:\n  max: 1\n"})
+    request = await _request(setup, entered.task)
+    request["submissions"] = {"max": 1}
+    await _save(setup, acme, entered.task, {"task.yaml": request_text(request)})
 
 
 async def _stands(setup: Setup, number: int, **values: Any) -> None:
@@ -560,12 +550,14 @@ async def _stands(setup: Setup, number: int, **values: Any) -> None:
 
 
 FAILED = {"status": "system_error", "error": "The checker crashed."}
+SUM_RUN = run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
+"""The id of sum's one run."""
 RESULT = {
     "schema_version": 6,
     "runs": [
         {
-            "id": "r1",
-            "key": {"input": "tests/1.in", "answer": "tests/1.ans"},
+            "id": SUM_RUN,
+            "key": {"input": "1.in", "answer": "1.ans"},
             "verdict": "accepted",
             "passed": 1,
             "reports": {},
@@ -606,19 +598,20 @@ async def test_a_delayed_submission_uses_up_none_while_it_waits_and_is_graded_on
         await _submit(setup, acme, entered, key="key-0004-dddd")
 
 
-async def test_a_run_the_ci_lost_still_counts_when_submitting(
+async def test_a_run_no_machine_took_counts_when_submitting_until_the_sweep_settles_it(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _at_most_one(setup, acme, entered)
     await _submit(setup, acme, entered)
-    (row,) = await _gradings(setup)
-    acme.fake.ci.runs[RunId(str(row.run_id))].ci_state = RunState.LOST
-    clock.advance(LOST_CHECK_AFTER)
+    clock.advance(MACHINE_WAIT)
 
-    # The CI is not asked under the submit's holds: the run counts until a
-    # read finds it lost.
     with pytest.raises(SubmissionLimit):
         await _submit(setup, acme, entered, key="key-0002-bbbb")
+    await gradings.sweep(setup)
+    await setup.settle()
+
+    # Delayed, it uses up no place.
+    await _submit(setup, acme, entered, key="key-0002-bbbb")
 
 
 async def test_a_submission_whose_only_attempt_is_cancelled_frees_its_place_reason_or_not(
@@ -666,13 +659,9 @@ async def test_a_file_over_the_size_its_input_takes_now_is_refused_naming_the_in
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:
     made = await upload(setup, acme.fake, entered.session, entered.task, b"x" * 1000)
-    current = await _task_yaml(acme, entered.task)
-    smaller = current.replace(
-        b"code: {entrant: {label: Your solution}}",
-        b"code: {entrant: {label: Your solution, max_size: 512B}}",
-    )
-    assert smaller != current
-    await _save(setup, acme, entered.task, {"task.yaml": smaller})
+    request = await _request(setup, entered.task)
+    request["inputs"]["code"]["entrant"]["max_size"] = "512B"
+    await _save(setup, acme, entered.task, {"task.yaml": request_text(request)})
 
     with pytest.raises(TooLarge) as refused:
         await submissions.submit(
@@ -719,17 +708,9 @@ async def test_what_does_not_fit_the_inputs_is_refused_and_nothing_is_written(
 async def test_a_folder_input_takes_a_tree_of_files_within_its_size_together(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
-    current = await _task_yaml(acme, entered.task)
-    await _save(
-        setup,
-        acme,
-        entered.task,
-        {
-            "task.yaml": current.replace(
-                b"{label: Your solution}", b"{label: Your sources, max_size: 1KB}"
-            )
-        },
-    )
+    request = await _request(setup, entered.task)
+    request["inputs"]["code"]["entrant"] = {"label": "Your sources", "max_size": "1KB"}
+    await _save(setup, acme, entered.task, {"task.yaml": request_text(request)})
     session, task = entered.session, entered.task
     main = await upload(setup, acme.fake, session, task, b"import lib.add\n", filename="main.py")
     nested = await upload(

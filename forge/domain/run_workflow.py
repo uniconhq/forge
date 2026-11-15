@@ -56,8 +56,7 @@ from forge.domain.port_values import (
     Kind,
     Refused,
     check_value_fits_port,
-    check_written,
-    literal_or_references,
+    literal_or_reference,
     type_in_words,
 )
 from forge.domain.primitives import (
@@ -90,7 +89,6 @@ from forge.domain.workflow_definition import (
     Reference,
     RunOutput,
     RunWorkflow,
-    references,
     whole_reference,
 )
 from forge.domain.yaml_models import (
@@ -121,14 +119,15 @@ class WorkflowFiles:
     """The files of a workflow at the commit a version names: every path,
     and the content of each one wired into a manifest port
     (`manifest_paths`), but those over `MAX_MANIFEST`, which are `oversized`
-    and never read; and the size in bytes of each the forge gave one for,
-    an upload's its pointer's.
+    and never read; the size in bytes of each the forge gave one for,
+    an upload's its pointer's; and each one's git blob id.
     """
 
     paths: frozenset[str]
     manifests: Mapping[str, bytes] = field(default_factory=dict)
     oversized: frozenset[str] = frozenset()
     sizes: Mapping[str, int] = field(default_factory=dict)
+    tokens: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,16 +295,15 @@ class Deferred:
 
 @dataclass(frozen=True, slots=True)
 class InputUse:
-    """One place a workflow input is given: its path, the port, whether that
-    port raises a limit, and whether the input is given whole or written
-    into text. A task's save reads these to refuse an entrant input that
-    raises a limit, and a secret given anywhere but whole to a secret port.
+    """One place a workflow input is given: its path, the port, and whether
+    that port raises a limit. A task's save reads these to refuse an
+    entrant input that raises a limit, and a secret given to a port that is
+    not a secret one.
     """
 
     path: Path
     port: Port
     raises_limit: bool
-    whole: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -328,7 +326,7 @@ class TimeLimitOrder:
 @dataclass(frozen=True, slots=True)
 class RunWorkflowCheck:
     """Every problem a version of a run workflow is refused for, each at its
-    path in `workflow.yaml`, and what a task's save and the planner read of
+    path in the workflow request, and what a task's save and the planner read of
     it: each step and report resolved, every place an input is given, and
     what only a task can settle.
     """
@@ -623,7 +621,7 @@ class _Checker:
             self.refuse(at, str(refused))
 
     def _plain(self, at: Path, raw: object, port: Port, raises_limit: bool) -> None:
-        kind, written = self._raw_kind(raw)
+        kind, given = self._raw_kind(raw)
         if isinstance(kind, _Pending):
             if raises_limit:
                 raise Refused(
@@ -635,7 +633,7 @@ class _Checker:
                 )
             self.deferred.append(Deferred(at, kind.step, kind.program, kind.report, port))
             return
-        if raises_limit and kind.source in ("step", "text"):
+        if raises_limit and kind.source == "step":
             raise Refused("This value raises a limit, so it must be known when the task is saved.")
         if kind.optional and not port.optional:
             if kind.source == "step":
@@ -644,33 +642,17 @@ class _Checker:
                 )
             raise Refused("That input is optional, so it can be given only to an optional port.")
         check_value_fits_port(kind, port, raw)
-        for name, whole in written:
-            self.uses.setdefault(name, []).append(InputUse(at, port, raises_limit, whole))
+        if given is not None:
+            self.uses.setdefault(given, []).append(InputUse(at, port, raises_limit))
 
-    def _raw_kind(self, raw: object) -> tuple[Kind | _Pending, list[tuple[str, bool]]]:
-        """What `raw` is, and each input it gives, whole or written into
-        text.
-        """
-        read = literal_or_references(raw, flat=self.flat)
+    def _raw_kind(self, raw: object) -> tuple[Kind | _Pending, str | None]:
+        """What `raw` is, and the input it gives, if any."""
+        read = literal_or_reference(raw, flat=self.flat)
         if isinstance(read, Kind):
-            return read, []
-        whole, written = read
-        if whole is not None:
-            given = [(whole.name, True)] if whole.kind == "inputs" else []
-            return self._kind(whole), given
-        inputs: list[tuple[str, bool]] = []
-        for found in written:
-            if found.kind == "steps":
-                raise Refused("A step's output can be given only whole, not written into text.")
-            if found.kind == "workflow":
-                raise Refused(
-                    "A file of the workflow can be given only whole, not written into text."
-                )
-            kind = self._kind(found)
-            assert isinstance(kind, Kind)
-            check_written(found, kind)
-            inputs.append((found.name, False))
-        return Kind(Type.TEXT, source="text" if written else "literal"), inputs
+            return read, None
+        if read is None:
+            return Kind(Type.TEXT), None
+        return self._kind(read), read.name if read.kind == "inputs" else None
 
     def _kind(self, found: Reference) -> Kind | _Pending:
         match found.kind:
@@ -810,7 +792,7 @@ class _Checker:
         if kind.optional:
             raise Refused("That may be missing, and a named file must be there.")
         if found.kind == "inputs":
-            self.uses.setdefault(found.name, []).append(InputUse(at, port, False, True))
+            self.uses.setdefault(found.name, []).append(InputUse(at, port, False))
 
     def _programs(
         self,
@@ -1053,7 +1035,7 @@ class _Checker:
             self.refuse(
                 at,
                 f"{found.output} is only for staff to see, and an output is read by a task and "
-                "by a box. Give another output, or leave this one to staff.",
+                "by a workflow that nests it. Give another output, or leave this one to staff.",
             )
             return
         try:
@@ -1138,9 +1120,11 @@ def _references_in(values: Iterable[object], *, flat: bool = False) -> list[Refe
     for value in values:
         if isinstance(value, str):
             try:
-                found.extend(reference for _, reference in references(value, flat=flat))
+                whole = whole_reference(value, flat=flat)
             except BadReference:
                 continue
+            if whole is not None:
+                found.append(whole)
         elif isinstance(value, dict):
             found.extend(_references_in(value.values(), flat=flat))
         elif isinstance(value, list):

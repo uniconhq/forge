@@ -1,5 +1,3 @@
-import itertools
-import math
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -13,6 +11,7 @@ from forge.domain.definitions import (
     DEFAULT_MAX_SIZE,
     ENTRANT,
     Form,
+    Part,
     TaskDefinition,
     form_problems,
 )
@@ -22,16 +21,16 @@ from forge.domain.port_values import scalar_to_text, type_in_words
 from forge.domain.primitives import PROGRAMS, Port
 from forge.domain.program_manifest import EXEC_OWN_NAMES, PROGRAM_FILE, parse_program
 from forge.domain.run_task.models import EntrantInput, ProgramValue, Run, RunsFile
-from forge.domain.run_task.records import MOST_RUNS, SECRETS_LATER, Part
+from forge.domain.run_task.records import MOST_RUNS, SECRETS_LATER
 from forge.domain.run_task.show_rules import (
     ShowNames,
     _compiled_later,
     canonical,
     holds,
+    run_id_of,
     show_problems,
 )
 from forge.domain.run_task.task_helpers import (
-    _cell,
     _described,
     _entrant_form,
     _read_manifest,
@@ -73,20 +72,6 @@ class _Secret:
     name: str
 
 
-@dataclass
-class _Axis:
-    """An axis as bound: its inputs that read, by their column, its rows,
-    and each tuple's title and size, none where the tuple gives none.
-    """
-
-    index: int
-    columns: dict[int, str]
-    rows: list[tuple[object, ...]]
-    given_as: list[object]
-    titles: list[str | None]
-    sizes: list[int | None]
-
-
 class _Binder:
     def __init__(
         self,
@@ -107,11 +92,9 @@ class _Binder:
         self.settings: dict[str, object] = {}
         self.entrant: dict[str, EntrantInput] = {}
         self.where: dict[str, Path] = {}
-        """Where in `task.yaml` each workflow input is filled."""
+        """Where in the request each workflow input is filled."""
         self.repeated: dict[str, list[object]] = {}
-        """Each repeated input the task fills, with its values in the order
-        its axis gives them."""
-        self.axes: list[_Axis] = []
+        """Each input set for each run, with its values in the runs' order."""
         self.ids: dict[str, str] = {}
 
     def refuse(self, at: Path, message: str) -> None:
@@ -132,7 +115,7 @@ class _Binder:
             self.where[name] = at
             form = _entrant_form(given)
             if isinstance(form, dict):
-                self._entrant(at, name, wanted, form, None)
+                self._entrant(at, name, wanted, form)
                 continue
             if form is not None:
                 self.refuse(
@@ -148,14 +131,13 @@ class _Binder:
                 self.settings[name] = _Secret(str(given["secret"]))
             else:
                 self.settings[name] = given
-        for index, axis in enumerate(self.task.repeat):
-            self._axis(index, axis.inputs, axis.rows, axis.tuples, axis.titles, axis.sizes)
+        self._per_run()
         for name, wanted in declared.items():
             if name not in self.where and not wanted.optional:
                 self.refuse(
                     ("inputs", name),
                     f"Give this input {_described(wanted.type)}, make it the entrant's with "
-                    f"{name}: entrant, or repeat it.",
+                    f"{name}: entrant, or give it in each run.",
                 )
         if not self.entrant and not self.problems:
             self.refuse(
@@ -170,15 +152,22 @@ class _Binder:
         name: str,
         wanted: RunInput,
         form: Mapping[str, Any],
-        parts: int | None,
-        part_details: tuple[tuple[str | None, int], ...] | None = None,
     ) -> None:
         problems = form_problems(form, wanted.type.value, wanted.options)
         for path, message in problems:
             self.refuse((*at, ENTRANT, *path), message)
         details = Form() if problems else Form.model_validate(form)
+        parts = details.parts or []
+        # A form refused still counts its parts, so the runs are checked against them.
+        given = form.get("parts")
+        count = len(given) if problems and isinstance(given, list) else len(parts)
         self.entrant[name] = EntrantInput(
-            name, wanted.type, wanted.options, details, parts, part_details
+            name,
+            wanted.type,
+            wanted.options,
+            details,
+            count or None,
+            _part_details(details) if parts else None,
         )
 
     def _setting_problem(self, wanted: RunInput, given: object) -> str | None:
@@ -200,107 +189,109 @@ class _Binder:
             return None
         return _value_problem(wanted, given, self.paths)
 
-    def _axis(
-        self,
-        index: int,
-        names: Sequence[str],
-        rows: list[tuple[object, ...]],
-        given_as: list[object],
-        titles: list[str | None],
-        sizes: list[int | None],
-    ) -> None:
+    def _per_run(self) -> None:
+        """Each input set for each run: a task's value per run, checked as
+        `inputs` checks it, or the number of the entrant's part it runs."""
         declared = self.workflow.inputs
-        columns: dict[int, str] = {}
-        for column, name in enumerate(names):
-            at: Path = ("repeat", index, "inputs", column)
+        rows = self.task.runs
+        for name in self.task.columns:
+            first = next(index for index, row in enumerate(rows) if name in row)
+            at: Path = ("runs", first, name)
             wanted = declared.get(name)
             if wanted is None:
                 self.refuse(at, f"The workflow {self.task.workflow} has no input called {name}.")
+                continue
+            entrant = self.entrant.get(name)
+            if entrant is not None:
+                self._parts_run(name, entrant)
                 continue
             if name in self.where:
                 self.refuse(
                     at,
                     f"{name} is already filled at {path_text(self.where[name])}, and each "
-                    "input is filled once: in inputs, or by one axis.",
+                    "input is filled once: in inputs, or in each run.",
                 )
                 continue
             self.where[name] = at
-            columns[column] = name
-            values = [row[column] for row in rows]
-            by_entrant = [value == ENTRANT for value in values]
-            if all(by_entrant):
-                self._entrant(at, name, wanted, {}, len(rows), _part_details(titles, sizes))
-                continue
-            if any(by_entrant):
-                first = by_entrant.index(not by_entrant[0])
-                self.refuse(
-                    _cell(index, first, column, name, given_as[first]),
-                    f"Either every tuple gives entrant for {name}, or none does: a column is "
-                    "filled by the entrant or by the task.",
-                )
-                continue
-            for row, value in enumerate(values):
+            values = [row.get(name) for row in rows]
+            for index, value in enumerate(values):
                 problem = _value_problem(wanted, value, self.paths)
                 if problem is not None:
-                    self.refuse(_cell(index, row, column, name, given_as[row]), problem)
+                    self.refuse(("runs", index, name), problem)
             self.repeated[name] = values
-        self.axes.append(_Axis(index, columns, rows, given_as, titles, sizes))
+        for name, entrant in self.entrant.items():
+            if entrant.parts and name not in self.task.columns:
+                self.refuse(
+                    ("inputs", name, ENTRANT, "parts"),
+                    f"No run takes a part of {name}. Give each run the part it takes, such as "
+                    f"{name}: 1.",
+                )
+
+    def _parts_run(self, name: str, entrant: EntrantInput) -> None:
+        """Each run's part of the entrant input `name`, a number from 1,
+        and every part taken by some run."""
+        if not entrant.parts:
+            first = next(index for index, row in enumerate(self.task.runs) if name in row)
+            self.refuse(
+                ("runs", first, name),
+                f"{name} is the entrant's and given once, so no run names it. List its parts "
+                "under its form to give it in parts.",
+            )
+            return
+        run: set[int] = set()
+        refused = False
+        for index, row in enumerate(self.task.runs):
+            value = row.get(name)
+            if _part_number(value, entrant.parts):
+                assert isinstance(value, int)
+                run.add(value)
+            else:
+                refused = True
+                self.refuse(
+                    ("runs", index, name),
+                    f"Give the number of one of {name}'s parts, 1 to {entrant.parts}.",
+                )
+        for number in range(1, entrant.parts + 1):
+            if number not in run and not refused:
+                self.refuse(
+                    ("inputs", name, ENTRANT, "parts", number - 1),
+                    f"No run takes part {number} of {name}. Give it a run, or remove it.",
+                )
 
     # 8.2: the runs
 
-    def make_runs(self, previous: RunsFile | None) -> list[Run]:
-        """Every combination of the axes' tuples, the first axis outermost,
-        each with its id; none while an axis is refused.
-        """
+    def make_runs(self) -> list[Run]:
+        """One run per entry of `runs`, in their order, or one run of an empty
+        key for a task that lists none, each with its id, a hash of its key;
+        none while an entry is refused."""
         if self.problems:
             return []
-        keyed: list[list[dict[str, object]]] = []
-        for axis in self.axes:
-            rows: list[dict[str, object]] = []
-            seen: dict[str, int] = {}
-            for number, row in enumerate(axis.rows):
-                cells = {
-                    name: Part(number + 1) if row[column] == ENTRANT else row[column]
-                    for column, name in axis.columns.items()
-                }
-                text = canonical(cells)
-                if text in seen:
-                    self.refuse(
-                        ("repeat", axis.index, "tuples", number),
-                        f"This tuple is the same as tuple {seen[text] + 1}, so their runs would "
-                        "share a key. List each tuple once.",
-                    )
-                seen.setdefault(text, number)
-                rows.append(cells)
-            keyed.append(rows)
-        if self.problems:
-            return []
-        count = math.prod(len(rows) for rows in keyed)
-        if count > MOST_RUNS:
+        rows = self.task.runs
+        if len(rows) > MOST_RUNS:
             self.refuse(
-                ("repeat",),
-                f"Every combination of these tuples is {count} runs, and a task can have at most "
-                f"{MOST_RUNS}. Give fewer tuples.",
+                ("runs",),
+                f"These are {len(rows)} runs, and a task can have at most {MOST_RUNS}. Give "
+                "fewer runs.",
             )
             return []
-        ids = dict(previous.ids) if previous is not None else {}
-        taken = [int(each[1:]) for each in ids.values() if each[1:].isdigit()]
-        following = max(taken, default=0) + 1
+        # In the workflow's order, as the request reads back from grade.yml.
+        columns = [name for name in self.workflow.inputs if name in self.task.columns]
+        seen: dict[str, int] = {}
         runs: list[Run] = []
-        titled = [axis.titles for axis in self.axes]
-        for combination, chosen in zip(
-            itertools.product(*keyed), itertools.product(*titled), strict=True
-        ):
-            key: dict[str, object] = {}
-            for part in combination:
-                key.update(part)
+        for index, row in enumerate(rows or [{}]):
+            key = {name: Part(row[name]) if name in self.entrant else row[name] for name in columns}
             text = canonical(key)
-            if text not in ids:
-                ids[text] = f"r{following}"
-                following += 1
-            present = tuple(chosen)
-            runs.append(Run(ids[text], key, False, present if any(present) else None))
-        self.ids = ids
+            if text in seen:
+                self.refuse(
+                    ("runs", index),
+                    f"This run is the same as run {seen[text] + 1}, so the two would share a "
+                    "key. List each run once.",
+                )
+            seen.setdefault(text, index)
+            runs.append(Run(run_id_of(text), key, False))
+        if self.problems:
+            return []
+        self.ids = {run.canonical: run.id for run in runs}
         return runs
 
     # 9.1: groups
@@ -313,7 +304,8 @@ class _Binder:
             if not picks:
                 self.refuse(
                     at,
-                    "Pick the group's runs by at least one repeated input, such as input: [1.in].",
+                    "Pick the group's runs by at least one input set for each run, such as "
+                    "input: [1.in].",
                 )
                 continue
             wanted: dict[str, list[object]] = {}
@@ -333,18 +325,20 @@ class _Binder:
         return found
 
     def _pick_problem(self, key: str, values: list[object]) -> str | None:
-        if key in self.entrant:
-            return (
-                f"{key} is filled by the entrant, and only what the task fills picks a "
-                "group's runs."
-            )
+        entrant = self.entrant.get(key)
+        if entrant is not None:
+            if not entrant.parts:
+                return f"{key} is the entrant's and given once, so it picks no runs."
+            if not values or not all(_part_number(each, entrant.parts) for each in values):
+                return f"Pick by the number of one of {key}'s parts, 1 to {entrant.parts}."
+            return None
         if key not in self.repeated:
             if key in self.workflow.inputs:
                 return (
-                    f"{key} is not repeated, so every run has the same {key}, and it picks "
-                    "nothing. Pick by a repeated input."
+                    f"{key} is not set for each run, so every run has the same {key}, and "
+                    "it picks nothing. Pick by an input set for each run."
                 )
-            return f"There is no repeated input called {key}."
+            return f"No run gives an input called {key}."
         if not values:
             return "Give at least one value."
         for value in values:
@@ -373,7 +367,7 @@ class _Binder:
     def _columns(self, manifests: Mapping[str, bytes]) -> tuple[dict[str, str | None], set[str]]:
         """Each column of a run, none for a number a fold may read and the
         reason for any other, and the columns that are text a formula may
-        read: `verdict` and a repeated input's text. A step's text output
+        read: `verdict` and the text of an input set for each run. A step's text output
         is shown with the run and is not among them.
         """
         columns: dict[str, str | None] = {}
@@ -396,7 +390,7 @@ class _Binder:
             else:
                 columns[name] = (
                     f"{name} is text, shown with its run, and a formula reads verdict "
-                    "and a repeated input's text."
+                    "and the text of an input set for each run."
                 )
         columns["verdict"] = "verdict is text, and this reads a number."
         texts.add("verdict")
@@ -543,13 +537,7 @@ class _Binder:
                 )
             if isinstance(self.settings.get(name), _Secret):
                 for use in uses:
-                    if not use.whole:
-                        self.refuse(
-                            at,
-                            f"{name} is a secret, and the workflow writes it into text at "
-                            f"{path_text(use.path)}. Give a secret whole, to a port of its own.",
-                        )
-                    elif not use.port.secret or use.port.type is not Type.TEXT:
+                    if not use.port.secret or use.port.type is not Type.TEXT:
                         self.refuse(
                             at,
                             f"{name} is a secret, and the workflow gives it at "
@@ -839,7 +827,7 @@ class _Binder:
                 self.refuse(at, f"{path}{where}: {problem['message']}")
 
     def _filled_with(self, name: str) -> list[str]:
-        """The task files an input is filled with, once or in each tuple."""
+        """The task files an input is filled with, once or in each run."""
         value = self.settings.get(name)
         if isinstance(value, str):
             return [value]
@@ -910,15 +898,18 @@ class _Binder:
             )
 
 
-def _part_details(
-    titles: list[str | None], sizes: list[int | None]
-) -> tuple[tuple[str | None, int], ...] | None:
-    """Each part's title and largest size, or none when no tuple of the
-    column names either. A tuple without its own size takes the default.
-    """
-    if all(title is None for title in titles) and all(size is None for size in sizes):
+def _part_details(form: Form) -> tuple[tuple[str | None, int], ...] | None:
+    """Each part's title and largest size, the input's own when the part
+    gives none, or none when no part gives either."""
+    parts = form.parts or []
+    if all(part.title is None and part.max_size is None for part in parts):
         return None
+    default = form.max_size if form.max_size is not None else DEFAULT_MAX_SIZE
     return tuple(
-        (title, size if size is not None else DEFAULT_MAX_SIZE)
-        for title, size in zip(titles, sizes, strict=True)
+        (part.title, part.max_size if part.max_size is not None else default) for part in parts
     )
+
+
+def _part_number(value: object, parts: int) -> bool:
+    """Whether `value` is the number of one of `parts` parts."""
+    return isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= parts

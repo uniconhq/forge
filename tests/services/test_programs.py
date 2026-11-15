@@ -1,16 +1,17 @@
 """A value a program of the task works out (`exec`, SIMPLER-CORE.md 14),
 beside one a manager enters (`entered`): the task saves, building the
-program in its save pipeline; a grading runs the program after the runs
-it reads, handing it their runs file through the door, and scores; a
-rejudge runs it again with every step, since nothing is reused (#625); a
-program that faults is retried once and then waits for staff, never the
-entrant's verdict; a change to its block regrades, the save saying the
-cost; a folder with no `program.yaml` is refused; and an entry outlives
-a regrade.
+program in its save pipeline; once a grading's run is read, the grading
+is done and its score run (`score.yml`) runs the program from its source
+over the grading's runs file, read through a link, its number kept on its
+own score row (Open question 27); a rejudge runs it again with every step,
+since nothing is reused (#625); a program that faults is retried once by
+itself and then waits for staff, never the entrant's verdict; a change to
+its block scores again, the save saying the cost; a folder with no
+`program.yaml` is refused; and an entry outlives a regrade.
 """
 
-import hashlib
 import json
+import uuid
 from collections.abc import Callable
 from fractions import Fraction
 from typing import Any
@@ -19,46 +20,53 @@ import pytest
 from sqlalchemy import select
 
 from forge.db.tables.entrants import Entrant
-from forge.domain.grading import GradingStatus
+from forge.domain.ci_files.task_file import SCORE_PATH
+from forge.domain.grading import SCORE_FILE, GradingStatus
+from forge.domain.ids import PublicationId, RunId
 from forge.domain.names import EntrantOwner
+from forge.domain.regrades import ValueChange
 from forge.domain.roles import Role
 from forge.runtime.setup import Setup
-from forge.services import entries, gradings, steps, submissions
+from forge.services import entrant_view, entries, gradings, regrades, run_read, submissions
+from forge.services.gradings import sweep
 from forge.services.task_save import Published
 from forge.settings import Settings
-from forge.testing import APP_URL, FORGE_URL, FakeClock
-from tests.services.conftest import Acme, organiser
+from forge.testing import APP_URL, FORGE_URL, FakeClock, job_ports, logged
+from tests.services.conftest import SPRING, Acme, organiser
 from tests.services.test_entries import REVIEWED
 from tests.services.test_pipelines import (
     BEFORE_CLOSE,
+    CHECK_FILES,
+    CHECKS,
     ISLANDS,
     LIVE,
+    _checks_run,
     _grading,
     _rows,
     _submit,
     _values,
 )
-from tests.services.test_run_task_saves import _errors
-from tests.services.test_run_task_saves import _save as _saved_as
-from tests.services.test_steps import (
+from tests.services.test_run_read import (
+    R1,
+    R2,
+    R3,
+    R4,
     Islands,
     Written,
     _batch,
-    _bearer,
     _built,
-    _download,
-    _finish,
+    _fake,
     _islands,
-    _job,
-    _mint,
-    _named,
     _outputs,
     _report,
     _row,
+    _run_of,
     _save,
     _step,
     _to_run,
 )
+from tests.services.test_run_task_saves import _errors
+from tests.services.test_run_task_saves import _save as _saved_as
 
 MEAN_YAML = b"reports:\n  mean: {better: higher, at_least: 0, at_most: 1}\n"
 MEAN_FILES = {"programs/mean/mean.py": b"print(0.75)\n", "programs/mean/program.yaml": MEAN_YAML}
@@ -98,16 +106,14 @@ def _reported(mean: object = 0.75, outcome: str = "accepted") -> Callable[..., W
     return write
 
 
-async def _checked(setup: Setup, acme: Acme, text: str = TEXT) -> Islands:
-    """islands as `text`, published in a running contest, its checker and
-    the program built in its save pipeline."""
-    islands = await _islands(setup, acme, text=text, contest=LIVE, files=MEAN_FILES)
+async def _checked(setup: Setup, acme: Acme, text: str = TEXT, contest: str = LIVE) -> Islands:
+    """islands as `text`, published in `contest`, a running one, its checker
+    and the program built in its save pipeline."""
+    islands = await _islands(setup, acme, text=text, contest=contest, files=MEAN_FILES)
     [save] = await _rows(setup, "save")
     assert await _to_run(setup, save.id, "save") == ["build-compare", "build-mean"]
     await _step(setup, acme, save.id, "save", "build-compare", _built())
-    built = await _step(setup, acme, save.id, "save", "build-mean", _built())
-    assert built["inputs"]["inputs"]["language"] == "python"
-    assert set(built["inputs"]["inputs"]["source"]) == {"folder"}
+    await _step(setup, acme, save.id, "save", "build-mean", _built())
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
     return islands
@@ -125,18 +131,48 @@ async def _ran(setup: Setup, acme: Acme, islands: Islands) -> tuple[Any, Any]:
 async def _runs(setup: Setup, acme: Acme, row: Any) -> None:
     """The row's runs done, every one accepted but r4, a wrong answer."""
     await _step(setup, acme, row.id, "grading", "solution", _batch())
-    await _step(
-        setup, acme, row.id, "grading", "compare", _batch({"r4": "wrong_answer"}, score=True)
-    )
+    await _step(setup, acme, row.id, "grading", "compare", _batch({R4: "wrong_answer"}, score=True))
 
 
-async def _again(setup: Setup, acme: Acme, row: Any, mean: Callable[..., Written]) -> Any:
+async def _again(setup: Setup, acme: Acme, row: Any, mean: Callable[..., Written]) -> GradingStatus:
     """Every step of a row run again, as nothing is reused (#625): the runs
-    as `_ran` did them, then the program as `mean` writes it; the program's
-    job."""
-    assert await _to_run(setup, row.id, "grading") == ["solution", "compare", "exec-mean"]
+    as `_ran` did them, then its score run's program as `mean` writes it;
+    where the row then stands."""
+    assert await _to_run(setup, row.id, "grading") == ["solution", "compare"]
     await _runs(setup, acme, row)
-    return await _step(setup, acme, row.id, "grading", "exec-mean", mean)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    return await _scored(setup, acme, row.id, mean)
+
+
+async def _scored(
+    setup: Setup,
+    acme: Acme,
+    row: uuid.UUID,
+    mean: Callable[..., Written],
+    check: int | None = None,
+) -> GradingStatus:
+    """The latest score run of `row`, or of its check `check`: its program
+    as `mean` writes it, then the run ended and swept; where `row` then
+    stands."""
+    [*_, score] = [
+        each
+        for each in await _rows(setup, "score")
+        if each.scored_id == row and each.scored_check == check
+    ]
+    await _step(setup, acme, score.id, "score", "exec-mean", mean)
+    await _report(setup, score.id, "score")
+    return GradingStatus((await _row(setup, row)).status)
+
+
+async def _taken_over(setup: Setup, acme: Acme) -> Any:
+    """The latest save row's steps built and its run read, the save then
+    taking over; the row."""
+    [*_, save] = await _rows(setup, "save")
+    for step in await _to_run(setup, save.id, "save"):
+        await _step(setup, acme, save.id, "save", step, _built())
+    assert await _report(setup, save.id, "save") is GradingStatus.DONE
+    await setup.settle()
+    return save
 
 
 async def _owner(setup: Setup) -> EntrantOwner:
@@ -159,40 +195,40 @@ async def test_a_task_with_a_program_and_an_entered_value_saves_grades_and_score
     clock.set(BEFORE_CLOSE)
     islands = await _checked(setup, acme)
     session, row = await _ran(setup, acme, islands)
-    assert await _to_run(setup, row.id, "grading") == ["exec-mean"]
-
-    access = await _mint(setup, row.id, "grading", "exec-mean")
-    job = await _job(setup, row.id, "exec-mean", access)
-    given = job["inputs"]["inputs"]
-    runs = _download(job, given["files"]["files"]["runs.json"]["file"])
-    sha256 = runs["url"].rpartition("/files/")[2]
-    served = await steps.step_file(setup, row.id, _named(access), sha256, _bearer(access))
-    # The program is compiled from its source in the step, never handed over built.
-    assert (given["language"], "program" in given) == ("python", False)
-    source = given["source"]["folder"]
-    assert f"{source}/mean.py" in {each["path"] for each in job["files"]}
-    assert (given["time_limit"], given["memory_limit"]) == (2, 256)
-    assert hashlib.sha256(served).hexdigest() == sha256 == runs["sha256"]
-    read = json.loads(served)
-    assert [(run["id"], run["verdict"], run["passed"]) for run in read["runs"]] == [
-        ("r1", "accepted", 1),
-        ("r2", "accepted", 1),
-        ("r3", "accepted", 1),
-        ("r4", "wrong_answer", 0),
-    ]
-    assert read["runs"][0] == {
-        "id": "r1",
-        "key": {"answer": "samples/1.ans", "input": "samples/1.in"},
-        "passed": 1,
-        "reports": {"memory_kb": 1500, "score": 1, "time_ms": 12},
-        "verdict": "accepted",
-    }
-    await _finish(setup, acme, row.id, "exec-mean", access, _reported(0.75)(job))
+    # The program is compiled from its source in the step, never handed over
+    # built, and reads the runs file of every run.
+    given = await job_ports(setup, islands.task, SCORE_PATH, "exec-mean")
+    assert (given["language"], given["source"], "program" in given) == (
+        "python",
+        {"task": "/programs/mean/"},
+        False,
+    )
+    assert (given["time_limit"], given["memory_limit"]) == ("2", "256")
+    assert given["files/runs.json"] == {"runs": [R1, R2, R3, R4]}
+    # The grading is done, its mean waiting for its score run, which reads
+    # its runs file through the link it is started with.
     assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    assert (await _organised(setup, acme, islands))["mean"] == "waiting"
+    [score] = await _rows(setup, "score")
+    assert (score.scored_id, score.scored_check) == (row.id, None)
+    started = _fake(setup).ci.runs[RunId(str(score.run_id))]
+    assert (started.dispatch.workflow, started.dispatch.submission) == (SCORE_FILE, None)
+    assert started.dispatch.results is not None
+    runs = json.loads(acme.fake.objects.get(started.dispatch.results))["runs"]
+    assert [(run["id"], run["verdict"]) for run in runs] == [
+        (R1, "accepted"),
+        (R2, "accepted"),
+        (R3, "accepted"),
+        (R4, "wrong_answer"),
+    ]
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
 
+    # The number is the score row's; the grading keeps its own run's result.
+    scored = (await _row(setup, score.id)).result
+    assert scored is not None and scored["values"] == {"mean": Fraction(3, 4)}
     result = (await _row(setup, row.id)).result
-    assert result is not None and result["values"] == {"mean": Fraction(3, 4)}
-    assert [run["id"] for run in result["runs"]] == ["r1", "r2", "r3", "r4"]
+    assert result is not None and "values" not in result
+    assert [run["id"] for run in result["runs"]] == [R1, R2, R3, R4]
     organised = await _organised(setup, acme, islands)
     assert (organised["mean"], organised["review"], organised["total"]) == (
         Fraction(3, 4),
@@ -212,8 +248,7 @@ async def test_a_task_with_a_program_and_an_entered_value_saves_grades_and_score
 
     # #625: the rejudge runs every step again, the program included.
     [again] = [each for each in await _rows(setup, "grading") if each.attempt == 2]
-    await _again(setup, acme, again, _reported(0.75))
-    assert await _report(setup, again.id, "grading") is GradingStatus.DONE
+    assert await _again(setup, acme, again, _reported(0.75)) is GradingStatus.DONE
     organised = await _organised(setup, acme, islands)
     assert (organised["mean"], organised["review"], organised["reviewed"]) == (
         Fraction(3, 4),
@@ -228,56 +263,164 @@ async def test_a_program_that_fails_is_retried_once_and_then_waits_for_staff(
     clock.set(BEFORE_CLOSE)
     islands = await _checked(setup, acme)
     _, row = await _ran(setup, acme, islands)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
 
-    await _step(setup, acme, row.id, "grading", "exec-mean", _reported(outcome="runtime_error"))
-    assert await _report(setup, row.id, "grading") is GradingStatus.SYSTEM_ERROR
+    failing = _reported(outcome="runtime_error")
+    assert await _scored(setup, acme, row.id, failing) is GradingStatus.DONE
     await setup.settle()
-    failed = await _row(setup, row.id)
+    [failed, retried] = await _rows(setup, "score")
     assert failed.error == "The step exec-mean faulted: The program of mean ended runtime_error."
-    assert failed.result is not None
-    assert {run["verdict"] for run in failed.result["runs"]} == {"accepted", "wrong_answer"}
-
-    [_, retried] = await _rows(setup, "grading")
+    assert (await _row(setup, row.id)).error is None
     assert (retried.attempt, retried.automatic) == (2, True)
-    # #625: the retry runs every step again. Its fault is the program's
-    # alone, so the grading is done and only the mean waits.
-    await _again(setup, acme, retried, _reported(None))
-    assert await _report(setup, retried.id, "grading") is GradingStatus.DONE
+    # The retry runs the program alone. Its fault too leaves the grading
+    # done, and only the mean waits.
+    assert await _scored(setup, acme, row.id, _reported(None)) is GradingStatus.DONE
     await setup.settle()
 
-    assert len(await _rows(setup, "grading")) == 2
+    assert len(await _rows(setup, "grading")) == 1
     assert (await _row(setup, retried.id)).error == (
         "The step exec-mean faulted: An accepted item's outputs leave out mean."
     )
+    ended = await _row(setup, row.id)
+    assert ended.result is not None
+    assert {run["verdict"] for run in ended.result["runs"]} == {"accepted", "wrong_answer"}
     assert (await _organised(setup, acme, islands))["mean"] == "waiting"
 
 
-async def test_a_change_to_a_programs_block_regrades_saying_the_programs_cost(
+async def test_a_change_to_a_programs_block_scores_again_saying_the_programs_cost(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     clock.set(BEFORE_CLOSE)
     islands = await _checked(setup, acme)
     _, row = await _ran(setup, acme, islands)
-    await _step(setup, acme, row.id, "grading", "exec-mean", _reported(0.75))
     assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
 
     changed = TEXT.replace("over: {runs: all}}", "over: {runs: all}, time_limit: 3}")
     saved = await _save(setup, acme, islands.task, {"task.yaml": changed.encode()})
 
-    assert saved.effect.runs_again[-1] == (
-        "The program of mean works out this value again for 1 submission, in a container each."
+    assert saved.effect.runs_again == (
+        "Once the save's check passes, 1 submission is scored again, running exec-mean again: "
+        "the inputs of the step exec-mean changed.",
+        "The program of mean works out this value again for 1 submission, in a container each.",
     )
     [_, save] = await _rows(setup, "save")
-    # #625: the save builds again, and the regrade runs every step.
     await _step(setup, acme, save.id, "save", "build-compare", _built())
     await _step(setup, acme, save.id, "save", "build-mean", _built())
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
-    [_, rerun] = await _rows(setup, "grading")
-    job = await _again(setup, acme, rerun, _reported(0.5))
-    assert job["inputs"]["inputs"]["time_limit"] == 3
-    assert await _report(setup, rerun.id, "grading") is GradingStatus.DONE
+    # Only the program runs again, in a score row of the same grading.
+    assert len(await _rows(setup, "grading")) == 1
+    [_, rescore] = await _rows(setup, "score")
+    assert (rescore.scored_id, rescore.attempt) == (row.id, 2)
+    assert rescore.publication_id == save.publication_id and rescore.regrade_id is not None
+    assert (await job_ports(setup, islands.task, SCORE_PATH, "exec-mean"))["time_limit"] == "3"
+    assert await _scored(setup, acme, row.id, _reported(0.5)) is GradingStatus.DONE
     assert (await _organised(setup, acme, islands))["mean"] == Fraction(1, 2)
+
+
+MEANS = LIVE + (
+    "leaderboards:\n"
+    "  means:\n"
+    "    title: Means\n"
+    "    columns:\n"
+    "      picked: {block: latest, from: {results: islands}}\n"
+    "      mean: {block: otherwise, of: [{value: [{column: picked}, mean]}, 0]}\n"
+    "    sort: [{mean: desc}]\n"
+    "    display: [mean]\n"
+)
+"""The running contest with a staff leaderboard of islands' latest mean."""
+
+
+async def test_a_rescore_is_read_with_its_numbers_before_and_after_wherever_a_regrade_is(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme, contest=MEANS)
+    _, row = await _ran(setup, acme, islands)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
+    changed = TEXT.replace("over: {runs: all}}", "over: {runs: all}, time_limit: 3}")
+    await _save(setup, acme, islands.task, {"task.yaml": changed.encode()})
+    await _taken_over(setup, acme)
+    [_, rescore] = await _rows(setup, "score")
+    assert rescore.regrade_id is not None
+    [running] = await regrades.latest(setup, acme.ada, SPRING)
+    assert (running.id, running.total, running.running) == (rescore.regrade_id, 1, True)
+
+    assert await _scored(setup, acme, row.id, _reported(0.5)) is GradingStatus.DONE
+
+    [ended] = await regrades.latest(setup, acme.ada, SPRING)
+    assert (ended.total, ended.graded, ended.running) == (1, 1, False)
+    [entry] = await regrades.gradings_of(setup, acme.ada, SPRING, rescore.regrade_id)
+    assert entry.grading.id == row.id
+    summary = await regrades.run_summary(setup, acme.ada, islands.task, rescore.regrade_id)
+    assert (summary.total, summary.running, summary.failed) == (1, 0, 0)
+    [submission] = summary.changed
+    assert submission.grading == row.id
+    assert ValueChange("mean", Fraction(3, 4), Fraction(1, 2)) in submission.values
+    assert summary.leaderboards is not None
+    [leaderboard] = summary.leaderboards
+    [line] = leaderboard.rows
+    assert [(cell.column, cell.before, cell.after) for cell in line.cells] == [
+        ("mean", Fraction(3, 4), Fraction(1, 2))
+    ]
+
+
+async def test_a_value_a_scores_only_save_adds_waits_for_its_score_row(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme)
+    _, row = await _ran(setup, acme, islands)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
+    added = TEXT.replace(
+        "    total:\n",
+        "    spread: {block: exec, program: programs/mean/, language: python, over: {runs: all}}\n"
+        "    total:\n",
+    ).replace("values: [st1, st2, total, mean]", "values: [st1, st2, total, mean, spread]")
+
+    await _save(setup, acme, islands.task, {"task.yaml": added.encode()})
+    await _taken_over(setup, acme)
+
+    assert len(await _rows(setup, "grading")) == 1
+    organised = await _organised(setup, acme, islands)
+    assert (organised["mean"], organised["spread"]) == (Fraction(3, 4), "waiting")
+    [_, rescore] = await _rows(setup, "score")
+    for step in await _to_run(setup, rescore.id, "score"):
+        await _step(setup, acme, rescore.id, "score", step, _reported(0.5))
+    await _report(setup, rescore.id, "score")
+    organised = await _organised(setup, acme, islands)
+    assert (organised["mean"], organised["spread"]) == (Fraction(1, 2), Fraction(1, 2))
+
+
+async def test_a_programs_change_grades_again_while_the_live_publications_regrade_is_owed(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme)
+    _, row = await _ran(setup, acme, islands)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
+    slower = TEXT.replace("  time_limit: 2\n", "  time_limit: 3\n")
+
+    async def lost(*_: object, **__: object) -> None:
+        return None
+
+    # The change to how the task grades takes over, but its regrade is lost.
+    monkeypatch.setattr(gradings, "regrade", lost)
+    await _save(setup, acme, islands.task, {"task.yaml": slower.encode()})
+    await _taken_over(setup, acme)
+    monkeypatch.undo()
+    changed = slower.replace("over: {runs: all}}", "over: {runs: all}, time_limit: 3}")
+    saved = await _save(setup, acme, islands.task, {"task.yaml": changed.encode()})
+    await _taken_over(setup, acme)
+
+    # Every step runs again, not the program alone.
+    assert [each.attempt for each in await _rows(setup, "grading")] == [1, 2]
+    assert [each.attempt for each in await _rows(setup, "score")] == [1]
+    assert not any("scored again" in line for line in saved.effect.runs_again)
 
 
 async def test_a_program_folder_with_no_program_yaml_is_refused_at_the_save(
@@ -312,11 +455,13 @@ async def test_a_programs_fault_with_no_retry_by_itself_holds_only_its_value_at_
     [row] = await _rows(setup, "grading")
     await _step(setup, acme, row.id, "grading", "solution", _batch())
     await _step(setup, acme, row.id, "grading", "compare", _batch(score=True))
-    await _step(setup, acme, row.id, "grading", "exec-mean", _reported(outcome="runtime_error"))
-
     assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+
+    failing = _reported(outcome="runtime_error")
+    assert await _scored(setup, acme, row.id, failing) is GradingStatus.DONE
     await setup.settle()
     assert len(await _rows(setup, "grading")) == 1
+    assert len(await _rows(setup, "score")) == 1
 
 
 SHOWN = (
@@ -336,29 +481,22 @@ async def test_a_shown_programs_fault_is_retried_once_then_holds_only_its_value(
     [row] = await _rows(setup, "grading")
     await _step(setup, acme, row.id, "grading", "solution", _batch())
     await _step(setup, acme, row.id, "grading", "compare", _batch(score=True))
-    await _step(setup, acme, row.id, "grading", "exec-mean", _reported(outcome="runtime_error"))
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
 
-    # The platform tries the program again by itself.
-    assert await _report(setup, row.id, "grading") is GradingStatus.SYSTEM_ERROR
+    # The platform tries the program again by itself, in a score run alone.
+    failing = _reported(outcome="runtime_error")
+    assert await _scored(setup, acme, row.id, failing) is GradingStatus.DONE
     await setup.settle()
-    [_, retried] = await _rows(setup, "grading")
+    [_, retried] = await _rows(setup, "score")
     assert (retried.attempt, retried.automatic) == (2, True)
-    # #625: the retry runs every step again.
-    assert await _to_run(setup, retried.id, "grading") == [
-        "solution",
-        "compare",
-        "exec-mean",
-    ]
-    await _step(setup, acme, retried.id, "grading", "solution", _batch())
-    await _step(setup, acme, retried.id, "grading", "compare", _batch(score=True))
-    await _step(setup, acme, retried.id, "grading", "exec-mean", _reported(outcome="runtime_error"))
-
-    assert await _report(setup, retried.id, "grading") is GradingStatus.DONE
+    assert await _to_run(setup, retried.id, "score") == ["exec-mean"]
+    assert await _scored(setup, acme, row.id, failing) is GradingStatus.DONE
     await setup.settle()
-    ended = await _row(setup, retried.id)
     # The reason is kept for staff; no retry is made of a row that is done.
-    assert ended.error == "The step exec-mean faulted: The program of mean ended runtime_error."
-    assert len(await _rows(setup, "grading")) == 2
+    assert (await _row(setup, retried.id)).error == (
+        "The step exec-mean faulted: The program of mean ended runtime_error."
+    )
+    assert len(await _rows(setup, "grading")) == 1
 
     organised = await _organised(setup, acme, islands)
     assert (organised["mean"], organised["st1"], organised["total"]) == ("waiting", 1, 100)
@@ -367,12 +505,153 @@ async def test_a_shown_programs_fault_is_retried_once_then_holds_only_its_value(
 
     # A staff retry runs every step again (#625).
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
-    await gradings.retry(setup, manager, retried.id)
+    await gradings.retry(setup, manager, row.id)
     await setup.settle()
     [*_, again] = await _rows(setup, "grading")
     await _step(setup, acme, again.id, "grading", "solution", _batch())
     await _step(setup, acme, again.id, "grading", "compare", _batch(score=True))
-    await _step(setup, acme, again.id, "grading", "exec-mean", _reported(0.5))
     assert await _report(setup, again.id, "grading") is GradingStatus.DONE
+    assert await _scored(setup, acme, again.id, _reported(0.5)) is GradingStatus.DONE
     await setup.settle()
     assert (await _organised(setup, acme, islands))["mean"] == Fraction(1, 2)
+
+
+async def test_each_check_of_a_save_is_scored_by_a_score_run_before_it_takes_over(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme)
+    good = CHECKS.replace("expect: {verdict: accepted, total: 100}", "expect: {mean: 0.75}")
+    files = {"task.yaml": (TEXT + good).encode(), **CHECK_FILES}
+    await _save(setup, acme, islands.task, files)
+    _, save = await _rows(setup, "save")
+    # A check copies no program: each check's numbers come from a score run.
+    assert "c1-exec-mean" not in await _to_run(setup, save.id, "save")
+    await _checks_run(setup, acme, save.id)
+    await _step(setup, acme, save.id, "save", "build-mean", _built())
+
+    assert await _report(setup, save.id, "save") is GradingStatus.RUNNING
+    scores = await _rows(setup, "score")
+    assert sorted((each.scored_id, each.scored_check) for each in scores) == [
+        (save.id, 1),
+        (save.id, 2),
+        (save.id, 3),
+    ]
+    [wrong] = [each for each in scores if each.scored_check == 2]
+    link = _fake(setup).ci.runs[RunId(str(wrong.run_id))].dispatch.results
+    assert link is not None
+    runs = json.loads(acme.fake.objects.get(link))["runs"]
+    assert {run["verdict"] for run in runs} == {"wrong_answer"}
+    assert await _scored(setup, acme, save.id, _reported(0.75), 1) is GradingStatus.RUNNING
+    assert await _scored(setup, acme, save.id, _reported(0.0), 2) is GradingStatus.RUNNING
+    assert await _scored(setup, acme, save.id, _reported(0.5), 3) is GradingStatus.DONE
+    await setup.settle()
+
+    ended = await _row(setup, save.id)
+    assert ended.result is not None
+    assert [check["values"]["mean"] for check in ended.result["checks"]] == [
+        Fraction(3, 4),
+        0,
+        Fraction(1, 2),
+    ]
+    assert [check["passed"] for check in ended.result["checks"]] == [True, True, True]
+    async with setup.unit_of_work() as ctx:
+        current = await entrant_view.task(ctx, islands.task)
+    assert current is not None and current.publication.id == save.publication_id
+
+
+async def test_a_save_row_two_sweeps_read_at_once_is_recorded_once(
+    setup: Setup,
+    acme: Acme,
+    spring: str,
+    clock: FakeClock,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme)
+    good = CHECKS.replace("expect: {verdict: accepted, total: 100}", "expect: {mean: 0.75}")
+    await _save(setup, acme, islands.task, {"task.yaml": (TEXT + good).encode(), **CHECK_FILES})
+    _, save = await _rows(setup, "save")
+    await _checks_run(setup, acme, save.id)
+    await _step(setup, acme, save.id, "save", "build-mean", _built())
+    _fake(setup).ci.begin(await _run_of(setup, save.id))
+    await sweep(setup)
+    reading = run_read.read
+    raced: list[bool] = []
+
+    async def read_while_another_sweeps(*args: Any) -> Any:
+        found = await reading(*args)
+        if not raced:
+            raced.append(True)
+            await sweep(setup)
+        return found
+
+    monkeypatch.setattr(run_read, "read", read_while_another_sweeps)
+
+    # The save row stays `running` once read, waiting for its checks'
+    # scores, so only its result tells the second read it moved.
+    assert await _report(setup, save.id, "save") is GradingStatus.RUNNING
+    assert raced
+    assert logged(caplog, "gradings.sweep_row_failed") == []
+    assert [each.attempt for each in await _rows(setup, "score")] == [1, 1, 1]
+
+
+async def _scoring_save(setup: Setup, acme: Acme) -> tuple[Islands, Any]:
+    """islands saved again with checks that expect a mean, its save row
+    waiting for each check's score row."""
+    islands = await _checked(setup, acme)
+    good = CHECKS.replace("expect: {verdict: accepted, total: 100}", "expect: {mean: 0.75}")
+    await _save(setup, acme, islands.task, {"task.yaml": (TEXT + good).encode(), **CHECK_FILES})
+    _, save = await _rows(setup, "save")
+    await _checks_run(setup, acme, save.id)
+    await _step(setup, acme, save.id, "save", "build-mean", _built())
+    return islands, save
+
+
+async def test_a_save_with_a_faulted_check_starts_no_score_row(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    _, save = await _scoring_save(setup, acme)
+    await _step(setup, acme, save.id, "save", "c2-compare", lambda job: {"outputs.json": b"{"})
+
+    assert await _report(setup, save.id, "save") is not GradingStatus.RUNNING
+    assert await _rows(setup, "score") == []
+
+
+async def test_a_later_save_cancels_the_score_rows_of_the_save_it_replaces(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands, save = await _scoring_save(setup, acme)
+    assert await _report(setup, save.id, "save") is GradingStatus.RUNNING
+
+    await _save(setup, acme, islands.task, {"task.yaml": TEXT.encode()})
+
+    assert (await _row(setup, save.id)).status == GradingStatus.CANCELLED
+    scores = await _rows(setup, "score")
+    assert {each.status for each in scores} == {GradingStatus.CANCELLED}
+
+
+async def test_a_score_row_of_a_cancelled_row_is_neither_started_nor_retried(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    _, save = await _scoring_save(setup, acme)
+    assert await _report(setup, save.id, "save") is GradingStatus.RUNNING
+    # Cancelled as a stop does that found its score rows held elsewhere.
+    async with setup.unit_of_work() as ctx:
+        held = await gradings.find(ctx, save.id, lock=True)
+        assert held is not None
+        gradings.finish(ctx, held, GradingStatus.CANCELLED)
+        late = await gradings.queue_score(ctx, held, PublicationId(held.publication_id), check=1)
+    await setup.settle()
+
+    failing = _reported(outcome="runtime_error")
+    await _scored(setup, acme, save.id, failing, 2)
+    await setup.settle()
+
+    assert (await _row(setup, late.id)).status == GradingStatus.CANCELLED
+    assert (await _row(setup, late.id)).run_id is None
+    assert [each.attempt for each in await _rows(setup, "score") if each.scored_check == 2] == [1]

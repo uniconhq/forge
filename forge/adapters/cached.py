@@ -16,7 +16,7 @@ from forge.domain.ids import OrgId
 from forge.domain.names import OrgProfile
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.port import Forge
-from forge.port.identity import AccountVisibility, IdentityPort, SignedIn
+from forge.port.identity import IdentityPort, SignedIn
 from forge.port.orgs import OrgPort
 
 TTL_SECONDS = 60.0
@@ -107,14 +107,12 @@ class CachedIdentity:
         password: str,
         *,
         must_change_password: bool,
-        visibility: AccountVisibility = "public",
     ) -> User:
         return await self._inner.create_user(
             username,
             email,
             password,
             must_change_password=must_change_password,
-            visibility=visibility,
         )
 
     async def mint_token(
@@ -231,7 +229,6 @@ class CachedForge:
         self.workflows = inner.workflows
         self.primitives = inner.primitives
         self.grading = inner.grading
-        self.computes = inner.computes
         self.objects = inner.objects
         self.packages = inner.packages
         self.uploads = inner.uploads

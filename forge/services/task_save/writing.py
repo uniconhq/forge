@@ -1,19 +1,20 @@
 from collections.abc import Collection, Mapping
+from typing import Any
 
+from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.content import ConflictToken, FileSet, WrittenEdit
 from forge.domain.definitions import CONTEST_FILE, ContestDefinition, parse_contest
 from forge.domain.errors import NotFound
 from forge.domain.identity import PLATFORM, Identity
 from forge.domain.ids import TaskId, VersionId
-from forge.domain.port_values import is_reserved
 from forge.domain.release import has_started
 from forge.domain.roles import contest_id_of, task_scope
 from forge.domain.yaml_models import InvalidDefinition, Problem
 from forge.log import get_logger
 from forge.runtime.context import Context
+from forge.services import task_files
 from forge.services.access import Organiser
-from forge.services.task_save.records import Checked, Draft
-from forge.services.task_save.sources import _content
+from forge.services.task_save.records import Draft
 
 log = get_logger(__name__)
 
@@ -37,22 +38,17 @@ async def _contest_running(ctx: Context, task: TaskId) -> bool:
     return contest is not None and has_started(contest, ctx.now)
 
 
-async def _plan_files(
-    ctx: Context, as_: Identity, task: TaskId, head: FileSet, checked: Checked
-) -> dict[str, bytes | None]:
-    """The plan the save writes, or a task's runs file, when it is new
-    or differs from the head's, and none for every other file under
-    `plans/` at the head, which the save removes.
-    """
-    compiled = checked.plan_files()
-    files: dict[str, bytes | None] = {}
-    for path, content in compiled.items():
-        if await _content(ctx, as_, task, path, head, {}) != content:
-            files[path] = content
-    for path in head.tokens:
-        if is_reserved(path) and path not in compiled:
-            files[path] = None
-    return files
+async def _built(
+    ctx: Context, task: TaskId, head: FileSet, request: Mapping[str, Any], facts: TaskFacts
+) -> dict[str, WrittenEdit]:
+    """Forge's files built from `request` and `facts`, each that differs from
+    the head's, and a removal of each the request no longer has."""
+    files = await task_files.files_at(ctx, PLATFORM, task, head.version)
+    return {
+        path: WrittenEdit(content, head.tokens.get(path))
+        for path, content in build_task(request, facts).items()
+        if content != files.get(path)
+    }
 
 
 async def _write(
@@ -61,21 +57,18 @@ async def _write(
     task: TaskId,
     head: FileSet,
     written: Mapping[str, WrittenEdit],
-    plans: Mapping[str, bytes | None],
     message: str,
 ) -> VersionId:
-    """Write the organiser's files and the plans as one change, and return
-    its version; with nothing to write, the head is the version. The
-    platform writes it, the only account a task's files are written by at
-    the forge (#443), with the organiser as its author, so the history is
+    """Write the save's files, forge's built ones among them, as one change,
+    and return its version; with nothing to write, the head is the version.
+    The platform writes it, the only account a task's files are written by
+    at the forge (#443), with the organiser as its author, so the history is
     theirs; `save` has checked they may.
     """
     files: dict[str, bytes | None] = {path: edit.content for path, edit in written.items()}
-    files.update(plans)
     if not files:
         return head.version
-    expected: dict[str, ConflictToken | None] = {path: head.tokens.get(path) for path in plans}
-    expected.update({path: edit.token for path, edit in written.items()})
+    expected: dict[str, ConflictToken | None] = {path: edit.token for path, edit in written.items()}
     return await ctx.forge.content.save_files(
         PLATFORM, task, files, expected=expected, message=message, author=organiser.user.id
     )

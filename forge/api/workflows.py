@@ -1,7 +1,7 @@
 """Workflows for a signed-in person: making one, the ones they may read,
 one as its page shows it, its definition at a version, its draft read and
-saved as values or as text, making a version, checking a definition on its
-own, who reads it, copying one, a version's inputs and outputs for drawing
+saved as its request, making a version, checking a definition on its
+own, copying one, a version's inputs and outputs for drawing
 it as a box, the types a wire into a port may carry, and the files a
 version was frozen with, listed and downloaded; the platform's primitives at
 each version for the palette; and the types they come back as.
@@ -17,7 +17,7 @@ from forge.domain.primitives import (
     Port,
     PrimitiveDeclaration,
 )
-from forge.domain.workflows import Visibility, Yanked
+from forge.domain.workflows import Yanked
 from forge.domain.yaml_models import Problem
 from forge.services.primitives import PrimitiveVersion
 from forge.services.primitives import listing as primitives
@@ -30,10 +30,8 @@ from forge.services.workflows import (
     SearchPage,
     VersionDefinition,
     WorkflowSummary,
-    WorkflowView,
     box,
     check,
-    check_values,
     complete_file,
     copy,
     create,
@@ -46,13 +44,9 @@ from forge.services.workflows import (
     read_file,
     read_version,
     save,
-    save_values,
     search,
-    set_visibility,
-    share,
     start_part_file,
     transfer_place,
-    unshare,
     unyank,
     version_download,
     version_files,
@@ -77,14 +71,11 @@ __all__ = [
     "Problem",
     "SearchPage",
     "VersionDefinition",
-    "Visibility",
     "WorkflowSummary",
-    "WorkflowView",
     "Yanked",
     "accepted_types",
     "box",
     "check",
-    "check_values",
     "complete_file",
     "copy",
     "create",
@@ -98,13 +89,9 @@ __all__ = [
     "read_file",
     "read_version",
     "save",
-    "save_values",
     "search",
-    "set_visibility",
-    "share",
     "start_part_file",
     "transfer_place",
-    "unshare",
     "unyank",
     "version_download",
     "version_files",

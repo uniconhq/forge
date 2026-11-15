@@ -10,10 +10,12 @@ from datetime import UTC, datetime
 from decimal import Decimal
 
 import pytest
+import yaml
 
 from forge.domain.definitions import parse_contest, parse_task
 from forge.domain.yaml_models import (
     InvalidDefinition,
+    dump_yaml,
     load_mapping,
     load_yaml,
     one_line,
@@ -168,6 +170,24 @@ def test_a_decimal_is_written_as_its_digits() -> None:
         "bound": Decimal(THIRTY_DIGITS),
         "id": "no",
     }
+
+
+@pytest.mark.parametrize(
+    ("value", "written"),
+    [
+        (Decimal("0.0000001"), "0.0000001"),
+        (Decimal("-2.5E-9"), "-0.0000000025"),
+        (Decimal("1E+2"), "100"),
+        (Decimal("1.5E+30"), "1500000000000000000000000000000"),
+    ],
+)
+def test_a_decimal_with_an_exponent_is_written_as_a_number_yaml_1_1_reads_too(
+    value: Decimal, written: str
+) -> None:
+    assert one_line(value) == written
+    assert load_yaml(dump_yaml({"a": value})) == {"a": value}
+    read = yaml.safe_load(dump_yaml({"a": value}))["a"]
+    assert isinstance(read, int | float) and Decimal(str(read)) == value
 
 
 def contest_starting(start: str) -> bytes:

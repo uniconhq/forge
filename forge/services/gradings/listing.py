@@ -1,13 +1,12 @@
 import uuid
 from collections import Counter
 from collections.abc import Sequence
-from datetime import datetime
 
-from sqlalchemy import ColumnElement, and_, exists, not_, or_, select, tuple_
+from sqlalchemy import ColumnElement, and_, exists, not_, or_, select
 from sqlalchemy.orm import aliased
 
 from forge.db.tables import Entrant, Grading
-from forge.db.tables.gradings import SAVE
+from forge.db.tables.gradings import FRONT
 from forge.domain.definitions import ContestDefinition
 from forge.domain.errors import (
     Forbidden,
@@ -40,8 +39,6 @@ from forge.services.gradings.records import (
     Submitter,
 )
 from forge.services.gradings.room import retry_limits
-from forge.services.gradings.row_state import _may_read_as, lost, status_of
-from forge.services.gradings.watchdog import notice
 
 log = get_logger(__name__)
 
@@ -59,7 +56,7 @@ async def list_gradings(
         (
             await ctx.db.execute(
                 select(Grading)
-                .where(Grading.task_id == task, Grading.pipeline != SAVE)
+                .where(Grading.task_id == task, FRONT)
                 .order_by(Grading.queued_at.desc(), Grading.id.desc())
                 .limit(max(1, min(limit, LIST_LIMIT)))
             )
@@ -69,9 +66,7 @@ async def list_gradings(
     )
     last = await latest_of(ctx, rows)
     goods = await last_goods(ctx, rows)
-    gone = await lost(ctx, rows)
-    await notice(ctx, [row for row in rows if row.id in last], gone)
-    limits = await retry_limits(ctx, [row for row in rows if row.id in last], gone)
+    limits = await retry_limits(ctx, [row for row in rows if row.id in last])
     return await entries(
         ctx,
         organiser,
@@ -80,7 +75,6 @@ async def list_gradings(
             record(
                 ctx,
                 row,
-                gone,
                 latest=row.id in last,
                 last_good=goods.get(row.id),
                 retry_limit=limits.get(row.id),
@@ -115,7 +109,7 @@ async def feed(
     contest.
     """
     observed = observed_tasks(organiser, contest)
-    where = [in_contest(contest, observed), Grading.pipeline != SAVE]
+    where = [in_contest(contest, observed), FRONT]
     if task is not None:
         if observed is not None and task not in observed:
             return ()
@@ -125,49 +119,39 @@ async def feed(
         return ()
     where.extend(whose)
     if status is not None:
-        where.append(_may_read_as(status, ctx.now))
+        where.append(Grading.status == status)
     if latest:
         where.append(_is_latest())
-    size = max(1, min(limit, LIST_LIMIT))
-    kept: list[GradingRecord] = []
-    after: tuple[datetime, uuid.UUID] | None = None
-    # Whether a `dispatched` row's run is lost is known only once the CI is
-    # asked, so a filter by status reads a page at a time until the page is
-    # full; the rest of what a status reads as is told in the query.
-    while len(kept) < size:
-        query = select(Grading).where(*where)
-        if after is not None:
-            query = query.where(tuple_(Grading.queued_at, Grading.id) < after)
-        rows = (
-            (
-                await ctx.db.execute(
-                    query.order_by(Grading.queued_at.desc(), Grading.id.desc()).limit(size)
-                )
+    rows = (
+        (
+            await ctx.db.execute(
+                select(Grading)
+                .where(*where)
+                .order_by(Grading.queued_at.desc(), Grading.id.desc())
+                .limit(max(1, min(limit, LIST_LIMIT)))
             )
-            .scalars()
-            .all()
         )
-        last = await latest_of(ctx, rows)
-        goods = await last_goods(ctx, rows)
-        gone = await lost(ctx, rows)
-        await notice(ctx, [row for row in rows if row.id in last], gone)
-        shown = [row for row in rows if status is None or status_of(ctx, row, gone) == status]
-        limits = await retry_limits(ctx, [row for row in shown if row.id in last], gone)
-        kept.extend(
+        .scalars()
+        .all()
+    )
+    last = await latest_of(ctx, rows)
+    goods = await last_goods(ctx, rows)
+    limits = await retry_limits(ctx, [row for row in rows if row.id in last])
+    return await entries(
+        ctx,
+        organiser,
+        contest,
+        [
             record(
                 ctx,
                 row,
-                gone,
                 latest=row.id in last,
                 last_good=goods.get(row.id),
                 retry_limit=limits.get(row.id),
             )
-            for row in shown
-        )
-        if len(rows) < size:
-            break
-        after = (rows[-1].queued_at, rows[-1].id)
-    return await entries(ctx, organiser, contest, kept[:size])
+            for row in rows
+        ],
+    )
 
 
 @action
@@ -177,13 +161,13 @@ async def queue_depth(ctx: Context, organiser: Organiser, contest: ContestId) ->
     in one go. `Forbidden` for someone holding no role in the contest.
     """
     observed = observed_tasks(organiser, contest)
-    failing = and_(_is_latest(), _may_read_as(GradingStatus.SYSTEM_ERROR, ctx.now))
+    failing = and_(_is_latest(), Grading.status == GradingStatus.SYSTEM_ERROR)
     rows = (
         (
             await ctx.db.execute(
                 select(Grading).where(
                     in_contest(contest, observed),
-                    Grading.pipeline != SAVE,
+                    FRONT,
                     or_(Grading.status.in_(WAITING), failing),
                 )
             )
@@ -192,9 +176,7 @@ async def queue_depth(ctx: Context, organiser: Organiser, contest: ContestId) ->
         .all()
     )
     last = await latest_of(ctx, rows)
-    gone = await lost(ctx, rows)
-    await notice(ctx, [row for row in rows if row.id in last], gone)
-    read = [(row, status_of(ctx, row, gone)) for row in rows]
+    read = [(row, GradingStatus(row.status)) for row in rows]
     counted = Counter(status for _, status in read)
     failed = sum(
         1 for row, status in read if status is GradingStatus.SYSTEM_ERROR and row.id in last

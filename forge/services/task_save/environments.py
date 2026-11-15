@@ -1,58 +1,22 @@
-"""Read the platform-written lock and wire each exec step's own languages."""
+"""Read the lock `task.yaml` holds and wire each exec step's own languages."""
 
 import json
 from collections.abc import Mapping
 from dataclasses import replace
 
-from forge.domain.content import FileSet, WrittenEdit
 from forge.domain.environment import (
-    LOCK_PATH,
     PLATFORMS,
     Environment,
     EnvironmentLock,
     LanguageLock,
     fingerprint,
 )
-from forge.domain.environment_plan import with_environment
-from forge.domain.errors import NotFound
-from forge.domain.identity import Identity
 from forge.domain.ids import TaskId, VersionId
-from forge.domain.plan_basics import PLAN_PATH, Snapshot
-from forge.domain.run_plan import RunPlan
+from forge.domain.run_plan import Snapshot, compared_of
+from forge.domain.run_plan.environment_plan import with_environment
 from forge.domain.run_task.models import EntrantInput
 from forge.runtime.context import Context
-from forge.services.task_save.sources import _content
-
-
-async def matching(
-    ctx: Context,
-    as_: Identity,
-    task: TaskId,
-    head: FileSet,
-    written: Mapping[str, WrittenEdit],
-    asked: Environment | None,
-) -> EnvironmentLock | None:
-    if asked is None:
-        return None
-    raw = await _content(ctx, as_, task, LOCK_PATH, head, written)
-    if raw is None:
-        return None
-    try:
-        lock = EnvironmentLock.model_validate_json(raw)
-    except ValueError:
-        return None
-    expected = asked.requirements()
-    if set(lock.platforms) != set(PLATFORMS):
-        return None
-    for languages in lock.platforms.values():
-        if set(languages) != set(expected):
-            return None
-        if any(
-            not entry.conda or entry.asked != expected[language]
-            for language, entry in languages.items()
-        ):
-            return None
-    return lock
+from forge.services import task_files
 
 
 def anticipated(
@@ -86,15 +50,12 @@ def anticipated(
             for platform in PLATFORMS
         }
     )
-    plan = with_environment(RunPlan.from_bytes(snapshot.plans[PLAN_PATH]), lock, entrant)
-    return replace(snapshot, plans={**snapshot.plans, PLAN_PATH: plan.to_bytes()})
+    assert snapshot.plan is not None
+    plan = with_environment(snapshot.plan, lock, entrant)
+    return replace(snapshot, plan=plan, compared=compared_of(plan))
 
 
-async def at(
-    ctx: Context, as_: Identity, task: TaskId, version: VersionId
-) -> EnvironmentLock | None:
-    try:
-        file = await ctx.forge.content.read_file(as_, task, LOCK_PATH, at=version)
-        return EnvironmentLock.model_validate_json(file.content)
-    except NotFound, ValueError:
-        return None
+async def at(ctx: Context, task: TaskId, version: VersionId) -> EnvironmentLock | None:
+    """The task's `lock.json` at `version`."""
+    lock = (await task_files.read_at(ctx, task, version)).lock
+    return EnvironmentLock.model_validate(lock) if lock is not None else None

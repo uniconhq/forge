@@ -17,7 +17,6 @@ from forge.domain.grading import GradingStatus
 from forge.domain.identity import PLATFORM
 from forge.domain.roles import Scope
 from forge.domain.types import Type
-from forge.domain.workflows import Visibility
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
 from forge.services import contest_home, entrant_view, landing, submissions
@@ -30,8 +29,8 @@ from tests.services.test_pipelines import (
     _rows,
     _submit,
 )
-from tests.services.test_run_task_saves import TASKS
-from tests.services.test_steps import _batch, _built, _report, _save, _step
+from tests.services.test_run_read import R3, _batch, _built, _report, _save, _step
+from tests.services.test_run_task_saves import TASKS, _workflow_files
 from tests.test_run_task import ISLANDS_ALWAYS, deployed
 
 SHOWN = TASKS["islands"][0].replace(
@@ -62,7 +61,7 @@ async def test_the_task_page_lists_the_runs_and_settings_shown_now_and_serves_th
         ("sample_tests", 1),
         ("sample_tests", 2),
     ]
-    assert page.runs[0]["tuples"][0]["key"] == {
+    assert page.runs[0]["key"] == {
         "input": {"file": "samples/1.in"},
         "answer": {"file": "samples/1.ans"},
     }
@@ -142,7 +141,7 @@ async def test_the_owner_fetches_the_input_of_the_first_run_their_submission_did
     islands = await _checked(setup, acme, FIRST)
     session = await _submit(setup, acme, islands)
     [early] = await _rows(setup, "grading")
-    await _step(setup, acme, early.id, "grading", "solution", _batch({"r3": "wrong_answer"}))
+    await _step(setup, acme, early.id, "grading", "solution", _batch({R3: "wrong_answer"}))
     await _step(setup, acme, early.id, "grading", "compare", _batch(score=True))
     await _report(setup, early.id, "grading")
     await setup.settle()
@@ -254,9 +253,9 @@ inputs:
   memory_limit: 256
   judge_time_limit: 3
   judge_memory_limit: 256
-repeat:
-  - inputs: [input]
-    tuples: [tests/1.in, tests/2.in]
+runs:
+  - {input: tests/1.in}
+  - {input: tests/2.in}
 scoring:
   values:
     solved: {block: min, over: {runs: all}, of: {run: [all, passed]}}
@@ -274,7 +273,7 @@ async def test_the_preview_takes_an_output_given_once_under_its_ports_name(
     clock.set(BEFORE_CLOSE)
     task = await make_task(setup, acme, "guess")
     workflow = await acme.fake.workflows.create_workflow(
-        PLATFORM, "unicon", "game", deployed("unicon/interactive@v4")[1], Visibility.PUBLIC
+        PLATFORM, "unicon", "game", _workflow_files(deployed("unicon/interactive@v4")[1])
     )
     await acme.fake.workflows.create_workflow_version(PLATFORM, workflow, "v1")
     await _save(

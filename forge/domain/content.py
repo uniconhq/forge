@@ -13,41 +13,69 @@ a `FileSet` is every file of a place at one version, by path, with its
 token. A file that is an upload carries its `UploadInfo`, read from the
 pointer its commit holds (`forge.domain.uploads.upload_info`). `check_path`
 is the rule every path a person names passes before it reaches the port:
-plain segments joined by `/`, relative to the place; `path_problem` says
-what is wrong with a path written into a task or a workflow, to the person
-who wrote it. `has_path` is how a path ending in `/` names a folder, there
-when some file is under it.
+plain segments joined by `/`, relative to the place, and
+`check_written_path` keeps a written one out of the CI's folders;
+`path_problem` says what is wrong with a path written into a task or a
+workflow, to the person who wrote it. `has_path` is how a path ending in `/`
+names a folder, there when some file is under it.
 """
 
+import hashlib
 import uuid
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Literal
 
 from forge.domain.errors import InvalidPath
 from forge.domain.ids import VersionId
 
 Files = dict[str, bytes]
 
-UNSAFE_CHARACTERS = frozenset('\\?#%:*"<>|')
+UNSAFE_CHARACTERS = frozenset('\\?#%:*"<>|[')
+"""Characters a URL or git reads as something else: `[` starts a range in
+the patterns a step's checkout fetches by, as `!` does a negation at a
+path's start."""
 
 
 def check_path(path: str) -> str:
     """`path` when it is a plain relative path, and `InvalidPath` otherwise:
-    no empty, `.` or `..` segment, no leading `/`, and no backslash, control
-    character or character a URL or git reads as something else.
+    no empty, `.` or `..` segment, no leading `/` or `!`, and no backslash,
+    control character or character a URL or git reads as something else.
     """
     segments = path.split("/")
     if (
         not path
+        or path.startswith("!")
         or any(segment in ("", ".", "..") for segment in segments)
         or any(character in UNSAFE_CHARACTERS or ord(character) < 32 for character in path)
     ):
         raise InvalidPath(
             f"{path!r} cannot be used as a file's path. Give a path inside the task or "
             "contest, with no empty, . or .. parts.",
+            path=path,
+        )
+    return path
+
+
+CI_FOLDERS = frozenset({".forgejo", ".gitea", ".github"})
+"""The folders Forgejo reads workflows from, which forge alone writes."""
+
+
+def in_ci_folder(path: str) -> bool:
+    """Whether `path` is in, or is, a folder the CI reads workflows from."""
+    return path.split("/", 1)[0] in CI_FOLDERS
+
+
+def check_written_path(path: str) -> str:
+    """`path` when a person may name it for a file to be written:
+    `check_path`'s, outside the folders the CI reads workflows from.
+    """
+    if in_ci_folder(check_path(path)):
+        raise InvalidPath(
+            f"{path!r} cannot be written: Unicon keeps the folders "
+            f"{', '.join(sorted(CI_FOLDERS))} for itself.",
             path=path,
         )
     return path
@@ -79,6 +107,8 @@ def path_problem(
         return "No part of the path can start or end with a space."
     if any(ord(character) < 32 or ord(character) == 127 for character in value):
         return "The path cannot hold a control character, such as a tab or a new line."
+    if "[" in value or value.startswith("!"):
+        return "The path cannot hold [ or start with !, which Git reads as a pattern."
     if folder is True and not value.endswith("/"):
         return "This is a folder, so its path ends with /, such as data/."
     if folder is False and value.endswith("/"):
@@ -111,6 +141,18 @@ class ConflictToken(str):
     """Names the state of one file as it was read. Opaque above the port."""
 
     __slots__ = ()
+
+
+def blob_id(content: bytes) -> ConflictToken:
+    """The id git gives a file holding `content`, which is its token."""
+    return ConflictToken(hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest())
+
+
+def joint_token(tokens: Mapping[str, str]) -> ConflictToken:
+    """One token for several files read together, by path, a missing one's
+    as empty, so a write over a change to any of them is a conflict."""
+    joined = "\n".join(f"{path}:{token}" for path, token in sorted(tokens.items()))
+    return ConflictToken(hashlib.sha256(joined.encode()).hexdigest())
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,7 +197,8 @@ class TreeEntry:
     `token` is the file's `ConflictToken`, as a read gives it, plain text so the
     entry is served as it is; `start` is how a small text
     file begins (`start_of`), none for any other file and for an upload,
-    whose commit holds only the pointer to its bytes.
+    whose commit holds only the pointer to its bytes. `forge` marks a file
+    or folder forge writes itself, which a person reads but never changes.
     """
 
     path: str
@@ -165,6 +208,7 @@ class TreeEntry:
     version: VersionId | None = None
     token: str | None = None
     start: str | None = None
+    forge: bool = False
 
 
 UNTOKENED_REMOVAL = (
@@ -224,26 +268,15 @@ class Uploaded:
     upload: uuid.UUID
 
 
-VALUES_ONLY = "Only a task's task.yaml and a contest's contest.yaml take values."
-
-
-@dataclass(frozen=True, slots=True)
-class Values:
-    """A settings file's new values, as a form sends them: the save writes
-    them into the file as it is, keeping what they leave alone."""
-
-    values: Mapping[str, Any]
-
-
 @dataclass(frozen=True, slots=True)
 class Edit:
     """One file as a save writes it: its new content, either typed text the
-    save carries, an upload the forge already holds or a form's values, or
-    none to remove the file, and the token it was read with, or none for a
+    save carries or an upload the forge already holds, or none to remove the
+    file, and the token it was read with, or none for a
     file the save creates. A removal always carries its token.
     """
 
-    content: bytes | Uploaded | Values | None
+    content: bytes | Uploaded | None
     token: ConflictToken | None = None
 
 
@@ -262,8 +295,8 @@ class WrittenEdit:
 @dataclass(frozen=True, slots=True)
 class FileSet:
     """Every file of a place at one version, by path, each with its token,
-    and the size in bytes of each the forge gave one for. A folder is there
-    exactly when some file is under it.
+    its git blob id (`blob_id`), and the size in bytes of each the forge
+    gave one for. A folder is there exactly when some file is under it.
     """
 
     version: VersionId

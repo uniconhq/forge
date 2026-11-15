@@ -12,7 +12,6 @@ on the outermost box, with `step` holding the path.
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
-from forge.domain.port_values import scalar_to_text
 from forge.domain.primitives import Port
 from forge.domain.run_workflow import RunWorkflowCheck
 from forge.domain.workflow_definition import (
@@ -23,7 +22,6 @@ from forge.domain.workflow_definition import (
     RunOutput,
     RunStep,
     RunWorkflow,
-    references,
     whole_reference,
 )
 from forge.domain.yaml_models import Path, Problem
@@ -111,66 +109,31 @@ class _Rewrite:
         except BadReference as bad:
             self._bad(str(bad))
             return raw
-        if whole is not None:
-            return self.whole(whole, raw)
-        try:
-            found = references(raw)
-        except BadReference as bad:
-            self._bad(str(bad))
-            return raw
-        if not found:
-            return raw
-        parts: list[str] = []
-        last = 0
-        for match, reference in found:
-            parts.append(raw[last : match.start()])
-            parts.append(self.in_text(reference, match.group(0)))
-            last = match.end()
-        parts.append(raw[last:])
-        return "".join(parts)
+        return raw if whole is None else self.whole(whole, raw)
 
     def whole(self, reference: Reference, raw: str) -> object:
         if reference.kind == "inputs":
-            return self._input(reference.name, raw, whole=True)
+            return self._input(reference.name, raw)
         if reference.kind == "steps":
             return self._step(reference, raw)
         if reference.kind == "workflow" and self.pin:
             return str(replace(reference, pin=self.pin))
         return raw
 
-    def in_text(self, reference: Reference, raw: str) -> str:
-        if reference.kind == "inputs":
-            given = self._input(reference.name, raw, whole=False)
-            return "" if given is _DROP else str(given)
-        if reference.kind == "steps":
-            rewritten = self._step(reference, raw)
-            return rewritten if isinstance(rewritten, str) else raw
-        if reference.kind == "workflow" and self.pin:
-            return str(replace(reference, pin=self.pin))
-        return raw
-
-    def _input(self, name: str, raw: str, *, whole: bool) -> object:
+    def _input(self, name: str, raw: str) -> object:
         if self.given is None:
             return raw
-        if name not in self.given:
-            return _DROP if whole else ""
-        given = self.given[name]
-        if whole:
-            return given
-        if isinstance(given, str):
-            try:
-                if whole_reference(given, flat=True) is not None:
-                    return given
-            except BadReference:
-                pass
-        return scalar_to_text(given)
+        return self.given.get(name, _DROP)
 
     def _step(self, reference: Reference, raw: str) -> object:
         step_id = reference.name
         use = self._use(step_id)
         if use is not None and use in self.inners:
             if reference.program is not None:
-                self._bad(f"A box gives only its outputs, as ${{{{ steps.{step_id}.<output> }}}}.")
+                self._bad(
+                    "A nested workflow gives only its outputs, as "
+                    f"${{{{ steps.{step_id}.<output> }}}}."
+                )
                 return raw
             named = _from(self.inners[use].outputs.get(reference.output or ""))
             if named is None:

@@ -130,10 +130,8 @@ async def test_a_contestants_whole_path_to_a_graded_submission(
     )
     [read] = await submissions.mine(one, await guard(), entered.task)
     assert read.number == made.number
-    assert any(
-        "UNICON_SUBMISSION_COMMIT" in call.arguments["variables"]
-        for call in acme.fake.calls_to("start_pipeline")
-    )
+    assert made.grading is not None
+    assert [call.arguments["grading"] for call in acme.fake.calls_to("start")] == [made.grading.id]
 
 
 async def test_an_organiser_reads_the_gradings_of_a_task(

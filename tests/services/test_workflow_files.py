@@ -38,7 +38,7 @@ async def test_files_are_uploaded_saved_together_and_frozen(setup: Setup, acme: 
         bob,
         "bob",
         "tuned",
-        draft.text,
+        draft.request,
         draft.token,
         changes={"scorer/main.py": Edit(Uploaded(slot.id))},
     )
@@ -55,7 +55,7 @@ async def test_files_are_uploaded_saved_together_and_frozen(setup: Setup, acme: 
         bob,
         "bob",
         "tuned",
-        saved.text,
+        saved.request,
         saved.token,
         changes={"scorer/main.py": Edit(None, file.token)},
     )
@@ -79,7 +79,7 @@ async def test_file_changes_conflict_atomically_and_need_write_access(
         bob,
         "bob",
         "tuned",
-        draft.text,
+        draft.request,
         draft.token,
         changes={"scorer/main.py": Edit(b"first")},
     )
@@ -89,7 +89,7 @@ async def test_file_changes_conflict_atomically_and_need_write_access(
             bob,
             "bob",
             "tuned",
-            saved.text + "# change\n",
+            saved.request | {"description": "change"},
             saved.token,
             changes={"scorer/main.py": Edit(b"second")},
         )
@@ -100,19 +100,20 @@ async def test_file_changes_conflict_atomically_and_need_write_access(
             bob,
             "bob",
             "tuned",
-            saved.text,
+            saved.request,
             saved.token,
             changes={"scorer/main.py": Edit(None)},
         )
     ada = await signed_in(setup, acme.fake, 7)
     with pytest.raises(Forbidden):
         await workflows.file_slot(setup, ada, "bob", "tuned", path="x", size=1, sha256="0" * 64)
-    with pytest.raises(NotFound):
+    with pytest.raises(Forbidden):
         await workflows.files(setup, ada, "bob", "tuned", "")
 
 
 async def test_uploaded_manifests_are_checked_as_bytes(setup: Setup, acme: Acme) -> None:
-    from forge.domain.workflow_definition import WORKFLOW_FILE
+    from forge.domain.ci_files.main_file import MAIN_FILE
+    from forge.domain.workflow_definition import VALUES_FILE
     from forge.port.uploads import WorkflowPlace
     from forge.testing import CLASSIC
 
@@ -122,7 +123,7 @@ async def test_uploaded_manifests_are_checked_as_bytes(setup: Setup, acme: Acme)
     place = WorkflowPlace(WorkflowId("bob/tuned"))
     changes = {}
     for path, content in CLASSIC.items():
-        if path == WORKFLOW_FILE:
+        if path in (MAIN_FILE, VALUES_FILE):
             continue
         digest, size = acme.fake.uploads.put(place, content)
         slot = await workflows.file_slot(
@@ -140,7 +141,7 @@ async def test_uploaded_manifests_are_checked_as_bytes(setup: Setup, acme: Acme)
         bob,
         "bob",
         "tuned",
-        CLASSIC[WORKFLOW_FILE].decode(),
+        draft.request,
         draft.token,
         changes=changes,
     )
@@ -152,13 +153,63 @@ async def test_uploaded_manifests_are_checked_as_bytes(setup: Setup, acme: Acme)
     )
 
 
-@pytest.mark.parametrize("path", ["../x", ".git/config", "scorer/.gitattributes", "workflow.yaml"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "../x",
+        ".git/config",
+        "scorer/.gitattributes",
+        ".forgejo/workflows/a.yml",
+        ".gitea/workflows/a.yml",
+        ".github/workflows/a.yml",
+    ],
+)
 async def test_reserved_file_paths_are_refused(setup: Setup, acme: Acme, path: str) -> None:
     from forge.domain.errors import InvalidPath
 
     bob = await _own(setup, acme)
     with pytest.raises((InvalidInputs, InvalidPath)):
         await workflows.file_slot(setup, bob, "bob", "tuned", path=path, size=1, sha256="0" * 64)
+
+
+async def test_the_files_forge_writes_are_listed_marked(setup: Setup, acme: Acme) -> None:
+    bob = await _own(setup, acme)
+    draft = await workflows.read_draft(setup, bob, "bob", "tuned")
+    assert draft is not None
+    await workflows.save(
+        setup,
+        bob,
+        "bob",
+        "tuned",
+        draft.request,
+        draft.token,
+        changes={"scorer/values.yaml": Edit(b"a: 1\n")},
+    )
+
+    top = await workflows.files(setup, bob, "bob", "tuned", "")
+    inner = await workflows.files(setup, bob, "bob", "tuned", "scorer")
+
+    assert {entry.path for entry in (*top, *inner) if entry.forge} == {".forgejo", "values.yaml"}
+    assert [entry.path for entry in inner] == ["scorer/values.yaml"]
+
+
+async def test_a_save_into_a_folder_the_ci_reads_is_refused(setup: Setup, acme: Acme) -> None:
+    from forge.domain.errors import InvalidPath
+
+    bob = await _own(setup, acme)
+    draft = await workflows.read_draft(setup, bob, "bob", "tuned")
+    assert draft is not None
+    for folder in (".forgejo", ".gitea", ".github"):
+        with pytest.raises(InvalidPath):
+            await workflows.save(
+                setup,
+                bob,
+                "bob",
+                "tuned",
+                draft.request,
+                draft.token,
+                changes={f"{folder}/workflows/run.yml": Edit(b"on: push\n")},
+            )
 
 
 async def test_an_upload_is_for_one_person_workflow_and_path(setup: Setup, acme: Acme) -> None:
@@ -181,12 +232,18 @@ async def test_an_upload_is_for_one_person_workflow_and_path(setup: Setup, acme:
             bob,
             "bob",
             "tuned",
-            draft.text,
+            draft.request,
             draft.token,
             changes={"y": Edit(Uploaded(slot.id))},
         )
     await workflows.save(
-        setup, bob, "bob", "tuned", draft.text, draft.token, changes={"x": Edit(Uploaded(slot.id))}
+        setup,
+        bob,
+        "bob",
+        "tuned",
+        draft.request,
+        draft.token,
+        changes={"x": Edit(Uploaded(slot.id))},
     )
 
 
@@ -197,7 +254,6 @@ async def test_a_versions_files_are_listed_and_downloaded_by_whoever_reads_it(
 
     from forge.domain.content import EntryKind
     from forge.domain.errors import InvalidPath
-    from forge.domain.workflows import Visibility
 
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
@@ -220,7 +276,7 @@ async def test_a_versions_files_are_listed_and_downloaded_by_whoever_reads_it(
         bob,
         "bob",
         "tuned",
-        draft.text,
+        draft.request,
         draft.token,
         changes={"scorer/main.py": Edit(Uploaded(slot.id)), "tests/1.in": Edit(b"1 2\n")},
     )
@@ -232,7 +288,7 @@ async def test_a_versions_files_are_listed_and_downloaded_by_whoever_reads_it(
         bob,
         "bob",
         "tuned",
-        saved.text,
+        saved.request,
         saved.token,
         changes={"tests/2.in": Edit(b"3 4\n")},
     )
@@ -246,11 +302,6 @@ async def test_a_versions_files_are_listed_and_downloaded_by_whoever_reads_it(
     assert await acme.fake.workflows.fetch(opened) == content
 
     ada = await signed_in(setup, acme.fake, 7)
-    with pytest.raises(NotFound):
-        await workflows.version_files(setup, ada, "bob/tuned@v1", "")
-    with pytest.raises(NotFound):
-        await workflows.version_download(setup, ada, "bob/tuned@v1", "tests/1.in")
-    await workflows.set_visibility(setup, bob, "bob", "tuned", Visibility.PUBLIC)
     assert [
         entry.path for entry in await workflows.version_files(setup, ada, "bob/tuned@v1", "tests")
     ] == ["tests/1.in"]
@@ -267,7 +318,6 @@ async def test_a_drafts_file_is_downloaded_by_whoever_may_change_the_workflow(
     setup: Setup, acme: Acme
 ) -> None:
     from forge.domain.errors import InvalidPath
-    from forge.domain.workflows import Visibility
 
     bob = await _own(setup, acme)
     draft = await workflows.read_draft(setup, bob, "bob", "tuned")
@@ -277,7 +327,7 @@ async def test_a_drafts_file_is_downloaded_by_whoever_may_change_the_workflow(
         bob,
         "bob",
         "tuned",
-        draft.text,
+        draft.request,
         draft.token,
         changes={"tests/1.in": Edit(b"1 2\n")},
     )
@@ -289,7 +339,7 @@ async def test_a_drafts_file_is_downloaded_by_whoever_may_change_the_workflow(
         bob,
         "bob",
         "tuned",
-        saved.text,
+        saved.request,
         saved.token,
         changes={"tests/2.in": Edit(b"3 4\n")},
     )
@@ -302,8 +352,5 @@ async def test_a_drafts_file_is_downloaded_by_whoever_may_change_the_workflow(
 
     # Reading the workflow is not enough: its draft is its writers'.
     ada = await signed_in(setup, acme.fake, 7)
-    with pytest.raises(NotFound):
-        await workflows.draft_download(setup, ada, "bob", "tuned", "tests/1.in")
-    await workflows.set_visibility(setup, bob, "bob", "tuned", Visibility.PUBLIC)
     with pytest.raises(Forbidden):
         await workflows.draft_download(setup, ada, "bob", "tuned", "tests/1.in")

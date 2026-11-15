@@ -4,7 +4,9 @@ the one setup the process holds and every action opens its unit of work on
 it; `ready` asks its database; `stop` tears it down; `public_url` is where
 the platform is served. Every piece of work is done by the request that asks
 for it, but for the few a request starts on its way out without waiting
-(`Context.in_background`), which `stop` cuts short. Nothing runs on a timer.
+(`Context.in_background`), which `stop` cuts short, and the sweep of the
+gradings, which the hosting process runs on a timer
+(`forge.api.gradings.sweeping`).
 """
 
 import asyncio

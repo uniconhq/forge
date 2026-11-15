@@ -1,15 +1,14 @@
 """The git host's areas over Forgejo, assembled from one area object per
-port area over three shared collaborators: `Users`, `Repos` and `Teams`, and
-what a CI needs from Forgejo (`ci_host`). May import `forge.port`,
+port area over three shared collaborators: `Users`, `Repos` and `Teams`.
+May import `forge.port`,
 `forge.domain` and the shared `adapters` modules, never `adapters.ci`,
 `forge.services` or `forge.db`.
 """
 
 from dataclasses import dataclass
 
-from forge.adapters.git.forgejo.ci_host import ForgejoCiHost
+from forge.adapters.forgejo_http import ForgejoAuth, Http
 from forge.adapters.git.forgejo.content import ForgejoContent
-from forge.adapters.git.forgejo.http import ForgejoAuth, Http, new_client
 from forge.adapters.git.forgejo.identity import ForgejoIdentity
 from forge.adapters.git.forgejo.oauth import OAuth
 from forge.adapters.git.forgejo.orgs import ForgejoOrgs
@@ -21,6 +20,7 @@ from forge.adapters.git.forgejo.uploads import ForgejoUploads
 from forge.adapters.git.forgejo.users import Users
 from forge.adapters.git.forgejo.workflows import ForgejoWorkflows
 from forge.adapters.git.forgejo.workspaces import ForgejoWorkspaces
+from forge.adapters.http import new_client
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,7 +43,7 @@ class ForgejoForge:
     def __init__(self, config: ForgejoConfig, *, client: Http | None = None) -> None:
         """Assemble the areas over Forgejo. `client` replaces the HTTP
         client, which is how a test puts a recording transport under the
-        whole adapter.
+        whole adapter. Closing this closes the client.
         """
         http = client or Http(new_client(config.internal_url), ForgejoAuth(config.admin_token))
         self._client = http
@@ -69,14 +69,15 @@ class ForgejoForge:
         self.uploads = ForgejoUploads(http, config.admin_token)
         self.workflows = ForgejoWorkflows(repos, users)
         self.primitives = ForgejoPrimitives(repos)
-        # What a CI needs from Forgejo, handed to the CI it is paired with.
-        self.ci_host = ForgejoCiHost(
-            http, users, repos, public_url=config.public_url, internal_url=config.internal_url
-        )
 
     @property
     def name(self) -> str:
         return "forgejo"
+
+    @property
+    def client(self) -> Http:
+        """The HTTP client the CI shares."""
+        return self._client
 
     async def aclose(self) -> None:
         await self._client.aclose()

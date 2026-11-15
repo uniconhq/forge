@@ -309,6 +309,7 @@ class ForgejoWorkspaces:
                     changes=note.changes,
                     workflows=note.workflows,
                     checked_first=note.checked_first,
+                    scores_only=note.scores_only,
                     at=datetime.fromisoformat(str(commit["created"])),
                 )
             )
