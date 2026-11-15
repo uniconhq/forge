@@ -3,7 +3,7 @@ submissions graded at the task's save, each with what it must get.
 
 A check's `submit` gives every input the entrant gives, by the same name: a
 file or a folder by its path in the task, an input given in parts as a list
-of one per part in tuple order, and any other its value. An input the
+of one per part in part order, and any other its value. An input the
 entrant may leave to its form's default may be left out, and takes it.
 `expect` is a `verdict` every run must get, a number or text for each of
 the scoring's values named, or both. Each is checked at the save
@@ -170,8 +170,8 @@ def _given(raw: object, wanted: EntrantGiven, paths: Collection[str]) -> Given |
     raws = raw if wanted.parts is not None else [raw]
     if wanted.parts is not None and (not isinstance(raw, list) or len(raw) != wanted.parts):
         return (
-            f"This input is given in {wanted.parts} parts, one per tuple, so give a list "
-            f"of {wanted.parts}, in tuple order."
+            f"This input is given in {wanted.parts} parts, so give a list "
+            f"of {wanted.parts}, in part order."
         )
     assert isinstance(raws, list)
     read: list[object] = []
@@ -301,7 +301,7 @@ def check_paths(checks: Sequence[TaskCheck]) -> frozenset[str]:
 
 def check_only(definition: TaskDefinition, path: str) -> bool:
     """Whether only a check of the task names the file at `path`: some
-    check gives a file or folder that holds it, and no setting, tuple or
+    check gives a file or folder that holds it, and no setting, test or
     value's program of the task names it. Such a file is never shown."""
     given = [
         part
@@ -316,15 +316,11 @@ def check_only(definition: TaskDefinition, path: str) -> bool:
 
 
 def _task_named(definition: TaskDefinition) -> list[str]:
-    """Every text the task's settings, tuples and programs give, each of
+    """Every text the task's settings, tests and programs give, each of
     which may name a task file."""
     found = [value for value in definition.inputs.values() if isinstance(value, str)]
-    for axis in definition.repeat:
-        for row in axis.tuples:
-            cells = (
-                row.values() if isinstance(row, dict) else row if isinstance(row, list) else [row]
-            )
-            found += [cell for cell in cells if isinstance(cell, str)]
+    for row in definition.tests:
+        found += [cell for cell in row.values() if isinstance(cell, str)]
     found += _texts(definition.scoring.values)
     return found
 

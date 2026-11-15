@@ -5,7 +5,6 @@ record of every call and the outage switch are the world's it shares with
 the other fakes (`adapters.fake_world`).
 """
 
-import hashlib
 import secrets
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -15,7 +14,7 @@ from typing import Any
 from forge.adapters.fake_world import Call, FakeWorld
 from forge.adapters.ids import PROTECTED_PREFIXES
 from forge.domain.clock import Clock
-from forge.domain.content import Change, ConflictToken, Files
+from forge.domain.content import Change, ConflictToken, Files, blob_id
 from forge.domain.errors import Conflict, Forbidden, NotFound
 from forge.domain.identity import AsUser, Credential, Identity, Platform, User
 from forge.domain.ids import ThreadId, VersionId
@@ -339,5 +338,5 @@ class State:
 
 
 def token_of(content: bytes) -> ConflictToken:
-    """The token a file is read with: the same for the same content."""
-    return ConflictToken(hashlib.sha1(content).hexdigest())
+    """The token a file is read with: its git blob id, as Forgejo's."""
+    return blob_id(content)

@@ -227,8 +227,8 @@ class BoxOutput:
     `once` is whether it is given once for every run, which `show` lists
     under `outputs`, rather than for each run, which a run entry shows: so
     when its port is the same for every item, or its step reads none of the
-    task's repeated inputs, directly or through the steps it reads; none
-    when the port does not say and the repeated inputs were not given.
+    inputs the task's tests give, directly or through the steps it reads;
+    none when the port does not say and those inputs were not given.
     """
 
     name: str
@@ -529,7 +529,9 @@ async def create_version(
     version is of that save or not made: `Conflict` when someone has saved
     since. `InvalidDefinition` with every problem at its YAML path, and no
     version made, when it does not check; `Conflict` when the version is
-    there already; `InvalidName` for a name a version cannot have.
+    there already, or another stands at the same state, so a task's pinned
+    commit names one version; `InvalidName` for a name a version cannot
+    have.
     """
     writer = await _writer(ctx, session, owner)
     workflow = await _place(ctx, owner, name)
@@ -581,6 +583,16 @@ async def _create_version(
             )
         except Conflict:
             raise _moved(label) from None
+    standing = [
+        each
+        for each in await ctx.forge.workflows.versions_at(as_, workflow, head)
+        if each != version
+    ]
+    if standing:
+        raise Conflict(
+            f"{label} {standing[0]} is this same state. Change the workflow before making "
+            "another version."
+        )
     try:
         await ctx.forge.workflows.create_workflow_version(as_, workflow, version, at=head)
     except Conflict:
@@ -791,7 +803,7 @@ async def box(
     """The version `ref`, `<owner>/<name>@<version>`, as a box the editor
     draws: its inputs, and each output as the port it resolves to, checked
     as the caller, and whether it is given once (`BoxOutput.once`) for a
-    task whose inputs `repeated` differ per run: each repeated one, the
+    task whose inputs `repeated` differ per run: each the tests give, the
     entrant's given in parts among them, as the planner classes its steps
     (`run_plan.once_steps`). `NotFound`, in the same words as
     reading the version, when there is no such version or the caller may

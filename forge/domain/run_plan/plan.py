@@ -43,6 +43,7 @@ def plan_runs(
     task_files: Mapping[str, FileFact],
     workflow_files: Mapping[str, FileFact],
     machine: Machine,
+    images: Mapping[str, str],
     inner_workflows: tuple[PinnedWorkflow, ...] = (),
     programs: Mapping[str, PrimitiveDeclaration] | None = None,
     environment: EnvironmentLock | None = None,
@@ -50,7 +51,8 @@ def plan_runs(
     """The plan of the task `definition`, as `check_run_task` checked it
     (`task`) against its workflow resolved at `commit` (`checked`).
     `task_files` and `workflow_files` hold the facts of every file
-    `files_named` names, each folder's files each by itself; `machine` is
+    `files_named` names, each folder's files each by itself; `images` is
+    each workflow step's image as its `main.yml` pins it; `machine` is
     the largest a step may take; `programs` the declarations of
     `PROGRAM_USES`, by use, when a value has an `exec` program, which is
     compiled at the save and run once per grading in its score run, after
@@ -71,6 +73,7 @@ def plan_runs(
         task_files,
         workflow_files,
         machine,
+        images,
         {index: pin.files for index, pin in enumerate(inner_workflows, start=1)},
     )
     for step in workflow.steps:
@@ -89,16 +92,12 @@ def plan_runs(
     if problems:
         return RunPlanCheck(problems, None)
     pipelines = planner.pipelines()
-    # A release reorders the grading's runs alone, which takes the same time.
     problems = [*planner.fit(pipelines), *planner.refusals()]
     if problems:
         return RunPlanCheck(problems, None)
     early_released = task.early(released=True)
     released = (
-        ReleasedSplit(
-            early=tuple(run.id for run in task.runs if run.id in early_released),
-            grading=planner.pipelines(released=True)["grading"],
-        )
+        ReleasedSplit(early=tuple(run.id for run in task.runs if run.id in early_released))
         if early_released != task.early()
         else None
     )
@@ -122,8 +121,7 @@ def plan_runs(
         task_files=dict(sorted(task_files.items())),
         entrant=planner.entrant_entries(),
         runs=tuple(
-            RunEntry(id=run.id, key=key_json(run.key), early=run.early, titles=run.titles)
-            for run in task.runs
+            RunEntry(id=run.id, key=key_json(run.key), early=run.early) for run in task.runs
         ),
         steps={**planner.run_steps(), **copied},
         pipelines=pipelines,

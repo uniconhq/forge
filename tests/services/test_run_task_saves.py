@@ -13,7 +13,6 @@ in parts, each part's files downloaded and, when the submit's answer was
 lost, its uploads used up.
 """
 
-import hashlib
 from collections.abc import Mapping
 from datetime import timedelta
 from typing import Any
@@ -22,7 +21,8 @@ import pytest
 from sqlalchemy import select
 
 from forge.db.tables import Grading, Upload
-from forge.domain.content import Edit
+from forge.domain.content import Edit, blob_id
+from forge.domain.definitions import Part
 from forge.domain.errors import (
     ConfirmationRequired,
     InvalidInputs,
@@ -36,7 +36,6 @@ from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, Scope
 from forge.domain.run_plan import FileFact, RunPlan
 from forge.domain.run_task import RunsFile
-from forge.domain.run_task.records import Part
 from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submissions import SubmittedInput
 from forge.domain.yaml_models import InvalidDefinition, path_text
@@ -46,6 +45,7 @@ from forge.services import (
     files,
     gradings,
     landing,
+    planning,
     results,
     submissions,
     task_files,
@@ -168,14 +168,14 @@ async def _runs_file(setup: Setup, task: TaskId) -> RunsFile:
     """The latest publication's runs, read from its files."""
     async with setup.unit_of_work() as ctx:
         latest = (await ctx.forge.workspaces.list_publications(task))[-1]
-        return (await task_files.published_at(ctx, task, latest.version)).runs
+        return (await planning.published_at(ctx, task, latest.version)).runs
 
 
 async def _plan(setup: Setup, task: TaskId) -> RunPlan:
     """The latest publication's plan, read from its files."""
     async with setup.unit_of_work() as ctx:
         latest = (await ctx.forge.workspaces.list_publications(task))[-1]
-        return (await task_files.published_at(ctx, task, latest.version)).plan
+        return (await planning.published_at(ctx, task, latest.version)).plan
 
 
 def _errors(result: Published | Draft | Preparing) -> list[tuple[str, str]]:
@@ -213,25 +213,45 @@ async def test_the_three_tasks_publish_their_runs_and_plan(
     assert (plan.workflow.ref, plan.workflow.commit) == (f"unicon/{which}@v1", commit)
     reads = [*acme.fake.calls_to("read_workflow_at"), *acme.fake.calls_to("workflow_files")]
     assert reads and {read.arguments["at"] for read in reads} == {commit}
-    # Every file a step is given is pinned by its hash too.
+    # Every file a step is given is pinned by its git blob id too.
     saved = acme.fake.state.repos[("acme", "spring.sum.task")].files
     held = TASKS[which][1]
     assert plan.workflow.files
-    assert {path: fact.sha256 for path, fact in plan.workflow.files.items()} == {
-        path: hashlib.sha256(held[path]).hexdigest() for path in plan.workflow.files
+    assert {path: fact.blob for path, fact in plan.workflow.files.items()} == {
+        path: blob_id(held[path]) for path in plan.workflow.files
     }
-    assert {path: fact.sha256 for path, fact in plan.task_files.items()} == {
-        path: hashlib.sha256(saved[path]).hexdigest() for path in plan.task_files
+    assert {path: fact.blob for path, fact in plan.task_files.items()} == {
+        path: blob_id(saved[path]) for path in plan.task_files
     }
+
+
+async def test_planning_a_published_task_reads_no_file_a_step_is_given(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    """Each file's fingerprint is its git blob id, which the listing gives."""
+    await _published(setup, acme, sum_task, "tour")
+    async with setup.unit_of_work() as ctx:
+        head = await ctx.forge.content.list_files(PLATFORM, sum_task)
+        request = (await task_files.read_at(ctx, sum_task, head.version)).request
+        acme.fake.reset_calls()
+        found = await planning.plan(ctx, PLATFORM, sum_task, head, {}, request)
+
+    assert found.run_plan is not None and found.run_plan.task_files
+    assert acme.fake.calls_to("read_blobs") == []
+    assert acme.fake.calls_to("read_file") == []
+    # Of the workflow's files a step is given, only the manifest is read.
+    read = {call.arguments["path"] for call in acme.fake.calls_to("read_workflow_at")}
+    assert read & set(found.run_plan.workflow.files) == {"checker/program.yaml"}
 
 
 async def test_a_saved_again_task_keeps_its_run_ids_and_publishes_only_what_is_new(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _published(setup, acme, sum_task, "tour")
-    text = TASKS["tour"][0].replace(
-        "      - [parts/2.in, entrant]\n",
-        "      - [parts/2.in, entrant]\n      - [parts/3.in, entrant]\n",
+    text = (
+        TASKS["tour"][0]
+        .replace("parts: [{}, {}]", "parts: [{}, {}, {}]")
+        .replace("route: 2}\n", "route: 2}\n  - {input: parts/3.in, route: 3}\n")
     )
 
     unchanged = await _save(setup, acme, sum_task, {})
@@ -248,10 +268,8 @@ async def test_a_saved_again_task_keeps_its_run_ids_and_publishes_only_what_is_n
         0,
     )
     assert (await _plan(setup, sum_task)).task_files["parts/3.in"] == FileFact(
-        size=len(b"3 cities\n"), sha256=hashlib.sha256(b"3 cities\n").hexdigest()
+        size=len(b"3 cities\n"), blob=blob_id(b"3 cities\n")
     )
-    # The files the save does not write are read in one batch to hash them.
-    assert any(len(call.arguments["tokens"]) == 2 for call in acme.fake.calls_to("read_blobs"))
     assert [run.key["input"] for run in runs] == [
         "parts/1.in",
         "parts/2.in",
@@ -259,7 +277,7 @@ async def test_a_saved_again_task_keeps_its_run_ids_and_publishes_only_what_is_n
     ]
 
 
-async def test_a_titles_only_save_publishes_and_regrades_nothing(
+async def test_a_part_titles_only_save_publishes_and_regrades_nothing(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
     await _published(setup, acme, sum_task, "tour")
@@ -269,10 +287,8 @@ async def test_a_titles_only_save_publishes_and_regrades_nothing(
 
     assert isinstance(saved, Published) and saved.number == 2
     assert (saved.grading_changed, saved.changes, saved.regraded) == (False, (), 0)
-    assert [run.titles for run in (await _plan(setup, sum_task)).runs] == [
-        ("Small grid",),
-        ("Big grid",),
-    ]
+    details = (await _plan(setup, sum_task)).entrant["route"].part_details or ()
+    assert [part.title for part in details] == ["Small grid", "Big grid"]
 
 
 async def test_a_part_over_its_own_size_is_refused_at_the_slot_and_at_submit(
@@ -647,9 +663,10 @@ async def test_asking_before_a_save_counts_the_regrade_its_check_waits_for(
     setup: Setup, acme: Acme, sum_task: TaskId, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _published(setup, acme, sum_task, "tour", RUNNING.format(visibility="everyone"))
-    text = TASKS["tour"][0].replace(
-        "      - [parts/2.in, entrant]\n",
-        "      - [parts/2.in, entrant]\n      - [parts/3.in, entrant]\n",
+    text = (
+        TASKS["tour"][0]
+        .replace("parts: [{}, {}]", "parts: [{}, {}, {}]")
+        .replace("route: 2}\n", "route: 2}\n  - {input: parts/3.in, route: 3}\n")
     )
 
     async def five(*_: object, **__: object) -> tuple[int, int]:
@@ -671,3 +688,17 @@ async def test_asking_before_a_save_counts_the_regrade_its_check_waits_for(
         added,
         "The file parts/3.in was added.",
     ]
+
+
+async def test_a_publications_plan_is_planned_once_and_then_read_from_memory(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task, "tour")
+    first = await _plan(setup, sum_task)
+    async with setup.unit_of_work() as ctx:
+        latest = (await ctx.forge.workspaces.list_publications(sum_task))[-1]
+        acme.fake.reset_calls()
+        again = (await planning.published_at(ctx, sum_task, latest.version)).plan
+
+    assert again == first
+    assert acme.fake.calls == []

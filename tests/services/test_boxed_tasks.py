@@ -10,7 +10,6 @@ from collections.abc import Mapping
 import pytest
 
 from forge.db.tables import Grading
-from forge.domain.ci_files.facts import Published as Read
 from forge.domain.ci_files.task_file import GRADE_PATH, SAVE_PATH
 from forge.domain.content import Edit
 from forge.domain.errors import ConfirmationRequired
@@ -20,7 +19,7 @@ from forge.domain.ids import TaskId, WorkflowId
 from forge.domain.run_plan import Snapshot, steps_run_again
 from forge.domain.yaml_models import load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import task_files, task_save
+from forge.services import planning, task_save
 from forge.services.task_save import Draft, Published
 from forge.testing import (
     PLACEHOLDER_DIGEST,
@@ -104,9 +103,9 @@ workflow: bob/outer@v1
 inputs:
   code: entrant
   grader: grader/
-repeat:
-  - inputs: [input]
-    tuples: [samples/1.in, tests/2.in]
+tests:
+  - {input: samples/1.in}
+  - {input: tests/2.in}
 scoring:
   groups:
     shown: {input: [samples/1.in]}
@@ -157,9 +156,9 @@ workflow: bob/outer@v1
 inputs:
   code: entrant
   time_limit: 400
-repeat:
-  - inputs: [input]
-    tuples: [tests/1.in, tests/2.in]
+tests:
+  - {input: tests/1.in}
+  - {input: tests/2.in}
 scoring:
   show:
     after_deadline:
@@ -216,10 +215,10 @@ async def _classic(setup: Setup, acme: Acme, name: str = "boxed") -> tuple[TaskI
     return await _publish(setup, acme, name, TASK, ISLANDS_DATA)
 
 
-async def _published(setup: Setup, task: TaskId) -> Read:
+async def _published(setup: Setup, task: TaskId) -> planning.Published:
     async with setup.unit_of_work() as ctx:
         latest = (await ctx.forge.workspaces.list_publications(task))[-1]
-        return await task_files.published_at(ctx, task, latest.version)
+        return await planning.published_at(ctx, task, latest.version)
 
 
 async def test_a_boxed_classic_task_saves_and_plans_as_the_flat_one(

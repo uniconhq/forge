@@ -31,7 +31,6 @@ from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId
 from forge.domain.live import Nudge, NudgeKind
 from forge.domain.roles import Role, Scope, task_scope
-from forge.domain.run_plan import RELEASE_MOVED
 from forge.domain.yaml_models import path_text
 from forge.runtime.context import Context
 from forge.runtime.setup import Setup
@@ -116,9 +115,7 @@ async def test_what_after_release_lists_is_shown_only_while_the_results_are_rele
 
     async def seen() -> tuple[dict[str, Any], list[Any], list[Any]]:
         grading = await _grading(setup, session, islands)
-        given = [
-            run["tuples"][0]["key"]["input"] for run in grading.runs if run["group"] == "st2_tests"
-        ]
+        given = [run["key"]["input"] for run in grading.runs if run["group"] == "st2_tests"]
         return _values(grading), _runs_seen(grading), given
 
     assert await seen() == (hidden, samples, [])
@@ -172,7 +169,7 @@ async def test_each_action_asks_first_and_changes_nothing_unconfirmed(
     assert asked.value.detail == (
         "Every entrant of islands will be shown, from now on, what its scoring's show lists "
         "under after_release: st2, input of st2_tests, verdict of st2_tests, passed of "
-        "st2_tests, score of st2_tests. Gradings from now on run those runs first. You can "
+        "st2_tests, score of st2_tests. You can "
         "hide the results again later, though entrants may have seen them by then."
     )
     assert (await tasks.state(setup, acme.ada, islands.task)).results == ResultsState(False, ())
@@ -480,7 +477,7 @@ async def test_a_value_shown_before_what_it_reads_is_refused_and_a_group_shown_s
     ) in saved.notes
 
 
-async def test_a_save_that_moves_only_what_a_release_shows_regrades_only_while_released(
+async def test_a_save_that_moves_only_what_a_release_shows_regrades_nobody(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     clock.set(BEFORE_CLOSE)
@@ -498,8 +495,7 @@ async def test_a_save_that_moves_only_what_a_release_shows_regrades_only_while_r
     await _release(setup, acme, islands.task)
     moved = await _try_save(setup, acme, islands.task, RELEASING)
     assert isinstance(moved, Published)
-    # Checked first by its save row, it grades again once that row passes.
-    assert (moved.grading_changed, moved.changes) == (True, (RELEASE_MOVED,))
+    assert (moved.grading_changed, moved.changes) == (False, ())
 
 
 async def test_a_new_release_asks_again_when_it_adds_to_a_saves_hiding_lines(

@@ -165,12 +165,10 @@ DISPATCH_INPUT_MAX = 64 * 1024
 class RunInput:
     """What a run takes beside its files, as its `run` input: its runs' ids
     in the task's order, which the files' per-run values line up with, the
-    ones done first (#649), as the released split says when the grading
-    takes it, the slot its machines' label names, and each step job's
-    minutes and memory in MB by its path."""
+    slot its machines' label names, and each step job's minutes and memory
+    in MB by its path."""
 
     runs: Sequence[str]
-    early: Sequence[str]
     exec_slot: str
     minutes: Mapping[str, int]
     memory: Mapping[str, int]
@@ -189,7 +187,6 @@ class RunInput:
                 "minutes": dict(self.minutes),
                 "memory": dict(self.memory),
                 "runs": list(self.runs),
-                "early": list(self.early),
             }
         )
         if len(found.encode()) > DISPATCH_INPUT_MAX:

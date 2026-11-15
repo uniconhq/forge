@@ -70,7 +70,7 @@ from forge.domain.step_data import (
 from forge.domain.submissions import SUBMISSION_FILE
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import gradings, pipelines, task_files
+from forge.services import gradings, pipelines, planning, task_files
 
 log = get_logger(__name__)
 
@@ -369,7 +369,7 @@ async def plan_of(ctx: Context, row: Grading) -> tuple[RunPlan, Publication]:
     """
     try:
         publication = await gradings.publication_of(ctx, row)
-        found = await task_files.published_at(ctx, TaskId(row.task_id), publication.version)
+        found = await planning.published_at(ctx, TaskId(row.task_id), publication.version)
     except (NotFound, ValueError) as exc:
         raise Misconfigured(f"The grading has no run plan: {type(exc).__name__}") from None
     return found.plan.for_split(row.released_split), publication
@@ -459,7 +459,7 @@ async def _checked(
             entry["failing"] = [CHECKS_UNREAD]
             keep_runs(entry, None)
         return None
-    runs = (await task_files.published_at(ctx, task, publication.version)).runs.runs
+    runs = (await planning.published_at(ctx, task, publication.version)).runs.runs
     scoring = definition.scoring
     columns = {name: entry.column() for name, entry in plan.reports.items()}
     faulted: str | None = None

@@ -12,12 +12,6 @@ SCHEMA_VERSION: Literal[6] = 6
 StepClass = Literal["save_once", "save_per_run", "grading_once", "grading_per_run"]
 PipelineKind = Literal["save", "grading", "score"]
 PIPELINES: tuple[PipelineKind, ...] = ("save", "grading", "score")
-RELEASE_MOVED = (
-    "What a release shows moved, so a grading made while results are released runs other runs "
-    "first."
-)
-"""The words a save says when it moves only the released split, which
-grades nothing again while the task's results are not released."""
 EXEC_USE = "unicon/exec@v4"
 
 
@@ -56,8 +50,8 @@ _READS: dict[StepClass, tuple[bool, bool]] = {
     "grading_once": (True, False),
     "grading_per_run": (True, True),
 }
-"""What a step of each class reads: the entrant's inputs, and a repeated
-input."""
+"""What a step of each class reads: the entrant's inputs, and an input
+the tests give."""
 SHOWN_DURING = (ALWAYS, AFTER_RELEASE)
 """The moments of `show` that count as during the contest: a release has no
 time, so it is refused as if shown `always`, though it makes no run early."""
@@ -92,7 +86,7 @@ PIPELINE_WORDS: dict[PipelineKind, str] = {
     "grading": "The steps of a grading",
     "score": "The values' programs",
 }
-SHA256 = r"^[0-9a-f]{64}$"
+BLOB_ID = r"^[0-9a-f]{40}$"
 COMMIT = r"^[0-9a-f]{40}([0-9a-f]{24})?$"
 OUTPUT = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$"
 PIPELINE_STEP = r"^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*(\.[A-Za-z0-9_-]+)?$"

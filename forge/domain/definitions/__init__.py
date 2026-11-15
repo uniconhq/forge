@@ -7,7 +7,7 @@ YAML path it is at.
 
 What each file says of itself is checked here: a contest's times in order,
 each task entry's timeline in order (C1, the part that needs no task), each
-leaderboard's own rules (C3); a task's `repeat` axes and their tuples. What
+leaderboard's own rules (C3); a task's tests. What
 needs another file, the workflow a task names, its runs' files, an earlier
 publication or the rows' submissions, is the save's
 (`forge.domain.run_task`, `forge.services.task_save`,
@@ -117,9 +117,10 @@ from forge.domain.definitions.task import (
     FILE_CEILING,
     MOMENTS,
     SUBMISSION_CEILING,
-    Axis,
     Check,
     Form,
+    Part,
+    PartForm,
     Rate,
     Scoring,
     Shown,
@@ -168,7 +169,6 @@ __all__ = [
     "_OLD_LEADERBOARD_KEY",
     "_TIMES",
     "Approval",
-    "Axis",
     "Check",
     "ColumnName",
     "ContestDefinition",
@@ -185,6 +185,8 @@ __all__ = [
     "Leaderboard",
     "LeaderboardAudience",
     "Locks",
+    "Part",
+    "PartForm",
     "Rate",
     "Registration",
     "Scoring",

@@ -1,14 +1,13 @@
 from collections.abc import Collection, Mapping
 
 from forge.domain.content import has_path, path_problem
-from forge.domain.definitions import ENTRANT
+from forge.domain.definitions import ENTRANT, Part
 from forge.domain.port_values import scalar_to_text
 from forge.domain.program_manifest import ProgramManifest, parse_program
-from forge.domain.run_task.records import Part
 from forge.domain.run_workflow import Program
 from forge.domain.types import Type
 from forge.domain.workflow_definition import RunInput
-from forge.domain.yaml_models import InvalidDefinition, Path, is_number
+from forge.domain.yaml_models import InvalidDefinition, is_number
 
 
 def _entrant_form(given: object) -> object:
@@ -59,16 +58,6 @@ def _read_manifest(
         return parse_program(text, path, own_names=program.manifest.own_names)
     except InvalidDefinition:
         return None
-
-
-def _cell(index: int, row: int, column: int, name: str, given: object) -> Path:
-    """Where one value of a tuple is written."""
-    at: Path = ("repeat", index, "tuples", row)
-    if isinstance(given, list):
-        return (*at, column)
-    if isinstance(given, dict):
-        return (*at, name)
-    return at
 
 
 def _described(kind: Type) -> str:

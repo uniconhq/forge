@@ -72,12 +72,12 @@ class Repo:
 
 @dataclass(frozen=True, slots=True)
 class StepJob:
-    """A job that runs one step's primitive. In a workflow's `main.yml`,
-    `step` is the step's id, under the call's prefix, and its image comes
-    from `images`; in a task's own file, `step` is its whole path and
-    `image` its digest. `ports` is each port's value by its variable's
-    tail, `files` the inputs whose value may name files, and `repos` the
-    checkouts its literal `workflow` pointers read, by pin."""
+    """A job that runs one step's primitive, `image` by its digest. In a
+    workflow's `main.yml`, `step` is the step's id, under the call's
+    prefix; in a task's own file (`own`), its whole path. `ports` is each
+    port's value by its variable's tail, `files` the inputs whose value
+    may name files, and `repos` the checkouts its literal `workflow`
+    pointers read, by pin."""
 
     step: str
     use: str
@@ -90,7 +90,8 @@ class StepJob:
     ports: Mapping[str, str]
     files: frozenset[str] = frozenset()
     repos: Mapping[int, Repo] = field(default_factory=dict)
-    image: str | None = None
+    image: str = ""
+    own: bool = False
 
 
 @dataclass
@@ -177,11 +178,9 @@ def _either(conditions: Sequence[str]) -> str:
 
 
 def step_job(job: StepJob) -> dict[str, Any]:
-    nested = job.image is None
-    path = PREFIX + job.step if nested else job.step
-    key = f"format('{{0}}{job.step}', inputs.prefix)" if nested else f"'{job.step}'"
+    path = job.step if job.own else PREFIX + job.step
+    key = f"'{job.step}'" if job.own else f"format('{{0}}{job.step}', inputs.prefix)"
     minutes = f"${{{{ {RUN}.minutes[{key}] }}}}"
-    image = f"${{{{ fromJSON(inputs.images)[{key}] }}}}" if nested else job.image
     found: dict[str, Any] = {"name": path}
     if job.needs:
         found["needs"] = list(job.needs)
@@ -224,7 +223,7 @@ def step_job(job: StepJob) -> dict[str, Any]:
         {"id": "prep", "run": "unicon-step prepare", "env": env},
         {
             **primitive,
-            "uses": f"docker://{image}",
+            "uses": f"docker://{job.image}",
             "if": "steps.prep.outputs.skip != 'true'",
             "continue-on-error": True,
             "env": {"UNICON_STEP_MEMORY_MB": f"${{{{ {RUN}.memory[{key}] }}}}"},

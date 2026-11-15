@@ -29,7 +29,7 @@ from forge.domain.leaderboards import LeaderboardView, LeaderboardViewRow
 from forge.domain.roles import Role, Scope
 from forge.domain.submissions import SubmittedInput
 from forge.runtime.setup import Setup
-from forge.services import entries, hold, leaderboards, marks, submissions, task_files
+from forge.services import entries, hold, leaderboards, marks, planning, submissions
 from forge.testing import FakeClock, register_entrant, workflow_files
 from tests.services.conftest import (
     RUNNING,
@@ -91,9 +91,9 @@ name: House prices
 workflow: unicon/kaggle@v1
 inputs:
   predictions: {entrant: {label: Your predictions, max_size: 1MB}}
-repeat:
-  - inputs: [answers]
-    tuples: [answers/public.csv, answers/private.csv]
+tests:
+  - {answers: answers/public.csv}
+  - {answers: answers/private.csv}
 scoring:
   groups:
     public_split: {answers: answers/public.csv}
@@ -284,7 +284,7 @@ async def _submit(
     [row] = [each for each in await _rows(setup, "grading") if each.status != GradingStatus.DONE]
     head = await acme.fake.content.list_files(PLATFORM, task)
     async with setup.unit_of_work() as ctx:
-        ids = [run["id"] for run in (await task_files.read_at(ctx, task, head.version)).runs]
+        ids = [run.id for run in (await planning.published_at(ctx, task, head.version)).plan.runs]
     runs = [run | {"id": ids[int(run["id"][1:]) - 1]} for run in result["runs"]]
     await _ended(setup, row, result | {"runs": runs})
     return submitted.number

@@ -170,8 +170,8 @@ def _numbers(outcomes: Mapping[str, Any]) -> dict[str, Fraction | str | None]:
     }
 
 
-def _axes(text: str) -> tuple[tuple[str, ...], ...]:
-    return tuple(tuple(axis.inputs) for axis in parse_task(text).repeat)
+def _tests(text: str) -> tuple[str, ...]:
+    return tuple(parse_task(text).columns)
 
 
 def _seen(
@@ -183,7 +183,6 @@ def _seen(
     text: str = ISLANDS,
     runs: Sequence[Run] = ISLAND_RUNS,
     self_reported: frozenset[str] = frozenset(),
-    titles: Mapping[str, tuple[str | None, ...]] | None = None,
     meanings: Mapping[str, tuple[str | None, str | None]] | None = None,
     settings: Mapping[str, object] | None = None,
     kinds: Mapping[str, Type] | None = None,
@@ -198,8 +197,7 @@ def _seen(
         released=released,
         everything=everything,
         hidden=scored.hidden,
-        titles=titles,
-        axes=_axes(text),
+        tests=_tests(text),
         meanings=meanings,
         settings=settings,
         kinds=kinds,
@@ -269,16 +267,16 @@ def test_before_the_reveal_only_always_entries_are_shown_and_after_it_after_dead
     after = _seen(scored, revealed=True)
 
     assert _values(before) == {"sample_score": 1, "sample_time": 12}
-    assert [(run["group"], run["place"], run["tuples"]) for run in before.runs] == [
+    assert [(run["group"], run["place"], run["key"]) for run in before.runs] == [
         (
             "sample_tests",
             1,
-            [{"title": None, "key": {"input": "samples/1.in", "answer": "samples/1.ans"}}],
+            {"input": "samples/1.in", "answer": "samples/1.ans"},
         ),
         (
             "sample_tests",
             2,
-            [{"title": None, "key": {"input": "samples/2.in", "answer": "samples/2.ans"}}],
+            {"input": "samples/2.in", "answer": "samples/2.ans"},
         ),
     ]
     assert "id" not in before.runs[0]
@@ -295,14 +293,14 @@ def test_before_the_reveal_only_always_entries_are_shown_and_after_it_after_dead
         ("all", 3),
         ("all", 4),
     ]
-    # The entry of all names no input, so its runs' tuples name none.
-    assert [run["tuples"] for run in after.runs[4:]] == [
-        [{"title": None, "key": {}}],
-        [{"title": None, "key": {}}],
+    # The entry of all names no input, so its runs' keys name none.
+    assert [run["key"] for run in after.runs[4:]] == [
+        {},
+        {},
     ]
 
 
-def test_a_run_serves_one_tuple_per_axis_and_each_output_by_its_title() -> None:
+def test_a_run_serves_its_key_and_each_output_by_its_title() -> None:
     runs = (
         Run("r1", {"env": "cartpole", "seed": 1}, True),
         Run("r2", {"env": "cartpole-wind", "seed": 2}, True),
@@ -318,18 +316,11 @@ def test_a_run_serves_one_tuple_per_axis_and_each_output_by_its_title() -> None:
         text=text,
         runs=runs,
         revealed=True,
-        titles={"r1": ("Big grid", None)},
         meanings={"time_ms": ("Run time", "ms"), "score": (None, None)},
     )
 
-    assert seen.runs[0]["tuples"] == [
-        {"title": "Big grid", "key": {"env": "cartpole"}},
-        {"title": None, "key": {"seed": 1}},
-    ]
-    assert seen.runs[1]["tuples"] == [
-        {"title": None, "key": {"env": "cartpole-wind"}},
-        {"title": None, "key": {"seed": 2}},
-    ]
+    assert seen.runs[0]["key"] == {"env": "cartpole", "seed": 1}
+    assert seen.runs[1]["key"] == {"env": "cartpole-wind", "seed": 2}
     assert seen.runs[0]["reports"] == [
         {"title": "score", "unit": None, "number": 1},
         {"title": "Run time", "unit": "ms", "number": 12},
@@ -400,8 +391,9 @@ def test_until_the_reveal_an_entrant_reads_the_shown_runs_alone_whatever_the_hid
         "    sample_tests: {input: [samples/1.in, samples/2.in]}",
         "    sample_tests: {input: [samples/1.in, samples/2.in, samples/5.in]}",
     ).replace(
-        "      - {answer: tests/4.ans, input: tests/4.in}",
-        "      - {answer: tests/4.ans, input: tests/4.in}\n      - [samples/5.in, samples/5.ans]",
+        "  - {answer: tests/4.ans, input: tests/4.in}\n",
+        "  - {answer: tests/4.ans, input: tests/4.in}\n"
+        "  - {input: samples/5.in, answer: samples/5.ans}\n",
     )
     runs = (*ISLAND_RUNS, Run("r5", {"input": "samples/5.in", "answer": "samples/5.ans"}, True))
     rows: dict[str, tuple[dict[str, Any], bool]] = {
@@ -616,9 +608,7 @@ def test_organisers_see_every_value_and_run_at_once_with_what_each_read() -> Non
         ("all", 4, "r4", False),
         ("all", 5, "r9", True),
     ]
-    assert seen.runs[2]["tuples"] == [
-        {"title": None, "key": {"input": "tests/3.in", "answer": "tests/3.ans"}}
-    ]
+    assert seen.runs[2]["key"] == {"input": "tests/3.in", "answer": "tests/3.ans"}
     assert seen.runs[4]["dropped"] is True
     assert seen.facts == FACTS and seen.compiled == 1 and not seen.later
     assert seen.once["texts"] == {"log": LOG}
@@ -651,7 +641,7 @@ def test_a_run_entry_shows_the_fields_it_names_and_nothing_else() -> None:
         {
             "group": "sample_tests",
             "place": place,
-            "tuples": [{"title": None, "key": {}}],
+            "key": {},
             "reports": [{"title": "score", "unit": None, "number": 1}],
             "texts": {},
         }
@@ -685,7 +675,7 @@ def test_first_not_passed_names_the_first_failing_run_the_same_at_the_deadline()
         {
             "group": "first_not_passed",
             "place": 1,
-            "tuples": [{"title": None, "key": {}}],
+            "key": {},
             "verdict": "wrong_answer",
             "passed": 0,
             "reports": [],
@@ -722,7 +712,7 @@ def test_no_entrant_answer_carries_a_run_id_or_a_count_of_hidden_runs() -> None:
     allowed = {
         "group",
         "place",
-        "tuples",
+        "key",
         "verdict",
         "passed",
         "label",
@@ -766,12 +756,10 @@ def test_a_shared_input_is_shown_by_name_a_file_by_its_path() -> None:
 
     assert before.inputs == {"time_limit": 2, "checker": {"file": "checker/check.py"}}
     assert after.inputs == {**before.inputs, "memory_limit": 256}
-    assert before.runs[0]["tuples"] == [
-        {
-            "title": None,
-            "key": {"input": {"file": "samples/1.in"}, "answer": {"file": "samples/1.ans"}},
-        }
-    ]
+    assert before.runs[0]["key"] == {
+        "input": {"file": "samples/1.in"},
+        "answer": {"file": "samples/1.ans"},
+    }
     assert shown_file(before.inputs, before.runs, "checker") == (Type.FILE, "checker/check.py")
     assert shown_file(before.inputs, before.runs, "input", "sample_tests", 2) == (
         Type.FILE,

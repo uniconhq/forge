@@ -101,6 +101,15 @@ class WorkflowPort(Protocol):
         """
         ...
 
+    async def versions_at(
+        self, as_: Identity, workflow: WorkflowId, at: VersionId
+    ) -> tuple[str, ...]:
+        """The versions that stand at the commit `at`, read as `as_`; none
+        when no version does. `Forbidden` when the identity may not read the
+        workflow.
+        """
+        ...
+
     async def read_workflow_at(
         self, as_: Identity, workflow: WorkflowId, at: VersionId, path: str
     ) -> File:

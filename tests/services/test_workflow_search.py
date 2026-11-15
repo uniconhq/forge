@@ -81,6 +81,8 @@ async def test_withdrawn_pin_keeps_published_task_and_refuses_new_use_then_undoe
     as_ = AsUser(7, acme.fake.mint(7))
     await acme.fake.workflows.create_workflow(as_, "acme", "tuned", CLASSIC)
     for version in ("v1", "v2"):
+        repo = acme.fake.state.repos[("acme", "tuned.workflow")]
+        acme.fake.state.commit(repo, {"notes.md": version.encode()}, "Write notes", 7)
         await workflows.create_version(setup, ada, "acme", "tuned", version)
     await _choose(setup, acme, sum_task, b"unicon/classic@v6", b"acme/tuned@v1", keep_as_draft=True)
     await publish(setup, acme, sum_task)

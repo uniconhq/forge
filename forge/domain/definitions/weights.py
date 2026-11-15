@@ -1,6 +1,6 @@
 """A fold's `weights` keys as the values they name: a request's keys are
-text, as JSON's are, so each is given back the type of the repeated input's
-value it names."""
+text, as JSON's are, so each is given back the type of the value it names
+in the tests."""
 
 import copy
 from collections.abc import Iterator, Mapping, Sequence
@@ -18,9 +18,9 @@ def retyped(request: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _retype_weights(settings: dict[str, Any]) -> None:
-    """Each `weights` key a fold names a repeated input's value by, as that
+    """Each `weights` key a fold names a value of an input the tests give by, as that
     value's own type: the number 1 for a number input's 1, not the text."""
-    repeated = _repeated(settings.get("repeat"))
+    repeated = _repeated(settings.get("tests"))
     scoring = settings.get("scoring")
     formulas = scoring.get("values") if isinstance(scoring, Mapping) else None
     if not isinstance(formulas, Mapping):
@@ -49,24 +49,11 @@ def _nodes(value: object) -> Iterator[dict[str, Any]]:
             yield from _nodes(item)
 
 
-def _repeated(axes: object) -> dict[str, list[object]]:
+def _repeated(tests: object) -> dict[str, list[object]]:
     found: dict[str, list[object]] = {}
-    if not isinstance(axes, list):
-        return found
-    for axis in axes:
-        if not isinstance(axis, Mapping):
-            continue
-        inputs, rows = axis.get("inputs"), axis.get("tuples")
-        if not isinstance(inputs, list) or not isinstance(rows, list):
-            continue
-        for row in rows:
-            for column, name in enumerate(inputs):
-                if isinstance(row, Mapping):
-                    cell = row.get(name)
-                elif isinstance(row, list):
-                    cell = row[column] if column < len(row) else None
-                else:
-                    cell = row if len(inputs) == 1 else None
+    for row in tests if isinstance(tests, list) else []:
+        if isinstance(row, Mapping):
+            for name, cell in row.items():
                 if isinstance(name, str):
                     found.setdefault(name, []).append(cell)
     return found

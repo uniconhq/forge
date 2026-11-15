@@ -183,6 +183,14 @@ class FakeWorkflows:
             raise NotFound(f"{workflow} has no version {version}")
         return VersionId(repo.versions[version])
 
+    async def versions_at(
+        self, as_: Identity, workflow: WorkflowId, at: VersionId
+    ) -> tuple[str, ...]:
+        self._state.record("versions_at", as_, workflow=workflow, at=at)
+        repo = self._repo(workflow)
+        self._state.require_read(as_, repo)
+        return tuple(name for name, sha in repo.versions.items() if sha == at)
+
     async def read_workflow_at(
         self, as_: Identity, workflow: WorkflowId, at: VersionId, path: str
     ) -> File:

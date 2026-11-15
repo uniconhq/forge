@@ -20,7 +20,6 @@ from forge.domain.run_task.records import (
     RELEASED_OPENNESS,
     RUN_ID,
     SHOWN_WORDS,
-    Part,
 )
 from forge.domain.run_task.show_rules import (
     RUN_FIELDS,
@@ -57,7 +56,6 @@ __all__ = [
     "RUN_ID",
     "SHOWN_WORDS",
     "EntrantInput",
-    "Part",
     "ProgramValue",
     "Run",
     "RunTask",

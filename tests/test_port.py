@@ -112,7 +112,7 @@ def _operations(protocol: type) -> list[str]:
 ISLANDS = TaskRef("acme", "spring", "islands")
 OTHER = TaskRef("acme", "spring", "other")
 ACME = AsOrgAccount("acme", forge_token="acme-token")
-RUN = RunInput(["r1"], [], "small", {"solution": 5}, {"solution": 256})
+RUN = RunInput(["r1"], "small", {"solution": 5}, {"solution": 256})
 ENTRANT = WorkspaceRef("acme", "spring", EntrantOwner(uuid.UUID(int=1)))
 
 
@@ -208,7 +208,6 @@ async def test_a_run_input_names_the_submission_and_a_slot_and_stays_within_its_
         "minutes": {"solution": 5},
         "memory": {"solution": 256},
         "runs": ["r1"],
-        "early": [],
     }
     assert json.loads(machines.runs[saved.id].text)["submission_repo"] == ""
     many = {f"step-{index}": 5 for index in range(DISPATCH_INPUT_MAX // 10)}

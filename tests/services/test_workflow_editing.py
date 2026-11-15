@@ -45,6 +45,12 @@ BROKEN_REFERENCE = _changed(
 )
 
 
+def _change(acme: Acme, words: str) -> None:
+    """A change to bob/tuned, so a new version has a state of its own."""
+    repo = acme.fake.state.repos[("bob", "tuned.workflow")]
+    acme.fake.state.commit(repo, {"notes.md": words.encode()}, "Write notes", 8)
+
+
 async def _own(setup: Setup, acme: Acme) -> Session:
     """bob, signed in, with his own workflow bob/tuned."""
     bob = await signed_in(setup, acme.fake, 8)
@@ -176,6 +182,8 @@ async def test_a_version_name_taken_is_a_conflict(setup: Setup, acme: Acme) -> N
 
     with pytest.raises(Conflict, match="already has a version v1"):
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
+    with pytest.raises(Conflict, match="v1 is this same state"):
+        await workflows.create_version(setup, bob, "bob", "tuned", "v2")
 
 
 async def test_someone_else_may_not_save_or_version_a_workflow(setup: Setup, acme: Acme) -> None:
@@ -405,7 +413,9 @@ async def test_the_newest_version_is_named_once_it_comes_after_the_one_pinned(
 
     async with setup.unit_of_work() as ctx:
         assert await workflows.newer_version(ctx, as_bob, pinned) is None
+    _change(acme, "2")
     await workflows.create_version(setup, bob, "bob", "tuned", "v2")
+    _change(acme, "10")
     await workflows.create_version(setup, bob, "bob", "tuned", "v10")
     async with setup.unit_of_work() as ctx:
         assert await workflows.newer_version(ctx, as_bob, pinned) == "v10"
@@ -419,6 +429,7 @@ async def test_the_newest_version_is_named_once_it_comes_after_the_one_pinned(
 async def test_the_larger_number_is_newer(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     for version in ("v9", "v10"):
+        _change(acme, version)
         await workflows.create_version(setup, bob, "bob", "tuned", version)
     as_bob = AsUser(8, acme.fake.mint(8))
 

@@ -36,15 +36,17 @@ CACHED = (
 
 
 async def declaration(
-    ctx: Context, as_: Identity, use: WorkflowRef, *, workflows: bool = False
+    ctx: Context, as_: Identity, use: WorkflowRef, *, workflows: bool = False, reading: bool = False
 ) -> tuple[PrimitiveDeclaration | None, str | None]:
     """The declaration a `use:` names, or what is wrong with it. A `use:` that
     names a workflow the reader can read is refused as not a primitive, and
     one they cannot read is refused naming it. With `workflows`, a workflow
     they can read is a box and the answer is `(None, None)`. A primitive
     whose image the platform has withdrawn (`Settings.withdrawn_images`) is
-    refused, so nothing new is saved to run it, and so are a retired one
-    (`RETIRED`) and one reading the cache that runs no boxes (`CACHED`).
+    refused, so nothing new is saved to run it, unless `reading` a
+    publication back, whose grading's start refuses it instead; and so are a
+    retired one (`RETIRED`) and one reading the cache that runs no boxes
+    (`CACHED`).
     """
     if retired(use.owner, use.name, use.version):
         return None, RETIRED
@@ -59,7 +61,7 @@ async def declaration(
                 found = parse_primitive(text)
             except InvalidDefinition as invalid:
                 return None, f"Unicon cannot read the primitive {use}. {invalid.detail}"
-            if ctx.settings.withdraws(found.image):
+            if not reading and ctx.settings.withdraws(found.image):
                 return None, WITHDRAWN.format(use=use)
             if found.cache and f"{use.owner}/{use.name}" not in BOXED:
                 return None, CACHED.format(use=use)

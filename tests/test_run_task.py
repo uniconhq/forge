@@ -1,11 +1,11 @@
 """A task (SIMPLER-CORE.md 8 and 9): the islands, cartpole and tour
-tasks parse into their runs, keys and early runs; repeat crosses its axes,
-first outermost, keeps each tuple's values together and keys a run an
-entrant fills by its part; each refusal of 8.5 and 9.5 names its path; a
-run keeps its id across versions; what the entrant could set is marked
-self-reported; what is shown when, and what was shown, is read from
-`show`; and a check gives what the entrant does and expects what the task
-can get, a file only a check names never shown.
+tasks parse into their runs, keys and early runs; each test is one run,
+in order, and keys the entrant's part it runs by its number; each
+refusal of 8.5 and 9.5 names its path; a run keeps its id across
+versions; what the entrant could set is marked self-reported; what is
+shown when, and what was shown, is read from `show`; and a check gives
+what the entrant does and expects what the task can get, a file only a
+check names never shown.
 """
 
 from collections.abc import Mapping
@@ -19,12 +19,18 @@ from forge.domain import run_showing
 from forge.domain.blocks.catalogue import FACTS, FIRST_NOT_PASSED, ROW_FACTS, SHOWN_FACTS
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import check_only
-from forge.domain.definitions import AFTER_DEADLINE, AFTER_RELEASE, ALWAYS, Scoring, parse_task
+from forge.domain.definitions import (
+    AFTER_DEADLINE,
+    AFTER_RELEASE,
+    ALWAYS,
+    Part,
+    Scoring,
+    parse_task,
+)
 from forge.domain.grading import PLATFORM_MACHINE, Machine
 from forge.domain.primitives import PrimitiveDeclaration, parse_primitive
 from forge.domain.run_task import (
     MOST_RUNS,
-    Part,
     ProgramValue,
     RunsFile,
     RunTask,
@@ -34,6 +40,7 @@ from forge.domain.run_task import (
     fewer_runs,
     hidden_again,
     manifest_files,
+    members,
     most_shown,
     openness,
     self_reported_question,
@@ -173,13 +180,11 @@ inputs:
   language: {entrant: {options: [cpp, python], default: cpp}}
   time_limit: 2
   memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples:
-      - [samples/1.in, samples/1.ans]
-      - [samples/2.in, samples/2.ans]
-      - [tests/3.in, tests/3.ans]
-      - {answer: tests/4.ans, input: tests/4.in}
+tests:
+  - {input: samples/1.in, answer: samples/1.ans}
+  - {input: samples/2.in, answer: samples/2.ans}
+  - {input: tests/3.in, answer: tests/3.ans}
+  - {answer: tests/4.ans, input: tests/4.in}
 scoring:
   groups:
     sample_tests: {input: [samples/1.in, samples/2.in]}
@@ -242,11 +247,13 @@ workflow: cs2109s/cartpole@v1
 inputs:
   weights: entrant
   episodes: 100
-repeat:
-  - inputs: [env]
-    tuples: [cartpole, cartpole-wind]
-  - inputs: [seed]
-    tuples: [1, 2, 3]
+tests:
+  - {env: cartpole, seed: 1}
+  - {env: cartpole, seed: 2}
+  - {env: cartpole, seed: 3}
+  - {env: cartpole-wind, seed: 1}
+  - {env: cartpole-wind, seed: 2}
+  - {env: cartpole-wind, seed: 3}
 scoring:
   groups:
     windy_runs: {env: cartpole-wind}
@@ -274,11 +281,10 @@ name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
-repeat:
-  - inputs: [input, route]
-    tuples:
-      - [parts/1.in, entrant]
-      - [parts/2.in, entrant]
+  route: {entrant: {parts: [{}, {}]}}
+tests:
+  - {input: parts/1.in, route: 1}
+  - {input: parts/2.in, route: 2}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, score]}}
@@ -368,7 +374,7 @@ def ids(task: RunTask, *numbers: int) -> tuple[str, ...]:
 # The three tasks
 
 
-def test_islands_runs_each_tuple_once_and_shows_the_samples_early(
+def test_islands_runs_each_test_once_and_shows_the_samples_early(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(islands(primitives))
@@ -391,7 +397,7 @@ def test_islands_runs_each_tuple_once_and_shows_the_samples_early(
     assert task.runs[0].label == "input samples/1.in, answer samples/1.ans"
 
 
-def test_cartpole_crosses_two_axes_and_its_shown_reward_makes_every_run_early(
+def test_cartpole_runs_each_test_in_order_and_its_shown_reward_makes_every_run_early(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(cartpole(primitives))
@@ -429,11 +435,14 @@ name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
-repeat:
-  - inputs: [input, route]
-    tuples:
-      - {input: parts/1.in, route: entrant, title: Small grid}
-      - {input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}
+  route:
+    entrant:
+      parts:
+        - {title: Small grid}
+        - {title: Big grid, max_size: 50MB}
+tests:
+  - {input: parts/1.in, route: 1}
+  - {input: parts/2.in, route: 2}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, score]}}
@@ -444,12 +453,11 @@ scoring:
 """
 
 
-def test_a_titled_tuple_names_its_run_and_is_not_part_of_the_key(
+def test_a_parts_title_and_size_are_its_forms_and_not_part_of_the_key(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(tour(primitives, TITLED))
 
-    assert [run.titles for run in task.runs] == [("Small grid",), ("Big grid",)]
     assert [run.key["route"] for run in task.runs] == [Part(1), Part(2)]
     assert task.entrant["route"].part_details == (
         ("Small grid", 10 * 1024 * 1024),
@@ -457,63 +465,38 @@ def test_a_titled_tuple_names_its_run_and_is_not_part_of_the_key(
     )
 
 
-def test_a_titled_tuple_holding_two_entrant_inputs_sizes_both(
+def test_a_part_without_its_own_size_takes_the_inputs(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    text = TITLED.replace(
-        "      - {input: parts/1.in, route: entrant, title: Small grid}\n"
-        "      - {input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}\n",
-        "      - {input: entrant, route: entrant, title: Both, max_size: 50MB}\n",
-    ).replace("fields: [input, verdict,", "fields: [verdict,")
+    text = TITLED.replace("    entrant:\n", "    entrant:\n      max_size: 2MB\n")
     task = ok(tour(primitives, text))
-    sized = (("Both", 50 * 1024 * 1024),)
-    assert task.entrant["input"].part_details == sized
-    assert task.entrant["route"].part_details == sized
+
+    assert task.entrant["route"].part_details == (
+        ("Small grid", 2 * 1024 * 1024),
+        ("Big grid", 50 * 1024 * 1024),
+    )
 
 
 @pytest.mark.parametrize(
-    ("row", "words"),
+    ("part", "path", "words"),
     [
+        ("{title: Big grid, max_size: lots}", "inputs.route.entrant.parts[1].max_size", "512KB"),
         (
-            "{input: parts/2.in, route: parts/2.out, max_size: 50MB}",
-            "only when it holds entrant",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Big grid, max_size: lots}",
-            "512KB",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Big grid, max_size: 3GB}",
+            "{title: Big grid, max_size: 3GB}",
+            "inputs.route.entrant.parts[1].max_size",
             "at most 2GB",
         ),
-        (
-            "{input: parts/2.in, route: entrant, title: " + ("x" * 61) + "}",
-            "at most 60",
-        ),
-        (
-            "{input: parts/2.in, route: entrant, title: Small grid}",
-            "already called Small grid",
-        ),
-        (
-            '{input: parts/2.in, route: entrant, title: "a\\nb"}',
-            "one line",
-        ),
+        ("{title: " + ("x" * 61) + "}", "inputs.route.entrant.parts[1]", "at most 60"),
+        ("{title: Small grid}", "inputs.route.entrant.parts[1].title", "already called Small grid"),
+        ('{title: "a\\nb"}', "inputs.route.entrant.parts[1].title", "one line"),
     ],
 )
-def test_each_bad_tuple_title_or_size_names_itself(row: str, words: str) -> None:
-    text = TITLED.replace(
-        "{input: parts/2.in, route: entrant, title: Big grid, max_size: 50MB}", row
-    )
-    with pytest.raises(InvalidDefinition) as raised:
-        parse_task(text)
-    assert any(words in problem["message"] for problem in raised.value.errors)
+def test_each_bad_part_title_or_size_names_itself(
+    primitives: dict[str, PrimitiveDeclaration], part: str, path: str, words: str
+) -> None:
+    found = tour(primitives, TITLED.replace("{title: Big grid, max_size: 50MB}", part))
 
-
-def test_a_repeated_input_cannot_be_named_a_tuple_key() -> None:
-    text = TITLED.replace("inputs: [input, route]", "inputs: [title, route]")
-    with pytest.raises(InvalidDefinition) as raised:
-        parse_task(text)
-    assert any("can't be named title" in problem["message"] for problem in raised.value.errors)
+    assert any(words in message for message in at(found, path)), found.problems
 
 
 def test_tour_asks_for_one_route_per_part(primitives: dict[str, PrimitiveDeclaration]) -> None:
@@ -534,9 +517,9 @@ def test_a_number_the_entrant_gives_in_parts_is_a_self_reported_column(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    claimed: {block: sum, over: {runs: all}, of: {run: [all, best]}}\n",
@@ -550,33 +533,42 @@ def test_a_number_the_entrant_gives_in_parts_is_a_self_reported_column(
     assert task.self_reported_values() == {"claimed"}
 
 
-# repeat
+# tests
 
 
-CROSSED_ENTRANT = """\
+SHARED_PART = """\
 name: Tour
 workflow: acme/tour@v1
 inputs:
   best: 1200
   input: parts/1.in
-repeat:
-  - inputs: [route]
-    tuples: [entrant, entrant]
-  - inputs: [best_known]
-    tuples: [1, 2, 3]
+  route: {entrant: {parts: [{}, {}]}}
+tests:
+  - {route: 1, best_known: 1}
+  - {route: 1, best_known: 2}
+  - {route: 1, best_known: 3}
+  - {route: 2, best_known: 1}
+  - {route: 2, best_known: 2}
+  - {route: 2, best_known: 3}
 scoring:
+  groups:
+    first_route: {route: 1}
   show:
     always:
       runs: [{of: all, fields: [verdict, passed]}]
 """
 
 
-def test_an_axis_the_entrant_fills_crosses_with_another(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
+def _shared_part(primitives: Mapping[str, PrimitiveDeclaration], text: str) -> RunTaskCheck:
     workflow = TOUR.replace("  best: number\n", "  best: number\n  best_known: number\n")
     files = {**TOUR_FILES, "request.yaml": workflow.encode()}
-    task = ok(check(primitives, CROSSED_ENTRANT, workflow, files, TOUR_PATHS))
+    return check(primitives, text, workflow, files, TOUR_PATHS)
+
+
+def test_one_part_runs_on_many_tests_and_a_group_picks_its_runs(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    task = ok(_shared_part(primitives, SHARED_PART))
 
     assert [(run.key["route"], run.key["best_known"]) for run in task.runs] == [
         (Part(1), 1),
@@ -586,12 +578,82 @@ def test_an_axis_the_entrant_fills_crosses_with_another(
         (Part(2), 2),
         (Part(2), 3),
     ]
+    assert task.entrant["route"].parts == 2
+    assert task.groups["first_route"] == ids(task, 1, 2, 3)
+    # The scoring, show and leaderboards read the saved groups, not the binder's.
+    keys = {run.id: run.key for run in task.runs}
+    scoring = parse_task(SHARED_PART.encode()).scoring
+    assert members("first_route", scoring, keys) == list(ids(task, 1, 2, 3))
 
 
-def test_a_map_row_fills_each_input_by_its_name(
+@pytest.mark.parametrize(
+    ("old", "new", "path", "words"),
+    [
+        ("{route: 2, best_known: 3}", "{route: 3, best_known: 3}", "tests[5].route", "1 to 2"),
+        ("{route: 2, best_known: 3}", "{route: x, best_known: 3}", "tests[5].route", "1 to 2"),
+        (
+            "first_route: {route: 1}",
+            "first_route: {route: 3}",
+            "scoring.groups.first_route.route",
+            "1 to 2",
+        ),
+        (
+            "parts: [{}, {}]",
+            "parts: [{}, {}, {}]",
+            "inputs.route.entrant.parts[2]",
+            "No test runs part 3",
+        ),
+    ],
+)
+def test_each_test_names_one_of_the_parts_and_every_part_runs(
+    primitives: dict[str, PrimitiveDeclaration], old: str, new: str, path: str, words: str
+) -> None:
+    assert old in SHARED_PART
+    found = _shared_part(primitives, SHARED_PART.replace(old, new))
+
+    assert any(words in message for message in at(found, path)), found.problems
+
+
+def test_a_refused_parts_form_is_the_one_problem_and_still_counts_its_parts(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    """The fourth islands tuple is written answer first; its runs still read
+    text = SHARED_PART.replace("parts: [{}, {}]", "parts: [{title: a}, {title: a}]")
+
+    found = _shared_part(primitives, text)
+
+    assert found.problems
+    assert all(
+        str(problem["path"]).startswith("('inputs', 'route', 'entrant', 'parts'")
+        for problem in found.problems
+    ), found.problems
+
+
+def test_an_input_given_once_is_named_by_no_test(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    text = TOUR_TASK.replace("route: {entrant: {parts: [{}, {}]}}", "route: entrant")
+
+    found = tour(primitives, text)
+
+    assert any("given once, so no test names it" in each for each in at(found, "tests[0].route"))
+
+
+def test_an_input_given_in_parts_is_named_by_the_tests(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    text = TOUR_TASK.replace(", route: 1}", "}").replace(", route: 2}", "}")
+
+    found = tour(primitives, text)
+
+    assert any(
+        "No test runs a part of route" in each for each in at(found, "inputs.route.entrant.parts")
+    )
+
+
+def test_a_test_may_give_its_inputs_in_any_order(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    """The fourth islands test is written answer first; its run still reads
     tests/4.in as input."""
     task = ok(islands(primitives))
 
@@ -601,14 +663,12 @@ def test_a_map_row_fills_each_input_by_its_name(
 @pytest.mark.parametrize(
     ("row", "path", "words"),
     [
-        ("{input: tests/4.in, answr: tests/4.ans}", "repeat[0].tuples[3]", "no value for answer"),
-        ("{input: tests/4.in, answr: tests/4.ans}", "repeat[0].tuples[3].answr", "not one of"),
-        ("[tests/4.in]", "repeat[0].tuples[3]", "has 1 value"),
-        ("tests/4.in", "repeat[0].tuples[3]", "as a list"),
-        ("[tests/4.in, {secret: key}]", "repeat[0].tuples[3][1]", "never in a tuple"),
+        ("{input: tests/4.in, answr: tests/4.ans}", "tests[3]", "no value for answer"),
+        ("[tests/4.in]", "tests[3]", "named settings"),
+        ("{input: tests/4.in, answer: {secret: key}}", "tests[3].answer", "never in a test"),
     ],
 )
-def test_a_tuple_must_give_each_input_of_its_axis(row: str, path: str, words: str) -> None:
+def test_a_test_must_give_each_input_the_tests_give(row: str, path: str, words: str) -> None:
     text = ISLANDS.replace("{answer: tests/4.ans, input: tests/4.in}", row)
     with pytest.raises(InvalidDefinition) as raised:
         parse_task(text)
@@ -622,7 +682,7 @@ def test_a_run_id_is_its_keys_hash_so_a_run_keeps_it_in_every_version(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     first = ok(islands(primitives))
-    without_two = ISLANDS.replace("      - [samples/2.in, samples/2.ans]\n", "")
+    without_two = ISLANDS.replace("  - {input: samples/2.in, answer: samples/2.ans}\n", "")
     second = ok(islands(primitives, without_two))
 
     assert [run.id for run in first.runs] == [run_id_of(run.canonical) for run in first.runs]
@@ -630,12 +690,14 @@ def test_a_run_id_is_its_keys_hash_so_a_run_keeps_it_in_every_version(
 
 
 def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    seeds = ", ".join(str(seed) for seed in range(MOST_RUNS // 2 + 1))
-    found = cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", f"tuples: [{seeds}]"))
+    rows = "".join(f"  - {{env: cartpole, seed: {seed}}}\n" for seed in range(MOST_RUNS + 1))
+    start = CARTPOLE_TASK.index("tests:\n") + len("tests:\n")
+    end = CARTPOLE_TASK.index("scoring:")
+    found = cartpole(primitives, CARTPOLE_TASK[:start] + rows + CARTPOLE_TASK[end:])
 
-    assert at(found, "repeat") == [
-        f"Every combination of these tuples is {2 * (MOST_RUNS // 2 + 1)} runs, and a task can "
-        f"have at most {MOST_RUNS}. Give fewer tuples."
+    assert at(found, "tests") == [
+        f"These are {MOST_RUNS + 1} tests, and a task can have at most {MOST_RUNS}. Give fewer "
+        "tests."
     ]
 
 
@@ -649,7 +711,7 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         (
             "  time_limit: 2\n",
             "  time_limit: 2\n  input: samples/1.in\n",
-            "repeat[0].inputs[0]",
+            "tests[0].input",
             "already filled at inputs.input",
         ),
         ("  time_limit: 2\n", "", "inputs.time_limit", "Give this input a number"),
@@ -662,28 +724,22 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
         ),
         ("default: cpp", "default: rust", "inputs.language.entrant.default", "must be one of"),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, tests/9.ans]",
-            "repeat[0].tuples[2][1]",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: tests/3.in, answer: tests/9.ans}",
+            "tests[2].answer",
             "no file tests/9.ans",
         ),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, tests/]",
-            "repeat[0].tuples[2][1]",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: tests/3.in, answer: tests/}",
+            "tests[2].answer",
             "does not end with /",
         ),
         (
-            "[tests/3.in, tests/3.ans]",
-            "[samples/1.in, samples/1.ans]",
-            "repeat[0].tuples[2]",
-            "same as tuple 1",
-        ),
-        (
-            "[tests/3.in, tests/3.ans]",
-            "[tests/3.in, entrant]",
-            "repeat[0].tuples[2][1]",
-            "Either every tuple",
+            "{input: tests/3.in, answer: tests/3.ans}",
+            "{input: samples/1.in, answer: samples/1.ans}",
+            "tests[2]",
+            "same as test 1",
         ),
     ],
 )
@@ -694,17 +750,6 @@ def test_each_input_is_filled_once_and_fits(
     found = islands(primitives, ISLANDS.replace(old, new))
 
     assert any(words in message for message in at(found, path)), found.problems
-
-
-def test_an_input_two_axes_fill_is_refused(primitives: dict[str, PrimitiveDeclaration]) -> None:
-    text = CARTPOLE_TASK.replace("  - inputs: [seed]\n", "  - inputs: [env]\n")
-    text = text.replace("tuples: [1, 2, 3]", "tuples: [a, b]")
-
-    found = cartpole(primitives, text)
-
-    assert any(
-        "already filled at repeat[0].inputs[0]" in each for each in at(found, "repeat[1].inputs[0]")
-    )
 
 
 def test_a_task_needs_an_entrant_input(primitives: dict[str, PrimitiveDeclaration]) -> None:
@@ -735,7 +780,11 @@ def test_an_input_raising_a_limit_cannot_be_the_entrants(
 def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    text = CARTPOLE_TASK.replace("  - inputs: [env]\n    tuples: [cartpole, cartpole-wind]\n", "")
+    text = "".join(
+        line.replace("env: cartpole-wind, ", "").replace("env: cartpole, ", "")
+        for line in CARTPOLE_TASK.splitlines(keepends=True)
+        if "env: cartpole-wind, " not in line
+    )
     text = text.replace("  episodes: 100\n", "  episodes: 100\n  env: {secret: gym_key}\n")
     text = text.replace(", windy, all]", ", all]").replace(
         "    windy_runs: {env: cartpole-wind}\n", "    windy_runs: {seed: 1}\n"
@@ -859,8 +908,8 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/text.yaml]\nscoring:",
+        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
     files = {"request.yaml": JUDGED.encode()}
     found = check(
@@ -895,8 +944,8 @@ def test_manifest_bounds_agree_for_every_file(
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/other.yaml]\nscoring:",
+        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/other.yaml}\nscoring:",
     )
     found = check(
         primitives,
@@ -923,8 +972,8 @@ def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refu
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
         "scoring:",
-        "repeat:\n  - inputs: [judge_manifest]\n    tuples:\n"
-        "      - [judge/program.yaml]\n      - [judge/text.yaml]\nscoring:",
+        "tests:\n  - {judge_manifest: judge/program.yaml}\n"
+        "  - {judge_manifest: judge/text.yaml}\nscoring:",
     )
     found = check(
         primitives,
@@ -999,19 +1048,19 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {language: cpp}",
             "scoring.groups.st1_tests.language",
-            "filled by the entrant",
+            "given once, so it picks no runs",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {time_limit: 2}",
             "scoring.groups.st1_tests.time_limit",
-            "not repeated",
+            "not given by the tests",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
             "st1_tests: {}",
             "scoring.groups.st1_tests",
-            "at least one repeated input",
+            "at least one input the tests give",
         ),
         (
             "st1_tests: {input: [tests/3.in]}",
@@ -1199,7 +1248,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "fields: [verdict, passed, score, time_ms]",
             "fields: [verdict, passed, score, time_ms, colour]",
             "scoring.show.after_deadline.runs[0].fields[4]",
-            "A run has no field colour. Give one of its repeated inputs, answer and input",
+            "A run has no field colour. Give one of the inputs its tests give, answer and input",
         ),
         (
             "fields: [verdict, passed, score, time_ms]",
@@ -1241,7 +1290,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "values: [st1, st2, total]",
             "values: [st1, st2, total]\n      inputs: [input]",
             "scoring.show.after_deadline.inputs[0]",
-            "input is repeated, so each run has its own",
+            "input is given by the tests, so each run has its own",
         ),
         (
             "values: [st1, st2, total]",
@@ -1286,13 +1335,18 @@ def test_a_name_under_both_later_moments_is_shown_at_whichever_comes_first(
 def test_a_number_is_one_key_however_it_is_written(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    twice = cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", "tuples: [1, 1.0, 3]"))
+    twice = cartpole(
+        primitives, CARTPOLE_TASK.replace("{env: cartpole, seed: 2}", "{env: cartpole, seed: 1.0}")
+    )
     pointed = ok(
-        cartpole(primitives, CARTPOLE_TASK.replace("tuples: [1, 2, 3]", "tuples: [1.0, 2, 3]"))
+        cartpole(
+            primitives,
+            CARTPOLE_TASK.replace("seed: 1}", "seed: 1.0}"),
+        )
     )
     plain = ok(cartpole(primitives, previous=pointed.runs_file()))
 
-    assert any("same as tuple 1" in message for message in at(twice, "repeat[1].tuples[1]"))
+    assert any("same as test 1" in message for message in at(twice, "tests[1]"))
     assert [run.id for run in plain.runs] == [run.id for run in pointed.runs]
 
 
@@ -1844,9 +1898,9 @@ def test_a_program_reading_a_self_reported_column_is_self_reported(
 ) -> None:
     assert ok(mean(primitives)).self_reported_values() == frozenset()
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    mean: {block: exec, program: programs/mean/, language: python, "
@@ -2036,7 +2090,7 @@ def test_a_file_only_a_check_names_is_never_shown_even_in_public() -> None:
     assert not shown_now(definition, "samples/1.in")
     assert check_only(definition, "checks/slow/a.cpp")
     assert not check_only(definition, "samples/1.in")
-    # A file the task gives a setting or a tuple is the task's as well.
+    # A file the task gives a setting or a test is the task's as well.
     shared = parse_task((ISLANDS + CHECKS).replace("checks/empty/", "samples/"))
     assert not check_only(shared, "samples/1.in")
 
@@ -2045,9 +2099,9 @@ def test_a_self_reported_value_newly_shown_asks_again(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = (
-        TOUR_TASK.replace("inputs:\n  best: 1200\n", "")
-        .replace("inputs: [input, route]", "inputs: [input, route, best]")
-        .replace("entrant]", "entrant, entrant]")
+        TOUR_TASK.replace("  best: 1200\n", "  best: {entrant: {parts: [{}, {}]}}\n")
+        .replace("route: 1}", "route: 1, best: 1}")
+        .replace("route: 2}", "route: 2, best: 2}")
         .replace(
             "  values:\n",
             "  values:\n    claimed: {block: sum, over: {runs: all}, of: {run: [all, best]}}\n",

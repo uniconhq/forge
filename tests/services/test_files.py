@@ -17,7 +17,7 @@ import pytest
 from forge.domain.ci_files.task_file import GRADE_PATH, LOCK_FILE, SAVE_PATH
 from forge.domain.clock import FakeClock
 from forge.domain.content import ConflictToken, Edit, start_of
-from forge.domain.definitions import parse_contest
+from forge.domain.definitions import TASK_FILE, parse_contest
 from forge.domain.errors import (
     AdminOnly,
     ConfirmationRequired,
@@ -134,7 +134,7 @@ async def test_an_observer_reads_the_file_the_tree_and_the_history_as_themself(
     listed = await files.tree(setup, bob, sum_task)
     changes = await files.history(setup, bob, sum_task, "statement.md")
 
-    assert found.content.startswith(b"request:\n  name: Sum of Two\n")
+    assert found.content.startswith(b"name: Sum of Two\n")
     assert [(entry.path, entry.forge) for entry in listed] == [
         (".forgejo", True),
         ("1.ans", False),
@@ -273,8 +273,8 @@ async def test_a_tasks_write_is_a_save(setup: Setup, acme: Acme, sum_task: TaskI
     assert (await files.read(setup, acme.ada, sum_task, "statement.md")).content == b"Add.\n"
     assert len(acme.fake.calls_to("write_file")) == 0
     assert [call.arguments["paths"] for call in acme.fake.calls_to("save_files")] == [
-        [GRADE_PATH, SAVE_PATH, "statement.md", "task.yaml"],
-        [GRADE_PATH, SAVE_PATH, LOCK_FILE, "task.yaml"],
+        [GRADE_PATH, SAVE_PATH, "statement.md", TASK_FILE],
+        [GRADE_PATH, SAVE_PATH, LOCK_FILE],
     ]
 
 

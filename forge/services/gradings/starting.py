@@ -222,7 +222,6 @@ async def _start_run(ctx: Context, grading: uuid.UUID, row: Grading, account: As
     by_step = held_steps(plan, kind_of(row))
     given = RunInput(
         runs=[run.id for run in plan.runs],
-        early=[run.id for run in plan.runs if run.early],
         exec_slot=slot.name,
         minutes={step_path(step): minutes_of(each) for step, each in by_step.items()},
         memory={step_path(step): memory_of(each) for step, each in by_step.items()},

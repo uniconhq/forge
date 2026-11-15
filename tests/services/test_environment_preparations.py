@@ -12,7 +12,6 @@ from sqlalchemy import select, text, update
 from forge.db.tables import EnvironmentPreparation, Grading
 from forge.domain.ci_files.task_file import GRADE_PATH, LOCK_FILE, SAVE_PATH
 from forge.domain.content import ConflictToken
-from forge.domain.definitions import TASK_FILE
 from forge.domain.environment import PLATFORMS, Environment, EnvironmentLock
 from forge.domain.errors import ConfirmationRequired, Rejected, TooLarge
 from forge.domain.grading import GradingStatus
@@ -114,7 +113,7 @@ async def test_save_answers_before_resolution_then_publishes_its_dual_platform_l
     repo = acme.fake.state.repos[("acme", "spring.sum.task")]
     (prepared,) = [each for each in repo.history if each.version == publications[-1].version]
     assert prepared.message == "Prepare task plan"
-    assert repo.touched[prepared.version] == {TASK_FILE, LOCK_FILE, GRADE_PATH, SAVE_PATH}
+    assert repo.touched[prepared.version] == {LOCK_FILE, GRADE_PATH, SAVE_PATH}
     parsed = await _lock(setup, sum_task, publications[-1].version)
     assert parsed is not None
     assert set(parsed.platforms) == set(PLATFORMS)

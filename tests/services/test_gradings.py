@@ -54,7 +54,7 @@ from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
 from forge.domain.yaml_models import load_mapping
 from forge.runtime.setup import Setup
-from forge.services import gradings, reconcile, submissions, task_files
+from forge.services import gradings, reconcile, submissions
 from forge.services.access import Organiser
 from forge.testing import FakeClock, head_request, request_text, save_task
 from tests.services.conftest import (
@@ -191,13 +191,10 @@ async def test_a_submit_starts_one_run_as_the_org_account_on_a_machine_its_size(
     assert isinstance(started.identity, AsOrgAccount)
     assert started.identity.org == "acme"
     [publication] = await acme.fake.workspaces.list_publications(entered.task)
-    async with setup.unit_of_work() as ctx:
-        plan = (await task_files.published_at(ctx, entered.task, publication.version)).plan
     assert started.arguments == {
         "grading": row.id,
         "publication": publication.id,
         "workflow": GRADE_FILE,
-        "early": tuple(run.id for run in plan.runs if run.early),
         "exec_slot": "small",
     }
     run = acme.fake.ci.runs[RunId(after.run_id)]

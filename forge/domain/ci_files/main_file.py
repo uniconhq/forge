@@ -52,7 +52,6 @@ CALL_INPUTS: dict[str, dict[str, Any]] = {
     "workflow_sha": {"type": "string", "required": True},
     "prefix": {"type": "string", "default": ""},
     "run": {"type": "string", "required": True},
-    "images": {"type": "string", "required": True},
     "environment": {"type": "string", "default": "null"},
 }
 """The inputs every `main.yml` takes from its caller (6.2)."""
@@ -85,6 +84,19 @@ class WorkflowUse:
 
     repo: str
     sha: str
+
+    @property
+    def workflow(self) -> str:
+        """The id of the workflow whose repo it is."""
+        return self.repo.removesuffix(REPO_SUFFIX)
+
+
+REPO_SUFFIX = ".workflow"
+
+
+def workflow_repo(workflow: str) -> str:
+    """The repo a workflow's files are in, by the workflow's id."""
+    return f"{workflow}{REPO_SUFFIX}"
 
 
 Use = PrimitiveUse | WorkflowUse
@@ -403,6 +415,7 @@ class _Writer:
                 ports=ports,
                 files=frozenset(files),
                 repos=repos,
+                image=primitive.image,
             )
         )
 
@@ -418,7 +431,6 @@ class _Writer:
                 "workflow_sha": to.sha,
                 "prefix": f"{PREFIX}{step}.",
                 "run": "${{ inputs.run }}",
-                "images": "${{ inputs.images }}",
                 "environment": "${{ inputs.environment }}",
                 **inputs,
             },
@@ -559,6 +571,23 @@ def read_request(
     return request
 
 
+def pinned_images(main: bytes) -> dict[str, str]:
+    """Each primitive step's image in a version's `main.yml`, by its id.
+    `ValueError` for a file not of forge's shape."""
+    try:
+        return {
+            _job_id(job): next(
+                step["uses"].removeprefix("docker://")
+                for step in job["steps"]
+                if step.get("uses", "").startswith("docker://")
+            )
+            for job in _mapping(main)["jobs"].values()
+            if "uses" not in job
+        }
+    except (KeyError, TypeError, AttributeError, StopIteration) as error:
+        raise ValueError(f"the workflow's files are not of forge's shape: {error}") from None
+
+
 def _job_id(job: Mapping[str, Any]) -> str:
     if "uses" in job:
         found: str = job["with"]["prefix"]
@@ -604,14 +633,15 @@ def _read(text: str, ids: Mapping[str, str], typed: Any) -> Any:
         return _step_reference(value["step"].removeprefix(PREFIX), value["output"])
     if isinstance(value, dict) and "workflow" in value:
         return str(Reference("workflow", value["workflow"].removeprefix("/")))
-    return _typed(value, typed)
+    return typed_value(value, typed)
 
 
-def _typed(value: Any, typed: Any) -> Any:
+def typed_value(value: Any, typed: Any) -> Any:
+    """A value read from its text, as its declared type `typed` reads it."""
     if isinstance(value, list):
-        return [_typed(each, typed) for each in value]
+        return [typed_value(each, typed) for each in value]
     if isinstance(value, dict):
-        return {key: _typed(each, None) for key, each in value.items()}
+        return {key: typed_value(each, None) for key, each in value.items()}
     if not isinstance(value, str):
         return value
     if typed == Type.BOOLEAN and value in ("true", "false"):

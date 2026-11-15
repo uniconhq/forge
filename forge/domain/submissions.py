@@ -17,11 +17,11 @@ default is required; an enum's value is one of the task's `options`, the
 workflow's when the task narrows none, and a number lies within `min` and
 `max`.
 
-An entrant input inside the task's `repeat` is given part by part, each
-part its tuple's position from 1, its files at
-`files/<input id>/<part>/<relative path>` and its value in a map from part
-to value, so a label never shows a hidden file's name. A part not given is
-left out, and every run made from its tuple is skipped (`skipped`).
+An entrant input given in parts is given part by part, each part its
+number from 1, its files at `files/<input id>/<part>/<relative path>` and
+its value in a map from part to value, so a label never shows a hidden
+file's name. A part not given is left out, and every run of a test naming
+it is skipped (`skipped`).
 
     {"schema_version": 6, "inputs": {
       "best": {"value": 1200},
@@ -44,10 +44,10 @@ import yaml
 
 from forge.domain import exact_json
 from forge.domain.contracts import violation
-from forge.domain.definitions import DEFAULT_MAX_SIZE, ENTRANT, Form
+from forge.domain.definitions import DEFAULT_MAX_SIZE, ENTRANT, Form, Part
 from forge.domain.errors import InvalidInputs
 from forge.domain.ids import SubmissionId, VersionId
-from forge.domain.run_task import Part, Run
+from forge.domain.run_task import Run
 from forge.domain.types import FILES, Type
 from forge.domain.uploads import filename_problem
 from forge.domain.yaml_models import size_in_words
@@ -62,7 +62,7 @@ KEY_CHARACTERS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ
 
 @dataclass(frozen=True, slots=True)
 class FieldPart:
-    """One part of an entrant input: the tuple's title, and the most that
+    """One part of an entrant input: the title on its form, and the most that
     part may hold, in bytes.
     """
 
@@ -74,7 +74,7 @@ class FieldPart:
 class Field:
     """One input the entrant gives: what the plan declares of it, its type
     and an enum's options, the task's form details, its label, default,
-    bounds, options and size, and its parts when it is inside `repeat`.
+    bounds, options and size, and its parts when it is given in parts.
     """
 
     id: str
@@ -241,7 +241,7 @@ def lay_out_runs(
     uploads: Mapping[uuid.UUID, UploadedFile],
 ) -> Layout:
     """A submission, version 6: `given` for inputs `declared`, `parts`
-    giving how many parts each input inside the task's `repeat` has, each
+    giving how many parts each input given in parts has, each
     upload of which is in `uploads`. An input given once has its files
     under `files/<input id>/`; one in parts needs at least one part, each
     part's files under `files/<input id>/<part>/`. `InvalidInputs` naming
@@ -289,7 +289,7 @@ def _parts(
     uploads: Mapping[uuid.UUID, UploadedFile],
     files: dict[str, uuid.UUID],
 ) -> dict[str, Any] | str:
-    """An input inside the task's `repeat`: each part given, by its number,
+    """An input given in parts: each part given, by its number,
     or a sentence saying what is wrong.
     """
     if given is None or not given.parts:
@@ -334,8 +334,8 @@ def _in_part(path: str, input_id: str, number: int) -> str:
 
 
 def skipped(runs: Sequence[Run], inputs: Mapping[str, Any]) -> frozenset[str]:
-    """The runs a submission's `inputs` skips: each made from a
-    tuple whose part of an entrant input was not given.
+    """The runs a submission's `inputs` skips: each running a part
+    of an entrant input that was not given.
     """
     return frozenset(
         run.id

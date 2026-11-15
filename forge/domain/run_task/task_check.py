@@ -65,13 +65,10 @@ def manifest_files(definition: TaskDefinition, checked: RunWorkflowCheck) -> set
         given = definition.inputs.get(name)
         if isinstance(given, str) and given != ENTRANT:
             found.add(given)
-    for axis in definition.repeat:
-        for index, name in enumerate(axis.inputs):
-            if name in wanted:
-                for row in axis.rows:
-                    value = row[index] if index < len(row) else None
-                    if isinstance(value, str) and value != ENTRANT:
-                        found.add(value)
+    for row in definition.tests:
+        for name, value in row.items():
+            if name in wanted and isinstance(value, str):
+                found.add(value)
     return found
 
 
@@ -134,7 +131,7 @@ def check_run_task(
     )
     early = task.early()
     task = RunTask(
-        tuple(Run(run.id, run.key, run.id in early, run.titles) for run in runs),
+        tuple(Run(run.id, run.key, run.id in early) for run in runs),
         task.groups,
         task.values,
         task.show,

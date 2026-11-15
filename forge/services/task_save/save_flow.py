@@ -18,7 +18,6 @@ from forge.domain.publication_record import Check, Publication, write_note
 from forge.domain.regrades import RegradeCause
 from forge.domain.roles import Role, contest_id_of, holds, task_scope
 from forge.domain.run_plan import (
-    RELEASE_MOVED,
     Snapshot,
     pin_moved,
     run_plan_changes,
@@ -163,11 +162,6 @@ async def save(
             after = anticipated(after, environment, checked.run_task.entrant, previous)
         changed = run_plan_changes(before, after)
         pinned = pin_moved(before, after)
-        if RELEASE_MOVED in changed and not await entrant_view.results_released(ctx, task):
-            # The released split moved while no grading takes it: one made
-            # at a release takes it as it then stands, so nothing grades
-            # again for it (stage 5 section 6 item 44).
-            changed = tuple(each for each in changed if each != RELEASE_MOVED)
         scores = await _scores_only(ctx, task, latest, before, after, changed)
         rerun = steps_run_again(before, after)
         read = ReadChanges(
@@ -252,10 +246,6 @@ async def save(
                     later, PLATFORM, task, listing, {}, final, published_files
                 )
                 final_changed = run_plan_changes(before, actual)
-                if RELEASE_MOVED in final_changed and not await entrant_view.results_released(
-                    later, task
-                ):
-                    final_changed = tuple(each for each in final_changed if each != RELEASE_MOVED)
                 final_scores = await _scores_only(
                     later, task, latest, before, actual, final_changed
                 )

@@ -143,6 +143,11 @@ class ConflictToken(str):
     __slots__ = ()
 
 
+def blob_id(content: bytes) -> ConflictToken:
+    """The id git gives a file holding `content`, which is its token."""
+    return ConflictToken(hashlib.sha1(b"blob %d\0" % len(content) + content).hexdigest())
+
+
 def joint_token(tokens: Mapping[str, str]) -> ConflictToken:
     """One token for several files read together, by path, a missing one's
     as empty, so a write over a change to any of them is a conflict."""
@@ -290,8 +295,8 @@ class WrittenEdit:
 @dataclass(frozen=True, slots=True)
 class FileSet:
     """Every file of a place at one version, by path, each with its token,
-    and the size in bytes of each the forge gave one for. A folder is there
-    exactly when some file is under it.
+    its git blob id (`blob_id`), and the size in bytes of each the forge
+    gave one for. A folder is there exactly when some file is under it.
     """
 
     version: VersionId

@@ -68,6 +68,7 @@ from forge.domain.run_showing import TextAt
 from forge.domain.submission_state import SubmissionState
 from forge.domain.submissions import SubmittedInput
 from forge.runtime.context import Context
+from forge.runtime.memo import Memo
 from forge.runtime.setup import Setup
 from forge.services import (
     entrant_view,
@@ -313,18 +314,16 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
     assert set(grading.runs[0]) == {
         "group",
         "place",
-        "tuples",
+        "key",
         "verdict",
         "passed",
         "reports",
         "texts",
     }
-    assert grading.runs[0]["tuples"] == [
-        {
-            "title": None,
-            "key": {"input": {"file": "samples/1.in"}, "answer": {"file": "samples/1.ans"}},
-        }
-    ]
+    assert grading.runs[0]["key"] == {
+        "input": {"file": "samples/1.in"},
+        "answer": {"file": "samples/1.ans"},
+    }
     # Exactly the fields the run entry lists: score and time_ms, not the
     # memory used nor the log the workflow also gives.
     assert grading.runs[0]["reports"] == [
@@ -346,10 +345,10 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
         ("all", 3, "accepted"),
         ("all", 4, "accepted"),
     ]
-    # No run entry lists the input of all, so a run's tuple never names its files.
-    assert [run["tuples"] for run in grading.runs[4:]] == [
-        [{"title": None, "key": {}}],
-        [{"title": None, "key": {}}],
+    # No run entry lists the input of all, so a run's key never names its files.
+    assert [run["key"] for run in grading.runs[4:]] == [
+        {},
+        {},
     ]
 
 
@@ -400,7 +399,7 @@ async def test_a_group_moved_to_always_shows_its_hidden_runs_at_once(
         ("st2_tests", 2, "accepted"),
     ]
     # The run entry shows the input of each of its runs.
-    assert [run["tuples"][0]["key"] for run in grading.runs[2:]] == [
+    assert [run["key"] for run in grading.runs[2:]] == [
         {"input": {"file": "tests/3.in"}},
         {"input": {"file": "tests/4.in"}},
     ]
@@ -877,7 +876,8 @@ async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
     setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Withdrawn by its digest, though under another registry's name and
-    with a tag beside it: every step whose image has that digest is."""
+    with a tag beside it: every step whose image has that digest is. The
+    start plans the publication again, as a new process does."""
     islands = await _checked(setup, acme)
     await _submit(setup, acme, islands)
     [first] = await _rows(setup, "grading")
@@ -890,6 +890,7 @@ async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
         "_settings",
         setup.settings.model_copy(update={"withdrawn_images": frozenset({renamed})}),
     )
+    monkeypatch.setattr(setup, "_memo", Memo(setup.clock))
 
     await _submit(setup, acme, islands, user=9)
 
@@ -1186,9 +1187,11 @@ async def test_a_grading_no_machine_holds_ends_saying_so(
     setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Slots made smaller since the task was saved leave its grading
-    nowhere to run, so it is not started."""
+    nowhere to run, so it is not started. Its publication still reads,
+    planned afresh after a restart."""
     islands = await _checked(setup, acme)
     monkeypatch.setattr(setup.settings, "slot_sizes", (Slot("tiny", 1, 64),))
+    monkeypatch.setattr(setup, "_memo", Memo(setup.clock))
 
     await _submit(setup, acme, islands)
 

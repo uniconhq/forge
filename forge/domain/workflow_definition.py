@@ -1,7 +1,7 @@
 """A workflow as its request defines it (SIMPLER-CORE.md 7,
 `RunWorkflow`): the inputs one run takes, the steps it runs in order, and
 the outputs it gives beside the verdict every run has. It describes one
-run: the task says who gives each input and what repeats. Its `outputs`
+run: the task says who gives each input and what its tests give. Its `outputs`
 add only a title and a unit, since what a number means is the primitive's
 or the program's that made it. A number or a text output is a column of
 the run; a file output is not. The request has no name and no version: the
@@ -78,7 +78,7 @@ RUN_NAMES = ("verdict", "passed")
 """What Unicon gives every run itself: its verdict, and `passed`, 1 when the
 verdict is `accepted`, else 0 (SIMPLER-CORE.md 7.3). A workflow names no
 input or output with one, nor with one of `RESERVED_NAMES`."""
-FORGE_INPUTS = ("workflow_sha", "prefix", "run", "images", "environment", "results")
+FORGE_INPUTS = ("workflow_sha", "prefix", "run", "environment", "results")
 """The inputs forge passes or dispatches itself (6.2, 6.3). A workflow input
 of one of these names would be given forge's value, or overridden by a
 dispatch input of the same name (Forgejo issue #12997)."""
@@ -361,7 +361,7 @@ def typed_code(value: object, *, references: bool, at: Path = ()) -> list[Proble
 class RunInput(Model):
     """One input of a workflow (SIMPLER-CORE.md 7.1): its type, `options`
     on an enum, `optional` on an input a task may leave out, and the task
-    form's `title`, `help` and `unit`. Who gives it, and whether it repeats,
+    form's `title`, `help` and `unit`. Who gives it, and whether the tests give it,
     are the task's.
     """
 

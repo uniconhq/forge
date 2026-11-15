@@ -193,12 +193,12 @@ def details_problems(
 ) -> list[tuple[Path, str]]:
     found: list[tuple[Path, str]] = []
     allowed = {
-        "text": {"label", "default"},
-        "number": {"label", "default", "min", "max"},
-        "boolean": {"label", "default"},
-        "enum": {"label", "default", "options"},
-        "file": {"label", "max_size"},
-        "folder": {"label", "max_size"},
+        "text": {"label", "default", "parts"},
+        "number": {"label", "default", "min", "max", "parts"},
+        "boolean": {"label", "default", "parts"},
+        "enum": {"label", "default", "options", "parts"},
+        "file": {"label", "max_size", "parts"},
+        "folder": {"label", "max_size", "parts"},
     }[kind]
     for key in sorted(details.model_fields_set - allowed):
         found.append(
@@ -222,6 +222,26 @@ def details_problems(
         problem = _default_problem(details, kind, workflow_options)
         if problem is not None:
             found.append((("default",), problem))
+    titles: set[str] = set()
+    for index, part in enumerate(details.parts or []):
+        at: Path = ("parts", index)
+        if part.max_size is not None and "max_size" not in allowed:
+            found.append(
+                ((*at, "max_size"), f"A {_KIND_WORDS[kind]} input's part takes no size. Remove it.")
+            )
+        elif part.max_size is not None and part.max_size > FILE_CEILING:
+            found.append(
+                ((*at, "max_size"), "This must be at most 2GB, the largest file Unicon takes.")
+            )
+        if part.title is not None and part.title in titles:
+            found.append(
+                (
+                    (*at, "title"),
+                    f"Another part is already called {part.title}. Choose another title.",
+                )
+            )
+        if part.title is not None:
+            titles.add(part.title)
     return found
 
 
@@ -240,6 +260,7 @@ _FORM_WORDS = {
     "max": "a maximum",
     "options": "options",
     "max_size": "a largest size",
+    "parts": "parts",
 }
 
 

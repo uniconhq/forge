@@ -6,10 +6,9 @@ from forge.domain.blocks.catalogue import ALL, EXEC, FIRST_NOT_PASSED
 from forge.domain.blocks.check import ValuesCheck
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import TaskCheck
-from forge.domain.definitions import AFTER_RELEASE, ALWAYS, Form, ShowTimes
+from forge.domain.definitions import AFTER_RELEASE, ALWAYS, Form, Part, ShowTimes
 from forge.domain.primitives import Port
 from forge.domain.program_manifest import PROGRAM_FILE
-from forge.domain.run_task.records import Part
 from forge.domain.run_task.show_rules import canonical, listed, picks, results, shown_when
 from forge.domain.run_task.task_helpers import (
     _value_words,
@@ -20,15 +19,14 @@ from forge.domain.yaml_models import Problem, joined
 
 @dataclass(frozen=True, slots=True)
 class Run:
-    """One run: its id, its key, each repeated input's value, a `Part` where
-    the entrant fills it, in the order the axes give them, and whether it
-    is early before any release.
+    """One run: its id, its key, each value its test gives, a `Part` where
+    it names the entrant's part, and whether it is early before any
+    release.
     """
 
     id: str
     key: Mapping[str, object]
     early: bool
-    titles: tuple[str | None, ...] | None = None
 
     @property
     def canonical(self) -> str:
@@ -125,7 +123,7 @@ class RunTask:
 
     @property
     def columns(self) -> frozenset[str]:
-        """The repeated inputs the task fills, each a run's own input `show`
+        """The inputs the tests give, each a run's own input `show`
         may show among a run's fields, the entrant's given in parts not
         among them."""
         if not self.runs:

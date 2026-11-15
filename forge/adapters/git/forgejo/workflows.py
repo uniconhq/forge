@@ -153,6 +153,14 @@ class ForgejoWorkflows:
         await self._require_mark(as_, ref)
         return VersionId(await self._repos.require_version(as_, ref.owner, ref.repo, version))
 
+    async def versions_at(
+        self, as_: Identity, workflow: WorkflowId, at: VersionId
+    ) -> tuple[str, ...]:
+        ref = parse_workflow(workflow)
+        await self._require_mark(as_, ref)
+        tags = await self._repos.tags(as_, ref.owner, ref.repo)
+        return tuple(str(tag["name"]) for tag in tags if tag["commit"]["sha"] == str(at))
+
     async def read_workflow_at(
         self, as_: Identity, workflow: WorkflowId, at: VersionId, path: str
     ) -> File:

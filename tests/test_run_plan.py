@@ -19,7 +19,7 @@ from forge.domain import exact_json
 from forge.domain.blocks.evaluate import Column, RunResult, evaluate
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import CHECKS_ROOM, RUNS_KEPT, check_room, keep_runs
-from forge.domain.content import named_by
+from forge.domain.content import blob_id, named_by
 from forge.domain.definitions import DEFAULT_MAX_SIZE, parse_task
 from forge.domain.environment import PLATFORMS, EnvironmentLock, LanguageLock
 from forge.domain.grading import PLATFORM_MACHINE, Machine, Slot, run_machine
@@ -168,12 +168,12 @@ def planned(
     assert found.problems == [] and found.task is not None
     named = files_named(parsed, found.task)
     task_files = {
-        path: FileFact(size=(sizes or {}).get(path, 3), sha256=_sha256(path.encode()))
+        path: FileFact(size=(sizes or {}).get(path, 3), blob=blob_id(path.encode()))
         for entry in named.task
         for path in named_by(paths, entry)
     }
     workflow_files = {
-        path: FileFact(size=len(files[path]), sha256=_sha256(files[path]))
+        path: FileFact(size=len(files[path]), blob=blob_id(files[path]))
         for entry in named.workflow
         for path in named_by(files, entry)
     }
@@ -187,6 +187,7 @@ def planned(
         commit=COMMIT,
         task_files=task_files,
         workflow_files=workflow_files,
+        images={step.id: primitives[str(step.use)].image for step in parsed.steps},
         machine=machine,
         programs=programs or {use: primitives[use] for use in PROGRAM_USES},
         environment=environment,
@@ -405,11 +406,10 @@ def test_a_step_that_tells_its_compile_once_given_a_language_per_run_is_refused(
     first one's log and compile error for every run."""
     text = ISLANDS.replace(
         "  language: {entrant: {options: [cpp, python], default: cpp}}\n", ""
-    ).replace(
-        "  - inputs: [input, answer]\n    tuples:\n",
-        "  - inputs: [language]\n    tuples: [cpp, python]\n"
-        "  - inputs: [input, answer]\n    tuples:\n",
-    )
+    ).replace("answer: samples/1.ans}", "answer: samples/1.ans, language: cpp}")
+    text = text.replace("answer: samples/2.ans}", "answer: samples/2.ans, language: python}")
+    text = text.replace("answer: tests/3.ans}", "answer: tests/3.ans, language: cpp}")
+    text = text.replace("input: tests/4.in}", "input: tests/4.in, language: cpp}")
 
     assert refused(islands(primitives, text)) == {
         "workflow": [
@@ -584,26 +584,18 @@ def test_a_titled_tour_keeps_each_parts_title_and_size(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     plan = ok(planned(primitives, TITLED, TOUR, TOUR_FILES, TOUR_PATHS))
-    (r1,) = ids(plan, 1)
-
     details = plan.entrant["route"].part_details or ()
     assert [(part.title, part.max_size) for part in details] == [
         ("Small grid", 10 * 1024 * 1024),
         ("Big grid", 50 * 1024 * 1024),
     ]
     assert plan.entrant["route"].max_size == 50 * 1024 * 1024
-    assert [run.titles for run in plan.runs] == [("Small grid",), ("Big grid",)]
     plain = ok(planned(primitives, TOUR_TASK, TOUR, TOUR_FILES, TOUR_PATHS))
     assert run_plan_changes(_snapshot(plain), _snapshot(plan)) == (
         "The largest size of part 2 of route changed.",
     )
-    renamed = plan.model_copy(
-        update={
-            "runs": tuple(
-                run.model_copy(update={"titles": ("Other",)}) if run.id == r1 else run
-                for run in plan.runs
-            )
-        }
+    renamed = ok(
+        planned(primitives, TITLED.replace("Small grid", "Other"), TOUR, TOUR_FILES, TOUR_PATHS)
     )
     assert run_plan_changes(_snapshot(plan), _snapshot(renamed)) == ()
     route = plan.entrant["route"]
@@ -649,10 +641,8 @@ def task_manifest_tour(primitives: dict[str, PrimitiveDeclaration]) -> RunPlan:
     workflow = TOUR.replace("  best: number\n", "  best: number\n  manifest: file\n").replace(
         "${{ workflow.checker/program.yaml }}", "${{ inputs.manifest }}"
     )
-    task = (
-        TOUR_TASK.replace("inputs: [input, route]", "inputs: [input, route, manifest]")
-        .replace("entrant]", "entrant, check/one.yaml]", 1)
-        .replace("[parts/2.in, entrant]", "[parts/2.in, entrant, check/two.yaml]")
+    task = TOUR_TASK.replace("route: 1}", "route: 1, manifest: check/one.yaml}").replace(
+        "route: 2}", "route: 2, manifest: check/two.yaml}"
     )
     reports = (
         b"reports:\n  length: {at_least: 0}\n  score: {better: higher, at_least: 0, at_most: 1}\n"
@@ -719,10 +709,8 @@ def test_task_manifests_with_disagreeing_bounds_are_refused(
     workflow = TOUR.replace("  best: number\n", "  best: number\n  manifest: file\n").replace(
         "${{ workflow.checker/program.yaml }}", "${{ inputs.manifest }}"
     )
-    task = (
-        TOUR_TASK.replace("inputs: [input, route]", "inputs: [input, route, manifest]")
-        .replace("entrant]", "entrant, check/one.yaml]", 1)
-        .replace("[parts/2.in, entrant]", "[parts/2.in, entrant, check/two.yaml]")
+    task = TOUR_TASK.replace("route: 1}", "route: 1, manifest: check/one.yaml}").replace(
+        "route: 2}", "route: 2, manifest: check/two.yaml}"
     )
     parsed = workflow_of(workflow)
     found = check_run_task(
@@ -799,9 +787,9 @@ name: Generated
 workflow: acme/generated@v1
 inputs:
   code: entrant
-repeat:
-  - inputs: [seed]
-    tuples: [1, 2]
+tests:
+  - {seed: 1}
+  - {seed: 2}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, time_ms]}}
@@ -875,9 +863,9 @@ name: Self tested
 workflow: acme/selftested@v1
 inputs:
   code: entrant
-repeat:
-  - inputs: [input]
-    tuples: [samples/1.in, tests/2.in]
+tests:
+  - {input: samples/1.in}
+  - {input: tests/2.in}
 scoring:
   groups:
     shown: {input: [samples/1.in]}
@@ -915,12 +903,14 @@ def test_once_steps_run_before_the_runs_that_read_them(
 # Pipelines
 
 
-def test_a_grading_runs_the_runs_shown_during_the_contest_first(
+def test_a_grading_runs_its_runs_in_the_tasks_order_whatever_is_shown(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    """The hidden test comes first in the task, but the shown sample is
-    graded first (#649)."""
-    task = SELF_TESTED_TASK.replace("[samples/1.in, tests/2.in]", "[tests/2.in, samples/1.in]")
+    """The hidden test comes first in the task, and is graded first."""
+    task = SELF_TESTED_TASK.replace(
+        "  - {input: samples/1.in}\n  - {input: tests/2.in}\n",
+        "  - {input: tests/2.in}\n  - {input: samples/1.in}\n",
+    )
 
     plan = ok(
         planned(
@@ -934,7 +924,7 @@ def test_a_grading_runs_the_runs_shown_during_the_contest_first(
     r1, r2 = ids(plan, 1, 2)
 
     assert [(run.id, run.early) for run in plan.runs] == [(r1, False), (r2, True)]
-    assert held(plan, "solution").runs == (r2, r1)
+    assert held(plan, "solution").runs == (r1, r2)
 
 
 def test_compiled_shown_now_is_refused_nothing_with_or_without_a_shown_run(
@@ -1023,9 +1013,9 @@ workflow: acme/linked@v1
 inputs:
   code: entrant
   grader: grader/
-repeat:
-  - inputs: [input]
-    tuples: [samples/1.in, tests/2.in]
+tests:
+  - {input: samples/1.in}
+  - {input: tests/2.in}
 scoring:
   groups:
     shown: {input: [samples/1.in]}
@@ -1102,7 +1092,8 @@ def test_a_header_input_shown_always_taints_nothing_and_a_hidden_test_file_still
     assert [run.id for run in plan.runs if run.early] == [r1]
     assert plan.notes == ()
     hidden = shown.replace(
-        "tuples: [samples/1.in, tests/2.in]", "tuples: [tests/2.in, tests/3.in]"
+        "  - {input: samples/1.in}\n  - {input: tests/2.in}\n",
+        "  - {input: tests/2.in}\n  - {input: tests/3.in}\n",
     ).replace("shown: {input: [samples/1.in]}", "shown: {input: [tests/2.in]}")
     unlisted = hidden.replace(
         "fields: [input, verdict, passed, score]", "fields: [verdict, passed, score]"
@@ -1229,9 +1220,8 @@ workflow: acme/keyed@v1
 inputs:
   code: entrant
   key: hidden/key.txt
-repeat:
-  - inputs: [input]
-    tuples: [samples/1.in]
+tests:
+  - {input: samples/1.in}
 scoring:
   values:
     total: {block: sum, over: {runs: all}, of: {run: [all, score]}}
@@ -1386,11 +1376,11 @@ name: Per language
 workflow: acme/per-language@v1
 inputs:
   code: entrant
-repeat:
-  - inputs: [language]
-    tuples: [c, python]
-  - inputs: [input]
-    tuples: [samples/1.in, tests/2.in]
+tests:
+  - {language: c, input: samples/1.in}
+  - {language: c, input: tests/2.in}
+  - {language: python, input: samples/1.in}
+  - {language: python, input: tests/2.in}
 scoring:
   values:
     built: {fact: compiled}
@@ -1453,9 +1443,9 @@ inputs:
   code: entrant
   warm_limit: 1
   time_limit: 400
-repeat:
-  - inputs: [input]
-    tuples: [tests/1.in, tests/2.in]
+tests:
+  - {input: tests/1.in}
+  - {input: tests/2.in}
 scoring:
   show:
     after_deadline:
@@ -1506,7 +1496,7 @@ def test_a_step_over_the_machine_is_refused_at_what_gives_its_largest_file(
     problems = refused(islands(primitives, sizes={"tests/3.ans": 17 * 1024 * 1024 * 1024}))
 
     assert problems == {
-        "repeat[0].inputs[1]": [
+        "tests": [
             "The step compare needs 19232 MB of memory, with the files it copies in beside its "
             "programs, the largest `tests/3.ans` at 17408 MB, but no machine this task may run "
             "on has more than 16384."
@@ -1563,9 +1553,9 @@ workflow: acme/sidebyside@v1
 inputs:
   code: entrant
   memory: 3000
-repeat:
-  - inputs: [input]
-    tuples: [tests/1.in, tests/2.in]
+tests:
+  - {input: tests/1.in}
+  - {input: tests/2.in}
 scoring:
   show:
     after_deadline:
@@ -1697,9 +1687,7 @@ def test_a_save_says_what_its_plan_changed(primitives: dict[str, PrimitiveDeclar
     assert run_plan_changes(_snapshot(before), _snapshot(longer)) == (
         "The inputs of the step solution changed.",
     )
-    assert run_plan_changes(_snapshot(before), _snapshot(shown)) == (
-        "What is shown during the contest moved, so other runs are graded first.",
-    )
+    assert run_plan_changes(_snapshot(before), _snapshot(shown)) == ()
     assert run_plan_changes(
         _snapshot(before, {"tests/3.in": "a"}), _snapshot(before, {"tests/3.in": "b"})
     ) == ("The file tests/3.in changed.",)
@@ -1774,17 +1762,13 @@ def test_a_plan_a_release_moves_nothing_in_holds_no_released_split(
     assert plan.for_split(True) is plan
 
 
-def test_a_save_says_when_what_a_release_shows_moved(
+def test_moving_what_a_release_shows_changes_no_grading(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     before = ok(islands(primitives))
     after = ok(islands(primitives, RELEASING))
 
-    assert run_plan_changes(_snapshot(before), _snapshot(after)) == (
-        "What a release shows moved, so a grading made while results are released runs other "
-        "runs first.",
-    )
-    assert run_plan_changes(_snapshot(after), _snapshot(after)) == ()
+    assert run_plan_changes(_snapshot(before), _snapshot(after)) == ()
 
 
 # A value's program
@@ -1872,7 +1856,6 @@ def test_a_values_program_under_after_release_runs_in_the_score_run_once_release
 
     assert laid_out(plan)["score"] == [("exec-mean", None)]
     assert plan.released is not None
-    assert all(each.step != "exec-mean" for each in plan.released.grading)
 
 
 def test_a_workflow_step_named_as_a_values_program_step_is_refused(
@@ -2008,10 +1991,12 @@ def test_a_check_giving_more_than_the_entrant_may_is_refused(
 
 def _long_keyed(stem: str) -> tuple[str, frozenset[str]]:
     """CHECKED with 20 more runs whose files' names start with `stem`."""
-    runs = "".join(f"      - [tests/{stem}{n}.in, tests/{stem}{n}.ans]\n" for n in range(5, 25))
+    runs = "".join(
+        f"  - {{input: tests/{stem}{n}.in, answer: tests/{stem}{n}.ans}}\n" for n in range(5, 25)
+    )
     task = CHECKED.replace(
-        "      - {answer: tests/4.ans, input: tests/4.in}\n",
-        "      - {answer: tests/4.ans, input: tests/4.in}\n" + runs,
+        "  - {answer: tests/4.ans, input: tests/4.in}\n",
+        "  - {answer: tests/4.ans, input: tests/4.in}\n" + runs,
     ).replace("time_limit: 2", "time_limit: 0.1")
     paths = CHECKED_PATHS | {
         f"tests/{stem}{n}.{end}" for n in range(5, 25) for end in ("in", "ans")

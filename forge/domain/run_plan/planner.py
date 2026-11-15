@@ -9,6 +9,7 @@ from forge.domain.content import named_by
 from forge.domain.definitions import (
     DEFAULT_MAX_SIZE,
     PUBLIC_FOLDER,
+    Part,
     Scoring,
     TaskDefinition,
 )
@@ -63,7 +64,6 @@ from forge.domain.run_plan.records import (
 from forge.domain.run_task import (
     FIRST_NOT_PASSED,
     SHOWN_WORDS,
-    Part,
     RunTask,
     listed,
     once_problems,
@@ -122,6 +122,7 @@ class _Planner:
         task_files: Mapping[str, FileFact],
         workflow_files: Mapping[str, FileFact],
         machine: Machine,
+        images: Mapping[str, str],
         inner_files: Mapping[int, Mapping[str, FileFact]] | None = None,
     ) -> None:
         self.definition = definition
@@ -132,17 +133,18 @@ class _Planner:
         self.task_files = task_files
         self.workflow_files = workflow_files
         self.machine = machine
+        self.images = images
         self.inner_files = inner_files or {}
         self.entrant = frozenset(task.entrant)
         self.repeated = frozenset(task.runs[0].key) if task.runs else frozenset()
-        """The inputs whose value differs per run: each repeated one, the
+        """The inputs whose value differs per run: each the tests give, the
         entrant's given in parts among them."""
         self.classes: dict[str, StepClass] = {}
         """How often, and in which pipeline, each workflow step runs: once
         or once per run, in each grading."""
         self.reading: dict[str, StepClass] = {}
         """What each workflow step reads, as `step_class` classes it:
-        whether the entrant's inputs and a repeated input, directly or
+        whether the entrant's inputs and an input the tests give, directly or
         through a step before it. A step reading nothing of the entrant's
         is classed as if done at the save, though it runs in each grading
         (`_GRADED`)."""
@@ -319,8 +321,8 @@ class _Planner:
         return {"entrant": name}
 
     def _given(self, name: str, run: Any) -> object:
-        """What the task fills an input with in `run`: its repeated value or
-        its setting, or `_ABSENT` for an optional input left out.
+        """What the task fills an input with in `run`: its value in the run's
+        test or its setting, or `_ABSENT` for an optional input left out.
         """
         if run is not None and name in run.key:
             return run.key[name]
@@ -506,8 +508,8 @@ class _Planner:
     def builds(self, exec_: PrimitiveDeclaration) -> list[Problem]:
         """A `build-<step>` step at the save for each `EXEC_USE` step whose
         source is the task's own: given only the workflow's files, the
-        task's settings and words written in, never the entrant's nor a
-        repeated input, so the same for every grading. It compiles that
+        task's settings and words written in, never the entrant's nor an
+        input the tests give, so the same for every grading. It compiles that
         source with the `build` form of `exec_` and runs nothing, so a
         source that does not compile refuses the publication before it
         takes over. A programs-form step's own program of the task's
@@ -609,7 +611,7 @@ class _Planner:
     def _own_source(self, given: Mapping[str, Any]) -> bool:
         """Whether a program's `source`, `language` and `entry`, as the
         workflow gives them, are the task's own: they read no step, no
-        entrant input and no repeated input."""
+        entrant input and no input the tests give."""
         found = _references_in([given.get(key) for key in BUILT])
         return SOURCE in given and all(
             each.kind == "workflow"
@@ -719,19 +721,13 @@ class _Planner:
 
     # Pipelines
 
-    def pipelines(self, *, released: bool = False) -> dict[PipelineKind, tuple[PipelineStep, ...]]:
-        """The pipelines of a grading made before any release, or with
-        `released`, of one made while the task's results are released: the
-        save's, each build of a source of the task's own (`builds`), the
-        grading's, one line over every run (#647), its shown runs first in
-        each step (#649), and the score run's, each value's program, which
-        reads the runs a grading gave (Open question 27).
+    def pipelines(self) -> dict[PipelineKind, tuple[PipelineStep, ...]]:
+        """The pipelines: the save's, each build of a source of the task's
+        own (`builds`), the grading's, one line over every run in the task's
+        order (#647), and the score run's, each value's program, which reads
+        the runs a grading gave (Open question 27).
         """
-        early = self.task.early(released=released)
-        runs = (
-            *(run.id for run in self.task.runs if run.id in early),
-            *(run.id for run in self.task.runs if run.id not in early),
-        )
+        runs = tuple(run.id for run in self.task.runs)
         builds = tuple(
             PipelineStep(name=step, step=step, limits=self._limits(step, None))
             for step, made in self.program_steps.items()
@@ -857,12 +853,11 @@ class _Planner:
         return problems
 
     def _where(self, name: str) -> Path:
-        """Where in `task.yaml` the task fills an input."""
+        """Where in the request the task fills an input."""
         if name in self.definition.inputs:
             return ("inputs", name)
-        for index, axis in enumerate(self.definition.repeat):
-            if name in axis.inputs:
-                return ("repeat", index, "inputs", axis.inputs.index(name))
+        if name in self.definition.columns:
+            return ("tests",)
         return ("inputs",)
 
     # What the save refuses and notes
@@ -997,7 +992,7 @@ class _Planner:
             common: dict[str, Any] = {
                 "class": kind,
                 "primitive": resolved.use,
-                "image": declaration.image,
+                "image": self.images[step.id],
                 "network": declaration.network,
                 "cache": declaration.cache,
                 "boxes": (len(resolved.programs) or 1) if boxed in BOXED else None,

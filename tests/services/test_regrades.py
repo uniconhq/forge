@@ -225,7 +225,7 @@ async def test_a_saves_regrade_is_one_too_and_replaces_the_one_before(
 
     head = await acme.fake.content.list_files(PLATFORM, entered.task)
     request = await _request(setup, entered.task)
-    request["repeat"][0]["tuples"].append(["tests/2.in", "tests/2.ans"])
+    request["tests"].append({"input": "tests/2.in", "answer": "tests/2.ans"})
     saved = await save_task(
         setup,
         acme.ada,

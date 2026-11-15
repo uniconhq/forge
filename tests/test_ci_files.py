@@ -6,7 +6,6 @@ data a task's `task.yaml` holds.
 Set `UNICON_WRITE_GOLDEN=1` to write the fixtures afresh, then read them.
 """
 
-import hashlib
 import os
 import subprocess
 from collections.abc import Mapping
@@ -18,7 +17,7 @@ import pytest
 import yaml
 
 from forge.domain import exact_json
-from forge.domain.ci_files.facts import published, size_problems, task_facts
+from forge.domain.ci_files.facts import size_problems, task_facts
 from forge.domain.ci_files.jobs import FILES_TOO_LARGE, VALUE_MAX
 from forge.domain.ci_files.main_file import (
     MAIN_FILE,
@@ -30,6 +29,7 @@ from forge.domain.ci_files.main_file import (
     copy_path,
     copy_root,
     identifier_problems,
+    pinned_images,
     read_request,
     version_problems,
     workflow_files,
@@ -39,12 +39,14 @@ from forge.domain.ci_files.task_file import (
     LOCK_FILE,
     SAVE_PATH,
     SCORE_PATH,
+    Call,
     CopyUse,
+    Pinned,
     TaskFacts,
     build_task,
     read_task,
 )
-from forge.domain.content import named_by
+from forge.domain.content import blob_id, named_by
 from forge.domain.definitions import task_of
 from forge.domain.definitions.basics import TASK_FILE
 from forge.domain.grading import PLATFORM_MACHINE
@@ -53,7 +55,6 @@ from forge.domain.run_plan import (
     PROGRAM_USES,
     FileFact,
     RunPlan,
-    compared_of,
     files_named,
     plan_runs,
 )
@@ -116,9 +117,8 @@ inputs:
   language: {entrant: {options: [python]}}
   time_limit: 2
   memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples: [[1.in, 1.ans]]
+tests:
+  - {input: 1.in, answer: 1.ans}
 scoring:
   values:
     mean: {block: exec, program: programs/mean/, language: python, over: {runs: all}}
@@ -148,7 +148,7 @@ def _golden(case: str, files: Mapping[str, bytes]) -> None:
 
 
 def _fact(content: bytes) -> FileFact:
-    return FileFact(size=len(content), sha256=hashlib.sha256(content).hexdigest())
+    return FileFact(size=len(content), blob=blob_id(content))
 
 
 def _planned(request: Mapping[str, Any], files: Mapping[str, bytes]) -> tuple[RunPlan, RunTask]:
@@ -185,6 +185,7 @@ def _planned(request: Mapping[str, Any], files: Mapping[str, bytes]) -> tuple[Ru
         workflow_files={
             path: _fact(held[path]) for entry in named.workflow for path in named_by(held, entry)
         },
+        images={step.id: primitives[str(step.use)].image for step in workflow.steps},
         machine=PLATFORM_MACHINE,
         programs={use: primitives[use] for use in PROGRAM_USES if use in primitives},
     )
@@ -225,14 +226,18 @@ def _check_task() -> tuple[dict[str, Any], TaskFacts]:
     return _saved(request, {**files, "checks/good/main.py": b"print(3)\n"})
 
 
-def _value_task() -> tuple[dict[str, Any], TaskFacts]:
+def _value_files() -> tuple[dict[str, Any], dict[str, bytes]]:
     _, files = classic_task("Mean")
     files = {
         **files,
         "programs/mean/main.py": b"print(1)\n",
         "programs/mean/program.yaml": MEAN_MANIFEST,
     }
-    return _saved(load_mapping(TASK_FILE, VALUE_TASK), files)
+    return load_mapping(TASK_FILE, VALUE_TASK), files
+
+
+def _value_task() -> tuple[dict[str, Any], TaskFacts]:
+    return _saved(*_value_files())
 
 
 def _doc(content: bytes) -> dict[str, Any]:
@@ -253,7 +258,10 @@ def _prep(job: Mapping[str, Any]) -> dict[str, str]:
 
 
 def test_the_classic_workflows_files_are_as_written_down() -> None:
-    _golden("classic-workflow", workflow_files(CLASSIC, MAIN_FACTS))
+    files = workflow_files(CLASSIC, MAIN_FACTS)
+    # Each step's image is pinned by digest in the version itself.
+    assert pinned_images(files[MAIN_FILE]) == {"solution": EXEC.image, "compare": EXEC.image}
+    _golden("classic-workflow", files)
 
 
 def test_a_workflow_that_calls_another_by_commit_is_as_written_down() -> None:
@@ -283,7 +291,7 @@ def test_a_task_with_a_check_calls_the_workflow_for_it_at_the_save() -> None:
     call = _jobs(files[SAVE_PATH])["c1"]
     assert call["needs"] == ["build-compare"]
     assert call["with"]["prefix"] == "c1-"
-    assert set(exact_json.loads(call["with"]["images"])) == {"c1-solution", "c1-compare"}
+    assert "images" not in call["with"]
     assert call["with"]["code"] == '{"task": "/checks/good/"}'
     assert call["with"]["language"] == '"python"'
     assert call["with"]["input"] == _jobs(files[GRADE_PATH])["grade"]["with"]["input"]
@@ -299,7 +307,7 @@ def test_a_task_with_a_value_program_builds_it_at_the_save_and_runs_it_in_score_
     ports = _prep(score["exec-mean"])
     assert ports["PORT_manifest"] == '{"task": "/programs/mean/program.yaml"}'
     assert exact_json.loads(ports["PORT_files/runs.json"]) == {
-        "runs": [run["id"] for run in _value_task()[1].runs]
+        "runs": [run.id for run in _planned(*_value_files())[0].runs]
     }
     _golden("value-task", files)
 
@@ -457,14 +465,11 @@ def test_a_version_may_not_pass_its_own_files_to_a_box() -> None:
     assert [problem["path"] for problem in problems] == [("steps", 0, "with", "d")]
 
 
-def test_a_tasks_facts_come_from_its_plan_and_task_yaml_gives_the_plan_back() -> None:
-    request, files = classic_task("Sum of Two")
-    plan, task = _planned(request, files)
+def test_a_tasks_facts_come_from_its_plan_and_task_yaml_holds_none_of_grade_yml() -> None:
+    request, _ = classic_task("Sum of Two")
     _, facts = _classic_task()
 
-    assert facts.runs == [run.model_dump(exclude_none=True) for run in plan.runs]
     assert [job.path for job in facts.builds] == ["build-compare"]
-    assert set(facts.grade.images) == {"solution", "compare"}
     assert facts.grade.values == {
         "code": '{"entrant": "code"}',
         "language": '{"entrant": "language"}',
@@ -473,17 +478,58 @@ def test_a_tasks_facts_come_from_its_plan_and_task_yaml_gives_the_plan_back() ->
         "time_limit": '"2"',
         "memory_limit": '"256"',
     }
-    assert size_problems(facts, request) == []
-    read = read_task(_built(request, facts)[TASK_FILE])
-    assert read.request == request
-    found = published(read.plan, read.runs, read.released)
-    bare = {
-        name: step.model_copy(update={"inputs": None, "items": None})
-        for name, step in plan.steps.items()
-    }
-    assert found.plan == plan.model_copy(update={"steps": bare})
-    assert found.compared == compared_of(plan)
-    assert found.runs == task.runs_file()
+    assert size_problems(facts, task_of(request)) == []
+    files = _built(request, facts)
+    held = load_mapping(TASK_FILE, files[TASK_FILE])
+    assert list(held) == ["name", "inputs", "scoring"]
+    assert list(held["inputs"]) == ["code", "language"]
+    pinned = Pinned("unicon/classic@v6", CLASSIC["inputs"])
+    assert read_task(files[TASK_FILE], None, files[GRADE_PATH], pinned).request == request
+
+
+def test_a_draft_whose_workflow_is_not_pinned_keeps_its_whole_request_in_task_yaml() -> None:
+    request, _ = classic_task("Sum of Two")
+    files = _built(request, TaskFacts())
+    assert load_mapping(TASK_FILE, files[TASK_FILE]) == request
+    assert read_task(files[TASK_FILE], None, files[GRADE_PATH], None).request == request
+
+
+def test_parts_and_typed_values_read_back_from_grade_yml() -> None:
+    request = load_mapping(
+        TASK_FILE,
+        b"""\
+name: Tour
+workflow: unicon/classic@v6
+inputs:
+  code: {entrant: {parts: [{title: Small}, {}]}}
+  language: python
+  time_limit: 2.5
+  memory_limit: 256
+tests:
+  - {input: 1.in, answer: 1.ans, code: 1}
+  - {input: 1.in, answer: 2.ans, code: 2}
+scoring:
+  values:
+    total: {block: count, over: {runs: all}}
+""",
+    )
+    facts = TaskFacts(
+        workflow=WORKFLOW,
+        grade=Call(
+            {
+                "code": '{"entrant": "code", "part": [1, 2]}',
+                "language": '"python"',
+                "input": '{"task": ["/1.in", "/1.in"]}',
+                "answer": '{"task": ["/1.ans", "/2.ans"]}',
+                "time_limit": '"2.5"',
+                "memory_limit": '"256"',
+            }
+        ),
+    )
+    files = _built(request, facts)
+    assert "language" not in load_mapping(TASK_FILE, files[TASK_FILE])["inputs"]
+    pinned = Pinned("unicon/classic@v6", CLASSIC["inputs"])
+    assert read_task(files[TASK_FILE], None, files[GRADE_PATH], pinned).request == request
 
 
 def test_a_value_over_the_most_a_step_takes_is_refused_where_the_task_gives_it() -> None:
@@ -491,9 +537,9 @@ def test_a_value_over_the_most_a_step_takes_is_refused_where_the_task_gives_it()
     many = exact_json.dumps({"task": ["/" + "x" * 100] * (VALUE_MAX // 100)})
     grade = replace(facts.grade, values={**facts.grade.values, "input": many})
     check = replace(facts.checks[0], values={**facts.checks[0].values, "input": many, "code": many})
-    problems = size_problems(replace(facts, grade=grade, checks=[check]), request)
+    problems = size_problems(replace(facts, grade=grade, checks=[check]), task_of(request))
     assert [problem["path"] for problem in problems] == [
-        ("repeat", 0),
+        ("tests",),
         ("inputs",),
         ("checks", 0, "submit", "code"),
     ]
@@ -504,8 +550,8 @@ def test_task_files_over_what_one_checkout_takes_together_are_refused() -> None:
     half = exact_json.dumps({"task": ["/" + "x" * 100] * (VALUE_MAX // 200)})
     grade = replace(facts.grade, values={**facts.grade.values, "input": half})
     check = replace(facts.checks[0], values={**grade.values, "answer": half})
-    assert size_problems(replace(facts, grade=grade), request) == []
-    problems = size_problems(replace(facts, grade=grade, checks=[check]), request)
+    assert size_problems(replace(facts, grade=grade), task_of(request)) == []
+    problems = size_problems(replace(facts, grade=grade, checks=[check]), task_of(request))
     assert problems == [{"path": ("checks", 0, "submit"), "message": FILES_TOO_LARGE}]
 
 

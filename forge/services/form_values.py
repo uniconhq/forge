@@ -1,7 +1,6 @@
 """A contest's settings as their form reads and saves them: the settings
 file's data as plain values, written into `contest.yaml` as it is, through
-the same write as the file's own save; and the runs a task draft's `repeat`
-makes, answered for its cards.
+the same write as the file's own save.
 """
 
 import asyncio
@@ -11,10 +10,8 @@ from typing import Any
 from forge.domain.content import ConflictToken
 from forge.domain.definitions import CONTEST_FILE
 from forge.domain.errors import Conflict, NotFound
-from forge.domain.ids import ContestId, TaskId, VersionId
-from forge.domain.roles import Role, contest_scope, task_scope
-from forge.domain.run_task.draft_runs import DraftRuns
-from forge.domain.run_task.draft_runs import draft_runs as runs_of
+from forge.domain.ids import ContestId, VersionId
+from forge.domain.roles import Role, contest_scope
 from forge.domain.settings_values import NotValues, values_of, written_values
 from forge.domain.yaml_models import YAMLError, load_yaml
 from forge.runtime.actions import action
@@ -78,11 +75,3 @@ async def write_contest(
     )
     assert isinstance(written, files.Written)
     return written
-
-
-@action
-async def draft_runs(ctx: Context, organiser: Organiser, task: TaskId, repeat: object) -> DraftRuns:
-    """The runs the task's draft `repeat` makes. Needs the observer role at
-    the task."""
-    require(organiser, task_scope(task), Role.OBSERVER)
-    return runs_of(repeat)

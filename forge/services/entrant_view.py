@@ -63,7 +63,7 @@ from forge.domain.workflow_definition import RunOutput, RunWorkflow, run_workflo
 from forge.domain.yaml_models import InvalidDefinition
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import names, org_accounts, task_files, workflow_boxes
+from forge.services import names, org_accounts, planning, task_files, workflow_boxes
 
 log = get_logger(__name__)
 
@@ -215,8 +215,8 @@ changes, so the time only bounds what is held."""
 class RunsHeld:
     """A task's latest publication as its entrants' results read it:
     its runs in the task's order, each report's
-    column as its plan gives it, each output's title and unit, the columns
-    of each axis, the steps whose compile error `compiled` reads
+    column as its plan gives it, each output's title and unit, the inputs
+    its tests give, the steps whose compile error `compiled` reads
     (`run_results.compilers`), the values that read a column the
     entrant could set, as its save checked them (#504), the task's
     settings, the inputs it gives that the entrant does not, but for its
@@ -228,8 +228,7 @@ class RunsHeld:
     columns: Mapping[str, Column] = field(default_factory=dict)
     compiling: frozenset[str] = frozenset()
     self_reported: frozenset[str] = frozenset()
-    titles: Mapping[str, tuple[str | None, ...]] = field(default_factory=dict)
-    axes: tuple[tuple[str, ...], ...] = ()
+    tests: tuple[str, ...] = ()
     meanings: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
     settings: Mapping[str, object] = field(default_factory=dict)
     kinds: Mapping[str, Type] = field(default_factory=dict)
@@ -265,8 +264,7 @@ def held(
         {name: entry.column() for name, entry in plan.reports.items()},
         compilers(plan),
         runs.self_reported_values,
-        {run.id: run.titles for run in plan.runs if run.titles is not None},
-        tuple(tuple(axis.inputs) for axis in definition.repeat),
+        tuple(definition.columns),
         {
             name: (output.title, output.unit)
             for name, output in workflow.outputs.items()
@@ -292,7 +290,7 @@ async def workflow_of(ctx: Context, plan: RunPlan) -> RunWorkflow:
 
 async def _planned(ctx: Context, task: TaskId, version: VersionId) -> tuple[RunsFile, RunPlan]:
     try:
-        found = await task_files.published_at(ctx, task, version)
+        found = await planning.published_at(ctx, task, version)
     except ValueError as error:
         raise Rejected(f"The publication of {task} at {version} does not read: {error}") from None
     return found.runs, found.plan
@@ -479,8 +477,7 @@ async def task_inputs(
         held.runs,
         revealed=revealed,
         released=await results_released(ctx, published.id),
-        titles=held.titles,
-        axes=held.axes,
+        tests=held.tests,
         settings=held.settings,
         kinds=held.kinds,
     )

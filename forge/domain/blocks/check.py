@@ -50,7 +50,7 @@ from forge.domain.blocks.catalogue import (
 )
 from forge.domain.blocks.formula_words import unreadable_problem
 from forge.domain.blocks.tree_reads import reached
-from forge.domain.definitions import VALUE_NAME
+from forge.domain.definitions import VALUE_NAME, Part
 from forge.domain.yaml_models import Path, is_number
 
 Found = list[tuple[Path, str]]
@@ -122,8 +122,10 @@ class ValuesCheck:
 def same_value(first: object, second: object) -> bool:
     """Whether two values of a task's file are the same value: true or false
     only ever equal to themselves, and a number equal to another of the same
-    amount, never to text.
+    amount, never to text; a run's part the same as its number.
     """
+    first = first.number if isinstance(first, Part) else first
+    second = second.number if isinstance(second, Part) else second
     if isinstance(first, bool) or isinstance(second, bool):
         return type(first) is type(second) and first == second
     if is_number(first) and is_number(second):
@@ -192,9 +194,10 @@ def check_values(
     """Check each of a task's values, `groups` the task's groups besides
     `all`, `columns` each column of a run, with none for a number a fold may
     read and the reason for any other, `texts` the columns that are text a
-    formula may read (`verdict` and a repeated input's text; a step's text
-    output is not among them), and `keys` each repeated input the organiser
-    fills with the values its runs take, which `weights` may name.
+    formula may read (`verdict` and the text of an input the tests give; a
+    step's text output is not among them), and `keys` each task's own
+    value the tests give, with the values its runs take, which `weights`
+    may name.
     """
     too_many: Found = [
         (
@@ -651,7 +654,7 @@ class _Checker:
         if not isinstance(node, dict) or len(node) != 1:
             self.refuse(
                 at,
-                "Give the weights by one repeated input's values, such as "
+                "Give the weights by the values of one input the tests give, such as "
                 "{input: {7.in: 3}}; a run they do not name weighs 1.",
             )
             return
@@ -660,7 +663,7 @@ class _Checker:
         if taken is None:
             self.refuse(
                 (*at, str(name)),
-                f"{name} is not an input the task repeats and fills itself, so it cannot "
+                f"{name} is not one of the task's own values the tests give, so it cannot "
                 "weigh a run.",
             )
             return
@@ -798,7 +801,7 @@ def forms_words(block: Block, leaving_out: Scope) -> str:
 def text_values_of(document: Mapping[str, object], declared: Mapping[str, str]) -> tuple[str, ...]:
     """The names of a task's values that give text, in the file's order, as
     a save's check reads them: a text, a value that gives text, or a run's
-    `verdict` or a repeated input `declared` calls text. A workflow output
+    `verdict` or an input the tests give that `declared` calls text. A workflow output
     stays a number. None of them when the document names no values.
     """
     scoring = document.get("scoring")
@@ -812,17 +815,10 @@ def text_values_of(document: Mapping[str, object], declared: Mapping[str, str]) 
         [name for name in groups if isinstance(name, str)] if isinstance(groups, Mapping) else []
     )
     texts = {"verdict"}
-    repeat = document.get("repeat")
-    if isinstance(repeat, list):
-        for axis in repeat:
-            if not isinstance(axis, Mapping):
-                continue
-            inputs = axis.get("inputs")
-            if not isinstance(inputs, list):
-                continue
-            for name in inputs:
-                if isinstance(name, str) and declared.get(name) == "text":
-                    texts.add(name)
+    tests = document.get("tests")
+    for row in tests if isinstance(tests, list) else []:
+        if isinstance(row, Mapping):
+            texts |= {name for name in row if declared.get(name) == "text"}
     checked = check_values(values, groups=group_names, columns={}, keys={}, texts=texts)
     return tuple(name for name, kind in checked.kinds.items() if kind is Kind.TEXT)
 

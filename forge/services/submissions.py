@@ -1047,9 +1047,9 @@ def _with_show(
 ) -> TaskDefinition:
     """`definition` with the draft `show` in place of its own, once the
     draft reads and fits the publication alone: its values, groups,
-    settings and secrets, its entrant and repeated inputs, and its plan's
+    settings and secrets, its entrant inputs and those its tests give, and its plan's
     reports, a workflow output the plan does not report being a file.
-    `InvalidDefinition` naming every problem at its path in `task.yaml`.
+    `InvalidDefinition` naming every problem at its path in the request.
     """
     try:
         draft = ShowTimes.model_validate(show)
@@ -1062,7 +1062,7 @@ def _with_show(
             ],
         ) from None
     scoring = definition.scoring.model_copy(update={"show": draft})
-    columns = frozenset(name for axis in held.axes for name in axis)
+    columns = frozenset(held.tests)
     names = ShowNames(
         values=frozenset(scoring.values),
         groups=frozenset(scoring.groups),
@@ -1352,8 +1352,7 @@ def _told(
             released=released,
             everything=everything,
             hidden=scored.hidden,
-            titles=scored.held.titles,
-            axes=scored.held.axes,
+            tests=scored.held.tests,
             meanings=scored.held.meanings,
             settings=scored.held.settings,
             kinds=scored.held.kinds,

@@ -8,12 +8,12 @@ from forge.domain.definitions import VALUE_NAME
 from forge.domain.plan_basics import PRIMITIVE, Image, ReportEntry, StepLimits
 from forge.domain.run_plan.plan_helpers import _leaves
 from forge.domain.run_plan.records import (
+    BLOB_ID,
     COMMIT,
     ONCE,
     PIPELINE_STEP,
     PIPELINES,
     SCHEMA_VERSION,
-    SHA256,
     Inputs,
     PipelineKind,
     RunId,
@@ -26,12 +26,12 @@ from forge.domain.yaml_models import Model, Problem
 
 
 class FileFact(Model):
-    """A file a step is given: its size in bytes and the SHA-256 of what it
-    holds, an upload's own from its pointer.
+    """A file a step is given: its size in bytes, an upload's own from its
+    pointer, and its git blob id, which changes with what it holds.
     """
 
     size: Annotated[int, Field(ge=0)]
-    sha256: Annotated[str, Field(pattern=SHA256)]
+    blob: Annotated[str, Field(pattern=BLOB_ID)]
 
 
 class PinnedWorkflow(Model):
@@ -47,7 +47,7 @@ class PinnedWorkflow(Model):
 
 
 class PartDetails(Model):
-    """One part of an entrant input: the tuple's title, and the most that
+    """One part of an entrant input: the title on its form, and the most that
     part may hold, in bytes.
     """
 
@@ -71,15 +71,13 @@ class EntrantEntry(Model):
 
 
 class RunEntry(Model):
-    """A run: its id, its key with a part as `{part: <n>}`, whether it is
-    early, its results shown during the contest, and its tuples' titles,
-    one per axis, none where that tuple has none.
+    """A run: its id, its key with a part as `{part: <n>}`, and whether it
+    is early, its results shown during the contest.
     """
 
     id: RunId
     key: dict[str, Any]
     early: bool
-    titles: tuple[str | None, ...] | None = None
 
 
 class Item(Model):
@@ -165,13 +163,10 @@ class PipelineStep(Model):
 
 class ReleasedSplit(Model):
     """The split a grading takes when it is made while the task's results
-    are released (9.4): the ids of the runs shown then, and the grading's
-    pipeline then, which lists them first (#649). The save pipeline is the
-    same either way.
+    are released (9.4): the ids of the runs shown then.
     """
 
     early: tuple[RunId, ...]
-    grading: tuple[PipelineStep, ...]
 
 
 class Confirmation(Model):
@@ -198,9 +193,8 @@ class FilesRead:
 
 
 class RunPlan(Model):
-    """A task's plan, worked out at its save. A publication's, read back
-    from its `task.yaml`, holds no step's inputs: `main.yml` and the task's
-    calls say them."""
+    """A task's plan, worked out at its save and again from a publication's
+    files whenever one is read."""
 
     schema_version: Literal[6] = SCHEMA_VERSION
     workflow: PinnedWorkflow
@@ -229,8 +223,8 @@ class RunPlan(Model):
     def for_split(self, released: bool) -> RunPlan:
         """The plan as a grading made `released` or not reads it: made
         while the task's results are released, each run early as the
-        released split says and its grading's pipeline; otherwise, or when
-        a release moves nothing, the plan as it is.
+        released split says; otherwise, or when a release moves nothing,
+        the plan as it is.
         """
         split = self.released
         if not released or split is None:
@@ -241,7 +235,6 @@ class RunPlan(Model):
                 "runs": tuple(
                     run.model_copy(update={"early": run.id in early}) for run in self.runs
                 ),
-                "pipelines": {**self.pipelines, "grading": split.grading},
                 "released": None,
             }
         )
@@ -309,7 +302,7 @@ class RunPlan(Model):
 @dataclass(frozen=True, slots=True)
 class RunPlanCheck:
     """Every problem a task's plan is refused for, each at its path in
-    `task.yaml`, and the plan when there is none.
+    the request, and the plan when there is none.
     """
 
     problems: list[Problem]

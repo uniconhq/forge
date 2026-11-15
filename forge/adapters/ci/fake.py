@@ -118,7 +118,6 @@ class FakeGrading:
             grading=row.grading,
             publication=row.publication,
             workflow=row.workflow,
-            early=tuple(run.early),
             exec_slot=run.exec_slot,
         )
         self._world.check_up()

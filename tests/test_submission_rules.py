@@ -14,10 +14,10 @@ import pytest
 
 from forge.domain import exact_json
 from forge.domain.contracts import violation
-from forge.domain.definitions import DEFAULT_MAX_SIZE
+from forge.domain.definitions import DEFAULT_MAX_SIZE, Part
 from forge.domain.errors import InvalidInputs
 from forge.domain.run_plan.models import EntrantEntry
-from forge.domain.run_task import Part, Run
+from forge.domain.run_task import Run
 from forge.domain.submissions import (
     Field,
     FieldPart,

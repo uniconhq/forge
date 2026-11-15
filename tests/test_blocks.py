@@ -902,7 +902,7 @@ def test_a_name_a_formula_would_not_read_as_a_name_is_refused() -> None:
 
 def test_a_value_gives_text_from_a_text_a_text_column_or_another_value_not_an_output() -> None:
     document = {
-        "repeat": [{"inputs": ["name", "seed"]}],
+        "tests": [{"name": "a", "seed": 1}],
         "scoring": {
             "values": {
                 "total": {

@@ -173,7 +173,7 @@ async def _dispatched(setup: Setup, row: Grading) -> uuid.UUID:
                 SubmissionId(row.submission_id) if row.submission_id else None,
                 VersionId(row.submission_version) if row.submission_id else None,
             ),
-            RunInput([], [], "small", {}, {}),
+            RunInput([], "small", {}, {}),
         )
         row.run_id, row.run_number, row.dispatched_at = run.id, run.number, ctx.now
         return row.id

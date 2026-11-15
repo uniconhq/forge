@@ -61,7 +61,7 @@ async def test_the_task_page_lists_the_runs_and_settings_shown_now_and_serves_th
         ("sample_tests", 1),
         ("sample_tests", 2),
     ]
-    assert page.runs[0]["tuples"][0]["key"] == {
+    assert page.runs[0]["key"] == {
         "input": {"file": "samples/1.in"},
         "answer": {"file": "samples/1.ans"},
     }
@@ -253,9 +253,9 @@ inputs:
   memory_limit: 256
   judge_time_limit: 3
   judge_memory_limit: 256
-repeat:
-  - inputs: [input]
-    tuples: [tests/1.in, tests/2.in]
+tests:
+  - {input: tests/1.in}
+  - {input: tests/2.in}
 scoring:
   values:
     solved: {block: min, over: {runs: all}, of: {run: [all, passed]}}

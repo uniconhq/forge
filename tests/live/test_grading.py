@@ -137,9 +137,7 @@ async def test_a_dispatched_run_lands_on_its_exec_runner_and_is_read_back(
         submission_version=None,
     )
 
-    run = await grading.start(
-        as_, row, RunInput(["r1"], [], SLOT, {"solution": 5}, {"solution": 256})
-    )
+    run = await grading.start(as_, row, RunInput(["r1"], SLOT, {"solution": 5}, {"solution": 256}))
 
     assert run.number == 1
     state = await grading.run_state(as_, ref.id, run.id)

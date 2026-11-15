@@ -107,11 +107,9 @@ inputs:
   checker: checker/checker.cpp
   time_limit: 2
   memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples:
-      - [samples/1.in, samples/1.ans]
-      - [tests/2.in, tests/2.ans]
+tests:
+  - {input: samples/1.in, answer: samples/1.ans}
+  - {input: tests/2.in, answer: tests/2.ans}
 scoring:
   groups:
     samples: {input: [samples/1.in]}
@@ -609,7 +607,7 @@ def test_the_format_documents_example_task_parses() -> None:
     assert task.workflow == WorkflowRef("unicon", "checked", "v1")
     assert task.inputs["checker"] == "checker/checker.cpp"
     assert task.inputs["code"] == {"entrant": {"label": "Your solution", "max_size": "1MB"}}
-    assert [axis.inputs for axis in task.repeat] == [["input", "answer"]]
+    assert task.columns == ["input", "answer"]
     assert task.scoring.groups == {"samples": {"input": ["samples/1.in"]}}
     assert list(task.scoring.values) == ["score"]
     show = task.scoring.show
@@ -797,7 +795,7 @@ def test_the_tests_classic_task_is_the_formats() -> None:
         "memory_limit": 256,
     }
     assert files["statement.md"] == b"Write the statement entrants read here.\n"
-    assert [axis.rows for axis in task.repeat] == [[("1.in", "1.ans")]]
+    assert task.tests == [{"input": "1.in", "answer": "1.ans"}]
     assert list(task.scoring.values) == ["score"]
     assert task.scoring.show.always == Shown(
         values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "passed"])]
@@ -886,7 +884,7 @@ def test_a_new_file_names_every_admin_key_it_sets() -> None:
 
 def test_weights_keys_take_the_type_of_the_repeated_values() -> None:
     weights = '{block: count, over: {runs: all}, weights: {seed: {"1": 2}}}'
-    text = task_text("repeat: [{inputs: [seed], tuples: [1, 2]}]\n")
+    text = task_text("tests: [{seed: 1}, {seed: 2}]\n")
     request = load_yaml(text.replace("scoring: {}", f"scoring: {{values: {{score: {weights}}}}}"))
     assert isinstance(request, dict)
 
@@ -921,12 +919,12 @@ def test_a_request_left_half_done_has_no_part_of_the_wrong_shape() -> None:
     assert request_shape_problems(request) == []
     wrong = {
         **request,
-        "repeat": {"inputs": ["input"]},
+        "tests": {"inputs": ["input"]},
         "scoring": {"show": {"always": {"values": "score"}, "later": {}}},
         "checks": [{"submit": []}],
     }
     assert [problem["path"] for problem in request_shape_problems(wrong)] == [
-        ("repeat",),
+        ("tests",),
         ("scoring", "show", "always", "values"),
         ("scoring", "show", "later"),
         ("checks", 0, "submit"),

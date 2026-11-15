@@ -61,7 +61,7 @@ from forge.domain import exact_json
 from forge.domain.ci_files.jobs import PORT_ENV
 from forge.domain.ci_files.main_file import MAIN_FILE, MainFacts, Use, read_request
 from forge.domain.ci_files.main_file import workflow_files as built_files
-from forge.domain.ci_files.task_file import FORGE_PATHS, TaskFacts, build_task, read_task
+from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.clock import FakeClock
 from forge.domain.content import ConflictToken, Edit
 from forge.domain.definitions import STARTER_STATEMENT, STATEMENT_FILE, TASK_FILE
@@ -105,7 +105,6 @@ __all__ = [
     "name_places",
     "prepared",
     "register_entrant",
-    "request_in",
     "request_text",
     "save_task",
     "seed_classic",
@@ -214,10 +213,8 @@ inputs:
   language: {entrant: {label: Language, options: [python]}}
   time_limit: 2
   memory_limit: 256
-repeat:
-  - inputs: [input, answer]
-    tuples:
-      - [1.in, 1.ans]
+tests:
+  - {input: 1.in, answer: 1.ans}
 scoring:
   values:
     score:
@@ -667,20 +664,13 @@ def request_text(request: Mapping[str, Any]) -> bytes:
     return dump_yaml(request)
 
 
-def request_in(files: Mapping[str, bytes]) -> bytes:
-    """The request a task's files were built from, as YAML text."""
-    return request_text(read_task(files.get(TASK_FILE)).request)
-
-
 async def head_request(setup: Setup, task: TaskId) -> bytes:
     """The task's request at its head, as YAML text."""
+    from forge.services import task_files
+
     head = await setup.forge.content.list_files(PLATFORM, task)
-    files = {
-        path: (await setup.forge.content.read_file(PLATFORM, task, path)).content
-        for path in FORGE_PATHS
-        if path in head.tokens
-    }
-    return request_in(files)
+    async with setup.unit_of_work() as ctx:
+        return request_text((await task_files.read_at(ctx, task, head.version)).request)
 
 
 async def job_ports(

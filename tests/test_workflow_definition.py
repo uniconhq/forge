@@ -154,7 +154,7 @@ def test_a_reference_a_workflow_does_not_make_is_refused(text: str) -> None:
         whole_reference(text)
 
 
-@pytest.mark.parametrize("name", ["run", "results", "images", "environment", "workflow_sha"])
+@pytest.mark.parametrize("name", ["run", "results", "environment", "workflow_sha"])
 def test_an_input_named_like_one_forge_passes_is_refused(name: str) -> None:
     given = classic()
     given["inputs"][name] = {"type": "text"}

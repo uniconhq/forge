@@ -1,12 +1,10 @@
 """The facts of a task's files, worked out from its plan with the
-planner's rules: the runs, the value of each workflow input in each call,
-each step's image, the task's own jobs, the locked environment, and the
-plan itself, which forge reads back from a publication's `task.yaml`
-rather than planning it again (Open question 28)."""
+planner's rules: the value of each workflow input in each call, the
+task's own jobs with their images and the locked environment. No plan is
+stored: forge plans a publication again from its files when it reads it."""
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
 from typing import Any
 
 from forge.domain import exact_json
@@ -14,14 +12,13 @@ from forge.domain.checks import TaskCheck
 from forge.domain.ci_files.jobs import FILES_TOO_LARGE, VALUE_MAX, VALUE_TOO_LARGE
 from forge.domain.ci_files.main_file import ENVIRONMENT, NO_USE, PrimitiveUse, WorkflowUse
 from forge.domain.ci_files.task_file import Call, CopyUse, OwnJob, TaskFacts
+from forge.domain.definitions import Part, TaskDefinition
 from forge.domain.environment import EnvironmentLock
 from forge.domain.grading import CHECKOUT_ALLOWANCE, wall_of
 from forge.domain.port_values import scalar_to_text
-from forge.domain.run_plan.changes import Compared, compared_from, compared_of, compared_record
 from forge.domain.run_plan.models import PipelineStep, RunPlan
 from forge.domain.run_plan.records import PIPELINES, RUN_ENTRY_KB
-from forge.domain.run_task.models import Run, RunsFile, RunTask
-from forge.domain.run_task.records import Part
+from forge.domain.run_task.models import RunTask
 from forge.domain.types import FILES, declared
 from forge.domain.yaml_models import Problem
 
@@ -117,84 +114,6 @@ def _own_ports(inputs: Mapping[str, Any]) -> dict[str, str]:
     return found
 
 
-def plan_input(plan: RunPlan, task: RunTask) -> dict[str, Any]:
-    """What `task.yaml` keeps for forge's readers: the plan but its runs and
-    released runs, which `runs` holds, and each step's inputs, which
-    `main.yml` and the task's calls say, with what a later save compares in
-    their place; and what the task's check found of the values that read
-    its runs."""
-    found = plan.model_dump(
-        by_alias=True,
-        exclude_none=True,
-        exclude={
-            "schema_version": True,
-            "runs": True,
-            "released": True,
-            "steps": {name: {"inputs", "items"} for name in plan.steps},
-        },
-    )
-    if plan.released is not None:
-        found["released"] = [step.model_dump(exclude_none=True) for step in plan.released.grading]
-    return found | {
-        "compared": compared_record(compared_of(plan)),
-        "self_reported_values": sorted(task.self_reported_values()),
-        "reads": {name: sorted(runs) for name, runs in sorted(task.runs_read().items())},
-        "self_reported_shown": sorted(task.self_reported_shown()),
-    }
-
-
-@dataclass(frozen=True, slots=True)
-class Published:
-    """A publication as forge reads it from its `task.yaml`: its plan, with
-    no step's inputs, what a later save compares of it, and what its check
-    found of its runs."""
-
-    plan: RunPlan
-    compared: Compared
-    runs: RunsFile
-
-
-def published(
-    held: Mapping[str, Any] | None, runs: Sequence[Any], released: Sequence[str] | None
-) -> Published:
-    """The publication `task.yaml`'s plan, runs and released runs hold.
-    `ValueError` for one that holds no plan, as only a draft's does."""
-    if held is None:
-        raise ValueError("the task's files hold no plan")
-    rest = dict(held)
-    compared = compared_from(rest.pop("compared"))
-    values = frozenset(rest.pop("self_reported_values"))
-    reads = {name: frozenset(each) for name, each in rest.pop("reads").items()}
-    shown = frozenset(rest.pop("self_reported_shown"))
-    grading = rest.pop("released", None)
-    plan = RunPlan.model_validate(
-        {
-            **rest,
-            "runs": runs,
-            "released": None if grading is None else {"early": released, "grading": grading},
-        }
-    )
-    file = RunsFile(
-        tuple(
-            Run(
-                run.id,
-                {
-                    name: Part(value["part"]) if isinstance(value, dict) else value
-                    for name, value in run.key.items()
-                },
-                run.early,
-            )
-            for run in plan.runs
-        ),
-        {name: (each.type, each.parts) for name, each in plan.entrant.items()},
-        {each.column: frozenset(each.inputs) for each in plan.confirmations},
-        values,
-        reads,
-        shown,
-    )
-    return Published(plan, compared, file)
-
-
 def task_facts(
     plan: RunPlan,
     task: RunTask,
@@ -211,57 +130,41 @@ def task_facts(
     steps use resolved to, `pins` the workflows a build step may read, the
     task's own first, and `results_origin` the origin of the store's
     links."""
-    images: dict[int, dict[str, str]] = {}
     builds: list[OwnJob] = []
     scores: list[OwnJob] = []
     for kind in PIPELINES:
         for name in held_steps(plan, kind):
             step = plan.steps[name]
-            path = step_path(name)
             if kind == "score" or (kind == "save" and step.check is None):
                 own = OwnJob(
-                    path,
+                    step_path(name),
                     step.primitive,
                     uses.get(step.primitive, NO_USE),
                     step.image,
                     _own_ports(step.inputs or {}),
                 )
                 (builds if kind == "save" else scores).append(own)
-            else:
-                images.setdefault(step.check.index if step.check is not None else 0, {})[path] = (
-                    step.image
-                )
     return TaskFacts(
         workflow=workflow,
-        grade=Call(call_values(task, declarations), images.get(0, {})),
-        checks=[
-            Call(call_values(task, declarations, check), images.get(check.index, {}))
-            for check in task.checks
-        ],
-        runs=[run.model_dump(exclude_none=True) for run in plan.runs],
-        released=list(plan.released.early) if plan.released is not None else None,
+        grade=Call(call_values(task, declarations)),
+        checks=[Call(call_values(task, declarations, check)) for check in task.checks],
         lock=lock.model_dump(mode="json") if lock is not None else None,
         pins=pins,
         builds=builds,
         scores=scores,
         results_max=len(plan.runs) * RUN_ENTRY_KB * 1024,
         results_origin=results_origin,
-        plan=plan_input(plan, task),
     )
 
 
-def size_problems(facts: TaskFacts, request: Mapping[str, Any]) -> list[Problem]:
+def size_problems(facts: TaskFacts, task: TaskDefinition) -> list[Problem]:
     """Each value the task's calls pass over `VALUE_MAX`, such as a column
-    of too many runs: the task's own, at its input or the axis it repeats
-    over, then each check's in its place."""
-    axes = {
-        name: index
-        for index, axis in enumerate(request.get("repeat", []))
-        for name in axis["inputs"]
-    }
+    of too many runs: the task's own, at its input or the tests, then each
+    check's in its place."""
+    columns = set(task.columns)
     problems = [
         Problem(
-            path=("repeat", axes[name]) if name in axes else ("inputs", name),
+            path=("tests",) if name in columns else ("inputs", name),
             message=VALUE_TOO_LARGE,
         )
         for name, value in facts.grade.values.items()

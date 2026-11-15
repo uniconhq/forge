@@ -1,11 +1,14 @@
 import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from forge.domain import exact_json
+from forge.domain.port_values import scalar_to_text
 from forge.domain.run_plan.models import EntrantEntry, RunPlan, RunStep
-from forge.domain.run_plan.records import PIPELINES, RELEASE_MOVED
+from forge.domain.run_plan.records import PIPELINES
+from forge.domain.yaml_models import is_number
 
 Given = str | Mapping[str, str]
 """A digest of what a step is given: one for a step done once, one per run
@@ -14,10 +17,9 @@ for a step done per run."""
 
 @dataclass(frozen=True, slots=True)
 class Compared:
-    """What a later save compares of a plan, which a publication's
-    `task.yaml` keeps in place of each step's inputs: a digest of each
-    step's inputs, the task files a grading depends on, and those only the
-    values' programs read."""
+    """What a later save compares of a plan: a digest of each step's
+    inputs, the task files a grading depends on, and those only the values'
+    programs read."""
 
     given: Mapping[str, Given]
     task_paths: tuple[str, ...]
@@ -29,20 +31,6 @@ def compared_of(plan: RunPlan) -> Compared:
         {name: _given(step) for name, step in plan.steps.items()},
         plan.task_paths(),
         frozenset(_program_files(plan)),
-    )
-
-
-def compared_record(compared: Compared) -> dict[str, Any]:
-    return {
-        "given": {name: _plain(given) for name, given in compared.given.items()},
-        "task_paths": list(compared.task_paths),
-        "program_files": sorted(compared.program_files),
-    }
-
-
-def compared_from(record: Mapping[str, Any]) -> Compared:
-    return Compared(
-        dict(record["given"]), tuple(record["task_paths"]), frozenset(record["program_files"])
     )
 
 
@@ -65,10 +53,9 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
     """What changed in a task's plan between the previous publication and
     this one, in words a person reads, for the save's summary only: the
     workflow's version and files, each step added, removed or given other
-    inputs, a release moving a primitive's image in place, runs added or
-    removed, a task file a step is given, and what is shown during the
-    contest, before a release or while one stands, moving which runs are
-    early, graded first. Empty for a first publication.
+    inputs, a release running another image for a primitive, runs added or
+    removed, and a task file a step is given. Empty for a first
+    publication.
     What a regrade reruns is not decided from this list.
     """
     return _changes(before, after, programs=True)
@@ -120,7 +107,7 @@ def _changes(before: Snapshot | None, after: Snapshot, *, programs: bool) -> tup
         elif was.primitive != now.primitive:
             changes.append(f"The step {step_id} now uses {now.primitive}.")
         elif was.image != now.image:
-            changes.append(f"A release updated {now.primitive.partition('/')[2]} in place.")
+            changes.append(f"The step {step_id} runs another image of {now.primitive}.")
         elif not _same(before.compared.given.get(step_id), after.compared.given.get(step_id)):
             changes.append(f"The inputs of the step {step_id} changed.")
     runs_before = {run.id: run for run in old.runs}
@@ -138,19 +125,6 @@ def _changes(before: Snapshot | None, after: Snapshot, *, programs: bool) -> tup
         {path: each for path, each in after.data.items() if path not in only},
         "The file {}",
     )
-    moved = any(
-        runs_before[run].early != runs_after[run].early for run in runs_before if run in runs_after
-    )
-    if moved:
-        changes.append("What is shown during the contest moved, so other runs are graded first.")
-    released_before = {run.id: run.early for run in old.for_split(True).runs}
-    released_after = {run.id: run.early for run in new.for_split(True).runs}
-    if not moved and any(
-        released_before[run] != released_after[run]
-        for run in released_before
-        if run in released_after
-    ):
-        changes.append(RELEASE_MOVED)
     return tuple(dict.fromkeys(changes))
 
 
@@ -198,7 +172,19 @@ def _program_files(plan: RunPlan) -> set[str]:
 
 
 def _digest(inputs: Mapping[str, Any]) -> str:
-    return hashlib.sha256(exact_json.dumps(inputs).encode()).hexdigest()[:16]
+    return hashlib.sha256(exact_json.dumps(_amounts(inputs)).encode()).hexdigest()[:16]
+
+
+def _amounts(value: Any) -> Any:
+    """Each number by its amount, so `2` and `2.0` are one input, as
+    `grade.yml` writes both."""
+    if isinstance(value, Mapping):
+        return {name: _amounts(each) for name, each in value.items()}
+    if isinstance(value, list | tuple):
+        return [_amounts(each) for each in value]
+    if is_number(value):
+        return Decimal(scalar_to_text(value))
+    return value
 
 
 def _given(step: RunStep) -> Given:
@@ -233,8 +219,8 @@ def _compared(before: Mapping[str, object], after: Mapping[str, object], named: 
 
 
 def _sizes(before: RunPlan, after: RunPlan) -> list[str]:
-    """A part's largest size that moved. A title is not a change, so a
-    titles-only save says nothing here.
+    """A part's largest size that moved. A part's title is not a change, so
+    a save changing only titles says nothing here.
     """
     found: list[str] = []
     for name in sorted(set(before.entrant) | set(after.entrant)):

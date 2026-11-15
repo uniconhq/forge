@@ -21,7 +21,7 @@ from tests.adapters.ci.fake_forgejo import ADMIN, FakeForgejo
 
 ISLANDS = TaskRef("acme", "spring", "islands")
 ACME = AsOrgAccount("acme", forge_token="acme-token")
-RUN = RunInput(["r1"], [], "small", {"exec-mean": 5}, {"exec-mean": 256})
+RUN = RunInput(["r1"], "small", {"exec-mean": 5}, {"exec-mean": 256})
 
 
 def _score(results: str) -> Dispatch:

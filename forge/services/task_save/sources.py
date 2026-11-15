@@ -16,7 +16,7 @@ from forge.domain.run_plan import RunPlan, Snapshot, compared_of
 from forge.domain.run_task import RunsFile
 from forge.domain.yaml_models import Problem
 from forge.runtime.context import Context
-from forge.services import entrant_view, task_files, workflows
+from forge.services import entrant_view, planning, task_files, workflows
 from forge.services.planning import Checked
 from forge.services.task_save.records import CHANGED_CONTENT
 
@@ -25,7 +25,7 @@ async def _runs_file_of(ctx: Context, task: TaskId, publication: Publication) ->
     """What the publication's check found of its runs, none when its files
     do not read."""
     try:
-        return (await task_files.published_at(ctx, task, publication.version)).runs
+        return (await planning.published_at(ctx, task, publication.version)).runs
     except ValueError:
         return None
 
@@ -33,7 +33,7 @@ async def _runs_file_of(ctx: Context, task: TaskId, publication: Publication) ->
 async def _plan_of(ctx: Context, task: TaskId, publication: Publication) -> RunPlan | None:
     """The publication's plan, none when its files do not read."""
     try:
-        return (await task_files.published_at(ctx, task, publication.version)).plan
+        return (await planning.published_at(ctx, task, publication.version)).plan
     except ValueError:
         return None
 
@@ -129,7 +129,7 @@ async def _published_snapshot(
     """What the latest publication's grading depends on, and its files."""
     files = await ctx.forge.content.list_files(as_, task, at=latest.version)
     try:
-        found = await task_files.published_at(ctx, task, latest.version)
+        found = await planning.published_at(ctx, task, latest.version)
     except ValueError:
         return Snapshot(plan=None, data={}, compared=None), files
     data = {

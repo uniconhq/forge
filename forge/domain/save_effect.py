@@ -259,8 +259,8 @@ def _run_scores(
     """A task's scoring changes in words: each group and value added,
     removed or changed, a value changed when its tree is or when a group or
     value it reads, directly or through others, changed; each value, output
-    and run's result `show` shows at another moment, `columns` the task's
-    repeated inputs; then the leaderboards reading a value that changed,
+    and run's result `show` shows at another moment, `columns` the inputs
+    the task's tests give; then the leaderboards reading a value that changed,
     which count again, or at a first publication each leaderboard reading the
     task. Whether any of it moves what a result is or shows. A value is
     named, never written out: the editor shows its tree."""
@@ -342,10 +342,10 @@ def _read_names(node: object) -> set[str]:
 
 
 def _columns(definition: TaskDefinition | None) -> set[str]:
-    """The task's repeated inputs, a run's own inputs."""
+    """The inputs the task's tests give, a run's own inputs."""
     if definition is None:
         return set()
-    return {name for axis in definition.repeat for name in axis.inputs}
+    return set(definition.columns)
 
 
 def _shown(
