@@ -4,32 +4,20 @@ from pydantic import Field, PlainValidator
 
 from forge.domain.definitions import AFTER_RELEASE, ALWAYS
 from forge.domain.plan_basics import FLAT_STEP_ID
-from forge.domain.roles import PRIMITIVE_OWNER
 from forge.domain.run_task import RUN_ID
+from forge.domain.workflow_definition import EXEC
 from forge.domain.yaml_models import is_number
 
 SCHEMA_VERSION: Literal[6] = 6
 StepClass = Literal["save_once", "save_per_run", "grading_once", "grading_per_run"]
 PipelineKind = Literal["save", "grading", "score"]
 PIPELINES: tuple[PipelineKind, ...] = ("save", "grading", "score")
-EXEC_USE = "unicon/exec@v4"
+EXEC_USE = str(EXEC)
 
 
-def implicit_inputs(use: str) -> frozenset[str]:
-    """Inputs supplied by the planner, never wired by a workflow author."""
-    return frozenset({"environment"}) if use == EXEC_USE else frozenset()
-
-
-PROGRAM_USES = (EXEC_USE,)
-"""The primitive a value's `exec` program is compiled and run with, and a
-source of the task's own is checked with at the save, by its `build` form,
-which a save reads when a value has one or the workflow uses it."""
-RETIRED = (
-    f"{PRIMITIVE_OWNER}/compile and {PRIMITIVE_OWNER}/exec@v1, {PRIMITIVE_OWNER}/exec@v2 "
-    f"and {PRIMITIVE_OWNER}/exec@v3 are retired; use {EXEC_USE}."
-)
-"""What a step naming a retired primitive is refused with."""
-BUILT = ("source", "language", "entry")
+EXEC_IMPLICIT = frozenset({"environment"})
+"""exec's inputs the planner supplies, never wired by a workflow author."""
+BUILT = ("program", "language", "entry")
 """The inputs a program is compiled from, which the `build` form of
 `EXEC_USE` takes as the step it checks was given them."""
 RUNS_FILE = "runs.json"
@@ -55,30 +43,17 @@ set for each run."""
 SHOWN_DURING = (ALWAYS, AFTER_RELEASE)
 """The moments of `show` that count as during the contest: a release has no
 time, so it is refused as if shown `always`, though it makes no run early."""
-BOXED: dict[str, tuple[str, ...]] = {
-    "unicon/exec": ("source", "files", "loads"),
-}
-"""The primitives that run programs in isolate boxes, by name, with the
-ports whose files each copies into a box's tmpfs, which is charged to the
-container and not the box: `exec`'s own ports, and each program's `source`
-and `files` of its programs form (`loads` is only the one form's). A
-`source` is compiled in a box of its own, and what is copied into each run
-box is the program, at most `PROGRAM_MB`."""
 PROGRAM_MB = 32
 """The most a compiled program may hold, exec's cap, which bounds the copy
 of it each run box takes."""
 PAGE_KB = 4
-PRIMITIVE_ROOM_MB = 192
-"""What a boxed primitive's container keeps for the primitive itself,
-isolate and the kernel beside its boxes' memory limits and the files
-it copies into them: an item needing more of the container than its
-memory, less this, is refused before any program runs (matches
-`STEP_MEMORY_KB` in exec's `box.py`). The planner gives each
-container at least the three together."""
 BOX_MEMORY = "memory_limit"
-"""The input, of a boxed primitive or of each of its programs, that gives a
+"""The input, of exec or of each of its programs, that gives a
 box's memory limit in MB."""
 COMPILE_ERROR = "compile_error"
+FINISHED = "finished"
+"""The outcome of an item that ended cleanly, whose run goes on to later
+steps."""
 COMPILED = "compiled"
 _UNSHOWN = ", which entrants are not shown during the contest, so {entry} could tell them about it"
 PIPELINE_WORDS: dict[PipelineKind, str] = {
@@ -89,7 +64,6 @@ PIPELINE_WORDS: dict[PipelineKind, str] = {
 BLOB_ID = r"^[0-9a-f]{40}$"
 COMMIT = r"^[0-9a-f]{40}([0-9a-f]{24})?$"
 OUTPUT = r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)?$"
-PIPELINE_STEP = r"^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*(\.[A-Za-z0-9_-]+)?$"
 
 
 def _file_value(value: object) -> bool:
@@ -154,8 +128,6 @@ def _run_value(value: object) -> dict[str, Any]:
         return value
     if _file_value(value) or _entrant_value(value) or _output_value(value):
         return value
-    if keys == {"secret"} and isinstance(value["secret"], str):
-        return value
     if (
         keys == {"template", "parts"}
         and isinstance(value["template"], str)
@@ -172,6 +144,11 @@ def _run_value(value: object) -> dict[str, Any]:
                 or _output_value(each)
                 or _runs_value(each)
             ):
+                raise ValueError(f"{each!r} is not a file a plan holds")
+        return value
+    if keys == {"items"} and isinstance(value["items"], list) and value["items"]:
+        for each in value["items"]:
+            if not (_file_value(each) or _entrant_value(each) or _output_value(each)):
                 raise ValueError(f"{each!r} is not a file a plan holds")
         return value
     if keys == {"programs"} and isinstance(value["programs"], dict) and value["programs"]:
@@ -199,10 +176,3 @@ Inputs = dict[str, Value]
 Taint = Annotated[dict[str, Any], PlainValidator(_taint)]
 RunId = Annotated[str, Field(pattern=RUN_ID.pattern)]
 StepId = Annotated[str, Field(pattern=FLAT_STEP_ID)]
-
-
-def retired(owner: str, name: str, version: str) -> bool:
-    """Whether a primitive version is one `RETIRED` names."""
-    return owner == PRIMITIVE_OWNER and (
-        name == "compile" or (name == "exec" and version in ("v1", "v2", "v3"))
-    )

@@ -17,7 +17,7 @@ and finishes (`scored`).
 A step with no artifact gave nothing; one whose artifact expired or
 answers 404 is gone; one whose artifact or outputs do not read faulted.
 Each is that step's fault, ours, and the grading ends `system_error`. A
-step the helper left with no run uploads only `skipped`, and gave nothing
+step exec left with no run uploads only `skipped`, and gave nothing
 for any run, which the result tells where an item needed it.
 
 Which steps and runs to expect is read from the graded publication's plan.
@@ -28,7 +28,7 @@ import copy
 import io
 import tempfile
 import uuid
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import IO, Any
@@ -38,12 +38,12 @@ from sqlalchemy import select
 from forge.db.tables import Grading, StepOutput
 from forge.db.tables.gradings import SCORE
 from forge.domain import exact_json
-from forge.domain.checks import VERDICT, keep_runs
+from forge.domain.checks import keep_runs
 from forge.domain.ci_files.facts import step_path
 from forge.domain.contracts import violation
 from forge.domain.errors import Misconfigured, NotFound, PortError, Rejected, Unavailable
 from forge.domain.grading import MACHINE_WAIT, UNFINISHED, Artifact, GradingStatus
-from forge.domain.identity import PLATFORM, AsOrgAccount
+from forge.domain.identity import PLATFORM
 from forge.domain.ids import PublicationId, RunId, SubmissionId, TaskId
 from forge.domain.plan_basics import ERROR_LIMIT, RESULT_MAX
 from forge.domain.publication_record import Publication
@@ -83,7 +83,7 @@ GONE = "The step {step}'s outputs were gone before the platform read them."
 UNREAD = "The grading's publication or submission does not read."
 STORE_REFUSED = "The file store refused to save the grading's results."
 UNSCORED = "The score run ended with no numbers."
-NO_SCORE: Mapping[str, Any] = {"values": {}, "staff": [], "error": None}
+NO_SCORE: Mapping[str, Any] = {"values": {}, "missing": {}, "error": None}
 
 
 class _StoreRefused(Exception):
@@ -109,8 +109,8 @@ class Read:
     faults: dict[str, str] = field(default_factory=dict)
 
 
-async def read(ctx: Context, row: Grading, as_: AsOrgAccount) -> Read | str:
-    """Read the row's ended run as its org's account and write the files
+async def read(ctx: Context, row: Grading) -> Read | str:
+    """Read the row's ended run and write the files
     its steps' outputs name to the store, holding no lock; `UNREAD` when the
     plan or the submission does not read, `STORE_REFUSED` when the store
     refuses a file. A `PortError` when the CI refused or either did not
@@ -123,7 +123,7 @@ async def read(ctx: Context, row: Grading, as_: AsOrgAccount) -> Read | str:
         return UNREAD
     task, run = TaskId(row.task_id), RunId(str(row.run_id))
     await ctx.let_go()
-    listed = {each.name: each for each in await ctx.forge.grading.artifacts(as_, task, run)}
+    listed = {each.name: each for each in await ctx.forge.grading.artifacts(task, run)}
     found = Read()
     for step, held in expected.items():
         artifact = listed.get(f"out-{step_path(step)}")
@@ -131,7 +131,7 @@ async def read(ctx: Context, row: Grading, as_: AsOrgAccount) -> Read | str:
             found.faults[step] = NOTHING.format(step=step)
             continue
         try:
-            written = await _step(ctx, row, as_, step, held, artifact)
+            written = await _step(ctx, row, step, held, artifact)
         except NotFound:
             found.faults[step] = GONE.format(step=step)
         except _StoreRefused as refused:
@@ -172,7 +172,7 @@ async def results_link(ctx: Context, row: Grading) -> str:
 
 
 async def _step(
-    ctx: Context, row: Grading, as_: AsOrgAccount, step: str, held: Expected, artifact: Artifact
+    ctx: Context, row: Grading, step: str, held: Expected, artifact: Artifact
 ) -> list[ItemOutputs] | None:
     """One step's items, its files written to the store; none for a step
     left with no run. `NotFound` when its artifact is gone, `Fault` when it
@@ -185,13 +185,12 @@ async def _step(
     if artifact.size > cap:
         raise Fault(f"Its artifact is over {cap} bytes.")
     with tempfile.TemporaryFile() as file:
-        zipped = ctx.forge.grading.artifact_zip(as_, TaskId(row.task_id), artifact.id)
+        zipped = ctx.forge.grading.artifact_zip(TaskId(row.task_id), artifact.id)
         await download(zipped, cap, file)
         given = read_artifact(file, item_mb=held.output_mb, items=items, ceiling=ceiling)
         if given.skipped:
             return None
         written = read_outputs(given.outputs, held.step, held.runs, given.files)
-        _program_answered(held.step, written)
         named = sorted({path for item in written for path in item.files})
         limit = asyncio.Semaphore(WRITES)
 
@@ -379,8 +378,14 @@ async def skipped_of(ctx: Context, row: Grading, plan: RunPlan) -> frozenset[str
     """The runs the grading's submission skips, each made from a part it
     did not give; none for a save, which has no submission.
     """
+    return skipped_runs(plan, await submitted_of(ctx, row))
+
+
+async def submitted_of(ctx: Context, row: Grading) -> Mapping[str, Any]:
+    """The inputs of the grading's submission; none for a save, which has
+    no submission."""
     if row.submission_id is None:
-        return frozenset()
+        return {}
     try:
         content = await ctx.forge.workspaces.read_submission_file(
             PLATFORM, SubmissionId(row.submission_id), SUBMISSION_FILE, max_size=SUBMISSION_MAX
@@ -390,7 +395,8 @@ async def skipped_of(ctx: Context, row: Grading, plan: RunPlan) -> frozenset[str
         raise Misconfigured(f"The submission does not read: {type(exc).__name__}") from None
     if not isinstance(document, dict) or document.get("schema_version") != 6:
         raise Misconfigured("The submission is not written against version 6.")
-    return skipped_runs(plan, document.get("inputs") or {})
+    inputs: Mapping[str, Any] = document.get("inputs") or {}
+    return inputs
 
 
 def expected_steps(
@@ -423,21 +429,6 @@ def _kept(ctx: Context, row: Grading, step: str, item: ItemOutputs) -> StepOutpu
     )
 
 
-def _program_answered(step: RunStep, written: Sequence[ItemOutputs]) -> None:
-    """`Fault` for a value's program that ended other than accepted, or
-    without its report: never the entrant's verdict, and nothing kept, so
-    the grading's retry runs it again."""
-    value = step.value
-    if value is None or value.report is None:
-        return
-    for item in written:
-        outcome = item.outputs.get("outcome")
-        if outcome != "accepted":
-            raise Fault(f"The program of {value.name} ended {outcome}.")
-        if value.report not in item.outputs:
-            raise Fault(f"The program of {value.name} reported no {value.report}.")
-
-
 async def _checked(
     ctx: Context, row: Grading, plan: RunPlan, publication: Publication, result: dict[str, Any]
 ) -> str | None:
@@ -457,7 +448,8 @@ async def _checked(
         log.warning("run_read.checks_unread", grading=str(row.id))
         for entry in entries:
             entry["failing"] = [CHECKS_UNREAD]
-            keep_runs(entry, None)
+            entry.pop("missing", None)
+            keep_runs(entry)
         return None
     runs = (await planning.published_at(ctx, task, publication.version)).runs.runs
     scoring = definition.scoring
@@ -465,7 +457,6 @@ async def _checked(
     faulted: str | None = None
     for index, entry in zip(plan.checks(), entries, strict=True):
         expect = definition.checks[index - 1].expect if index <= len(definition.checks) else {}
-        verdict = expect.get(VERDICT)
         if entry["error"] is not None:
             faulted = faulted or f"Check {index}: {entry['error']}"
             entry["failing"] = [f"Its grading faulted: {entry['error']}"[:ERROR_LIMIT]]
@@ -475,7 +466,9 @@ async def _checked(
             failing = check_failing(scoring, runs, columns, compilers(plan), entry, expect)
             entry["passed"] = not failing
             entry["failing"] = failing
-        keep_runs(entry, verdict if isinstance(verdict, str) else None)
+        # A check's result keeps no `missing`: its sentences say why.
+        entry.pop("missing", None)
+        keep_runs(entry)
     return faulted
 
 

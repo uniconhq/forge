@@ -37,19 +37,14 @@ with that run as never run (stage 5 section 6, item 134).
   fields it names and nothing else: each run with the entry's `of` and its
   place there from 1 ("sample, run 2"), never its id, which counts every
   run of the task; its `key`, the inputs of its run the entry names;
-  and of its result, `verdict`, `passed`, `label` and
-  `message` where named, and each output named, a number by the title and
-  unit its workflow gives it. One `of` listed at two moments that have
-  come shows the fields of both. **`first_not_passed`** shows, of the runs
-  the entrant may see now, the first in the task's order with a result
-  whose `passed` is not 1, at place 1, labelled by the first group of
-  `scoring.groups` holding it and its place there, or its place in `all`
-  (`labelled`); nothing when every run passed.
+  and of its result each output named, a number by the title and unit its
+  workflow gives it, an outcome by its title, its word and the colour its
+  word is shown in. One `of` listed at two moments that have come shows
+  the fields of both.
 - **What the steps done once gave** of the rows the entrant reads, each
   output `outputs` lists by its name, the compile log among them, and
   **`compiled`** when it lists that, none while it waits for its compile
   to run (`forge.domain.run_results`).
-- `staff` outputs never.
 
 A text is a reference to a stored output, which may be another entrant's
 of the same org (stage 4 open 114), and whose id says when it was made.
@@ -63,9 +58,12 @@ while released, `after_release`, has nothing to tell before the deadline
 contest" (stage 4 open 128).
 
 Organisers read everything at once from the row: every value with its
-outcome, the moment `show` lists it under and what it read, every setting,
-every run the row holds under `all` with its id, every field and its texts'
-outputs, a run the live publication dropped after them marked `dropped`,
+outcome, the moment `show` lists it under, what it read and, when its
+program gave no number, why, every setting,
+every run the row holds under `all` with its id, its state, every field and
+its texts' outputs, a program's `values_error` among them even when the
+workflow does not name it, a run the live publication dropped after them marked
+`dropped`,
 everything done once, and the facts. The staff preview counts the runs
 that holds and an entrant's answer leaves out (`Shown.ids`).
 """
@@ -78,12 +76,10 @@ from typing import Any, NamedTuple
 from forge.domain.blocks.catalogue import ALL, SHOWN_FACTS
 from forge.domain.blocks.evaluate import SYSTEM_ERROR
 from forge.domain.definitions import AFTER_DEADLINE, AFTER_RELEASE, ALWAYS, Scoring, ShowTimes
+from forge.domain.primitives import shown_outcome
 from forge.domain.run_results import RunGrading, Worked
 from forge.domain.run_task import (
-    FIRST_NOT_PASSED,
-    RUN_FIELDS,
     Run,
-    holds,
     key_json,
     listed,
     members,
@@ -93,29 +89,26 @@ from forge.domain.run_task import (
 )
 from forge.domain.types import Type
 
-ONE_TEXT = ("label", "message")
-"""The texts of a run that are one each, beside those named in `texts`."""
-
 
 class TextAt(NamedTuple):
     """Where an entrant is shown a text: its run's group and place, both
-    none for the steps done once; `texts` with the text's name, or `label`
-    or `message` with no name.
+    none for the steps done once, and the text's name.
     """
 
     group: str | None
     place: int | None
-    field: str
-    name: str | None
+    name: str
 
 
 @dataclass(frozen=True, slots=True)
 class ValueShown:
     """One value as a reader sees it: its name, its number, none when it is
     missing or waiting, whether it waits for staff, and whether it reads a
-    column the entrant could set. Organisers also read the first moment
-    `show` lists it under, none when never, and what it read: the runs by
-    id, the values and the facts.
+    column the entrant could set; its text, or, for a value giving an
+    outcome column's word, its `outcome`, `{word, colour}`. Organisers also
+    read the first moment `show` lists it under, none when never, what it
+    read: the runs by id, the values and the facts, and, for a value whose
+    program gave no number, why (`error`).
     """
 
     name: str
@@ -127,6 +120,8 @@ class ValueShown:
     values: tuple[str, ...] | None = None
     facts: tuple[str, ...] | None = None
     text: str | None = None
+    outcome: Mapping[str, str] | None = None
+    error: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +161,39 @@ class TaskInputs:
     runs: tuple[Mapping[str, Any], ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class _Words:
+    """How a reader is told each output: its title and unit by name, and
+    the colour of each word of an outcome; and the colours of each value
+    that gives an outcome column's word."""
+
+    meanings: Mapping[str, tuple[str | None, str | None]]
+    colours: Mapping[str, Mapping[str, str]]
+    values: Mapping[str, Mapping[str, str]]
+
+    def title(self, name: str) -> str:
+        """The title its workflow gives the output, or its own name."""
+        title = self.meanings.get(name, (None, None))[0]
+        return title if isinstance(title, str) and title != "" else name
+
+    def outcome(self, name: str, word: str) -> dict[str, str]:
+        """An outcome as shown, with the colour the latest publication lists."""
+        return shown_outcome(word, self.colours.get(name))
+
+    def given(self, name: str, text: str | None) -> dict[str, Any]:
+        return value_given(name, text, self.values)
+
+
+def value_given(
+    name: str, text: str | None, value_colours: Mapping[str, Mapping[str, str]]
+) -> dict[str, Any]:
+    """A value's text as shown: an outcome with its colour when the value
+    gives an outcome column's word, its colours in `value_colours`."""
+    if text is None or name not in value_colours:
+        return {"text": text}
+    return {"outcome": shown_outcome(text, value_colours[name])}
+
+
 def times_of(*, revealed: bool, released: bool) -> tuple[str, ...]:
     """The moments of `show` that have come for an entrant."""
     return (
@@ -201,6 +229,8 @@ def shown(
     hidden: Collection[str] = (),
     columns: Collection[str] = (),
     meanings: Mapping[str, tuple[str | None, str | None]] | None = None,
+    colours: Mapping[str, Mapping[str, str]] | None = None,
+    value_colours: Mapping[str, Mapping[str, str]] | None = None,
     settings: Mapping[str, object] | None = None,
     kinds: Mapping[str, Type] | None = None,
 ) -> Shown:
@@ -214,11 +244,13 @@ def shown(
     (`revealed`) and whether its results are released; with `everything`,
     as organisers read it. `columns` is the inputs set for each run;
     `meanings` each output's title and unit, the name standing in where a
-    title was not given; `settings` the task's settings by name, and `kinds` each workflow
+    title was not given; `colours` each outcome's words' colours, and
+    `value_colours` those of each value giving an outcome column's word;
+    `settings` the task's settings by name, and `kinds` each workflow
     input's type, so a file or folder is told as one. Texts are as stored:
     `bare` takes them out for an entrant.
     """
-    words = meanings or {}
+    words = _Words(meanings or {}, colours or {}, value_colours or {})
     given = settings or {}
     types = kinds or {}
     if everything:
@@ -234,7 +266,6 @@ def shown(
         view = early()
         unseen = frozenset(hidden)
     rows = _rows(scoring, runs, view.grading, moments, inputs, words, types)
-    rows += _first_not_passed(scoring, runs, view.grading, moments, words, types)
     grading = view.grading
     seen = {run for run, row, result in rows if result}
     show = scoring.show
@@ -249,7 +280,7 @@ def shown(
             values.append(ValueShown(name, None, False, name in self_reported))
             continue
         if outcome.waiting:
-            waits = {run for run in outcome.runs if grading.read[run].verdict == SYSTEM_ERROR}
+            waits = {run for run in outcome.runs if grading.read[run].state == SYSTEM_ERROR}
             if not waits <= grading.early | seen:
                 continue
         values.append(
@@ -258,20 +289,20 @@ def shown(
                 outcome.number,
                 outcome.waiting,
                 name in self_reported,
-                text=outcome.text,
+                **words.given(name, outcome.text),
             )
         )
     outputs = listed(show, "outputs", moments)
     compiled = set(outputs) & set(SHOWN_FACTS)
     waiting = (
-        any(grading.read[run].verdict == SYSTEM_ERROR for run in grading.early)
+        any(grading.read[run].state == SYSTEM_ERROR for run in grading.early)
         or any(value.waiting for value in values)
         or (bool(compiled) and grading.compiled is None)
     )
     return Shown(
         tuple(values),
         tuple(row for _, row, _ in rows),
-        _once(grading.once, set(outputs) - set(SHOWN_FACTS)),
+        _once(grading.once, words, set(outputs) - set(SHOWN_FACTS)),
         grading.compiled if compiled else None,
         later(scoring, inputs, released=released) and not revealed,
         inputs=_settings(show, given, types, moments),
@@ -292,8 +323,7 @@ def task_inputs(
 ) -> TaskInputs:
     """What the task's page shows of its inputs now (`TaskInputs`), for a
     reader who may see its statement: `always` whenever they may, the
-    later moments as `shown` reads them. A run entry of `first_not_passed`
-    picks no run before a submission, so it shows none here.
+    later moments as `shown` reads them.
     """
     moments = times_of(revealed=revealed, released=released)
     inputs = set(columns)
@@ -303,7 +333,7 @@ def task_inputs(
     found: list[Mapping[str, Any]] = []
     for of, fields in picks(scoring.show, moments).items():
         wanted = [name for name in fields if name in inputs]
-        if of == FIRST_NOT_PASSED or not wanted:
+        if not wanted:
             continue
         for place, run in enumerate(members(of, scoring, keys), start=1):
             key = _inputs_of(by_id[run], wanted, types)
@@ -349,7 +379,7 @@ def texts(runs: Sequence[Mapping[str, Any]], once: Mapping[str, Any]) -> set[tup
     found: set[tuple[str, str]] = set()
     named: list[object] = [*(once.get("texts") or {}).values()]
     for run in runs:
-        named += [*(run.get("texts") or {}).values(), *(run.get(each) for each in ONE_TEXT)]
+        named += (run.get("texts") or {}).values()
     for each in named:
         if _reference(each):
             assert isinstance(each, Mapping)
@@ -370,13 +400,11 @@ def addresses(
             found[at] = (str(each["output"]), str(each["name"]))
 
     for name, each in (once.get("texts") or {}).items():
-        add(TextAt(None, None, "texts", str(name)), each)
+        add(TextAt(None, None, str(name)), each)
     for run in runs:
         group, place = str(run["group"]), int(run["place"])
         for name, each in (run.get("texts") or {}).items():
-            add(TextAt(group, place, "texts", str(name)), each)
-        for one in ONE_TEXT:
-            add(TextAt(group, place, one, None), run.get(one))
+            add(TextAt(group, place, str(name)), each)
     return found
 
 
@@ -386,11 +414,7 @@ def bare(
     """`runs` and `once` as an entrant is sent them: each text there, with
     no output or name, read by where it is shown (`TextAt`)."""
     plain = tuple(
-        {
-            **run,
-            **({"texts": {name: {} for name in run["texts"]}} if run.get("texts") else {}),
-            **{one: {} for one in ONE_TEXT if run.get(one) is not None},
-        }
+        {**run, **({"texts": {name: {} for name in run["texts"]}} if run.get("texts") else {})}
         for run in runs
     )
     named = once.get("texts") or {}
@@ -406,7 +430,7 @@ def _everything(
     runs: Sequence[Run],
     whole: Worked,
     self_reported: Collection[str],
-    meanings: Mapping[str, tuple[str | None, str | None]],
+    meanings: _Words,
     settings: Mapping[str, object],
     kinds: Mapping[str, Type],
 ) -> Shown:
@@ -421,7 +445,8 @@ def _everything(
             tuple(run.id for run in runs if run.id in outcome.runs),
             tuple(sorted(outcome.values)),
             tuple(sorted(outcome.facts)),
-            text=outcome.text,
+            **meanings.given(name, outcome.text),
+            error=grading.programs_missing.get(name),
         )
         for name, outcome in ((name, outcomes[name]) for name in scoring.values)
     )
@@ -448,7 +473,7 @@ def _everything(
     return Shown(
         values,
         shown_runs,
-        _once(grading.once),
+        _once(grading.once, meanings),
         grading.compiled,
         later=False,
         facts=dict(whole.facts),
@@ -463,19 +488,17 @@ def _rows(
     grading: RunGrading,
     moments: Collection[str],
     inputs: Collection[str],
-    meanings: Mapping[str, tuple[str | None, str | None]],
+    meanings: _Words,
     kinds: Mapping[str, Type],
 ) -> list[tuple[str, dict[str, Any], bool]]:
     """Each run a run entry listed at one of `moments` shows that a row
-    holds, `first_not_passed` aside, in the order listed, with its id,
-    what is shown of it, and whether that is more than its inputs.
+    holds, in the order listed, with its id, what is shown of it, and
+    whether that is more than its inputs.
     """
     keys = {run.id: run.key for run in runs}
     by_id = {run.id: run for run in runs}
     found: list[tuple[str, dict[str, Any], bool]] = []
     for of, fields in picks(scoring.show, moments).items():
-        if of == FIRST_NOT_PASSED:
-            continue
         for place, run in enumerate(members(of, scoring, keys), start=1):
             result = grading.results.get(run)
             if result is None:
@@ -485,51 +508,13 @@ def _rows(
     return found
 
 
-def _first_not_passed(
-    scoring: Scoring,
-    runs: Sequence[Run],
-    grading: RunGrading,
-    moments: Collection[str],
-    meanings: Mapping[str, tuple[str | None, str | None]],
-    kinds: Mapping[str, Type],
-) -> list[tuple[str, dict[str, Any], bool]]:
-    """The run `first_not_passed` shows, when a run entry listed at one of
-    `moments` picks it: of the runs `grading` holds, the first in the
-    task's order with a result, not waiting on a fault, whose `passed`,
-    stored as 0 or 1, is not 1; none when every one passed.
-    """
-    fields = picks(scoring.show, moments).get(FIRST_NOT_PASSED)
-    if fields is None:
-        return []
-    for run in runs:
-        result = grading.results.get(run.id)
-        if result is None or grading.read[run.id].verdict == SYSTEM_ERROR:
-            continue
-        if result.get("passed") != 1:
-            row = _row(run, FIRST_NOT_PASSED, 1, result, fields, meanings, kinds)
-            return [(run.id, row | {"labelled": _labelled(scoring, runs, run)}, True)]
-    return []
-
-
-def _labelled(scoring: Scoring, runs: Sequence[Run], run: Run) -> dict[str, Any]:
-    """The group and place a run is told by where `first_not_passed` shows
-    it: the first group of `scoring.groups` holding it and its place
-    there, from 1, or its place in `all` when no group holds it.
-    """
-    keys = {each.id: each.key for each in runs}
-    for name, picked in scoring.groups.items():
-        if holds(picked, run.key):
-            return {"group": name, "place": members(name, scoring, keys).index(run.id) + 1}
-    return {"group": ALL, "place": list(keys).index(run.id) + 1}
-
-
 def _row(
     run: Run,
     of: str,
     place: int,
     result: Mapping[str, Any],
     fields: Collection[str],
-    meanings: Mapping[str, tuple[str | None, str | None]],
+    meanings: _Words,
     kinds: Mapping[str, Type],
 ) -> dict[str, Any]:
     key = _inputs_of(run, fields, kinds)
@@ -573,17 +558,15 @@ def _settings(
 def _fields(
     result: Mapping[str, Any],
     fields: Collection[str] | None,
-    meanings: Mapping[str, tuple[str | None, str | None]],
+    meanings: _Words,
 ) -> dict[str, Any]:
-    """What a run's result shows of the `fields` named, or of every field:
-    its verdict, `passed`, `label` and `message` where named and given, and
-    each output named, a number among `reports` and a text among `texts`.
+    """What a run's result shows of the `fields` named, or of every field
+    with its state, as organisers read it: each output named, a number among
+    `reports`, an outcome among `outcomes` and a text among `texts`.
     """
-    shown: dict[str, Any] = {
-        name: result[name]
-        for name in RUN_FIELDS
-        if name in result and (fields is None or name in fields)
-    }
+    shown: dict[str, Any] = {}
+    if fields is None and "state" in result:
+        shown["state"] = result["state"]
     reports = result.get("reports")
     named = result.get("texts")
     shown["reports"] = _reports(
@@ -594,6 +577,11 @@ def _fields(
         },
         meanings,
     )
+    shown["outcomes"] = [
+        {"title": meanings.title(name), **meanings.outcome(name, word)}
+        for name, word in (result.get("outcomes") or {}).items()
+        if fields is None or name in fields
+    ]
     shown["texts"] = {
         name: each
         for name, each in (named.items() if isinstance(named, Mapping) else ())
@@ -602,17 +590,15 @@ def _fields(
     return shown
 
 
-def _reports(
-    raw: Mapping[str, Any], meanings: Mapping[str, tuple[str | None, str | None]]
-) -> list[dict[str, Any]]:
+def _reports(raw: Mapping[str, Any], meanings: _Words) -> list[dict[str, Any]]:
     """Each number a run reported, in the order it was stored, named by the
     title its workflow gives it, or by its own name, with its unit."""
     found: list[dict[str, Any]] = []
     for name, number in raw.items():
-        title, unit = meanings.get(str(name), (None, None))
+        unit = meanings.meanings.get(str(name), (None, None))[1]
         found.append(
             {
-                "title": title if isinstance(title, str) and title != "" else str(name),
+                "title": meanings.title(str(name)),
                 "unit": unit if isinstance(unit, str) and unit != "" else None,
                 "number": number,
             }
@@ -620,15 +606,23 @@ def _reports(
     return found
 
 
-def _once(once: Mapping[str, Any], listed: Collection[str] | None = None) -> dict[str, Any]:
-    """The reports and texts of the steps done once, only those `listed`
-    names when given."""
+def _once(
+    once: Mapping[str, Any], meanings: _Words, listed: Collection[str] | None = None
+) -> dict[str, Any]:
+    """The reports, outcomes and texts of the steps done once, only those
+    `listed` names when given."""
     reports = dict(once.get("reports") or {})
+    words = dict(once.get("outcomes") or {})
     named = dict(once.get("texts") or {})
     if listed is not None:
         reports = {name: each for name, each in reports.items() if name in listed}
+        words = {name: each for name, each in words.items() if name in listed}
         named = {name: each for name, each in named.items() if name in listed}
-    return {"reports": reports, "texts": named}
+    return {
+        "reports": reports,
+        "outcomes": {name: meanings.outcome(name, word) for name, word in words.items()},
+        "texts": named,
+    }
 
 
 __all__ = [
@@ -644,4 +638,5 @@ __all__ = [
     "task_inputs",
     "texts",
     "times_of",
+    "value_given",
 ]

@@ -5,11 +5,10 @@ A check's `submit` gives every input the entrant gives, by the same name: a
 file or a folder by its path in the task, an input given in parts as a list
 of one per part in part order, and any other its value. An input the
 entrant may leave to its form's default may be left out, and takes it.
-`expect` is a `verdict` every run must get, a number or text for each of
-the scoring's values named, or both. Each is checked at the save
-(`check_checks`): an input the entrant does not give, a path the task does
-not hold, a value of the wrong type, and a value or verdict that does not
-exist are refused, each at its path in `task.yaml`, as is a value that
+`expect` is a number or text for each of the scoring's values named. Each
+is checked at the save (`check_checks`): an input the entrant does not
+give, a path the task does not hold, a value of the wrong type, and a
+value that does not exist are refused, each at its path in `task.yaml`, as is a value that
 reads a mark staff enter, directly or through other values, since a
 check's made-up submission never has one.
 
@@ -19,7 +18,7 @@ be, in the save's own pipeline (`forge.domain.run_plan`), and the check's
 values are worked out from what its runs got as any submission's are, with
 `seconds_late` and `seconds` 0 (`forge.domain.run_results.check_failing`).
 A check keeps in the save row's result the runs worth reading: none once
-it passed, at most `RUNS_KEPT` of a failed one (`keep_runs`), so the
+it passed, the first `RUNS_KEPT` of a failed one (`keep_runs`), so the
 result stays within its bound, and the save refuses checks that could
 take more than `CHECKS_ROOM` of it (`check_room`). Nothing an entrant
 reads names a check, and a file only a check names is never shown
@@ -29,7 +28,7 @@ reads names a check, and a file only a check names is never shown
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from fractions import Fraction
-from typing import Protocol
+from typing import Any, Protocol
 
 from forge.domain import exact_json
 from forge.domain.blocks.catalogue import ENTERED, Kind
@@ -38,12 +37,9 @@ from forge.domain.blocks.numbers import exact
 from forge.domain.content import has_path, names_path
 from forge.domain.definitions import Check, Form, TaskDefinition
 from forge.domain.plan_basics import RESULT_MAX
-from forge.domain.primitives import STEP_OUTCOMES
 from forge.domain.types import FILES, Type
 from forge.domain.yaml_models import Path, Problem, is_number, joined
 
-VERDICT = "verdict"
-"""The key of `expect` that names the verdict every run must get."""
 MOST_FAILING = 20
 """The most sentences a check's result keeps of what it did not get."""
 RUNS_KEPT = 20
@@ -90,12 +86,11 @@ class Given:
 @dataclass(frozen=True, slots=True)
 class TaskCheck:
     """A check as its save checked it: its place in `checks`, from 1, what
-    it gives each entrant input, the verdict every run must get, if any,
-    and the number or text each value named must be."""
+    it gives each entrant input, and the number or text each value named
+    must be."""
 
     index: int
     given: Mapping[str, Given]
-    verdict: str | None
     values: Mapping[str, Fraction | str]
 
     def part(self, name: str, number: int | None) -> object:
@@ -121,10 +116,12 @@ def check_checks(
     paths: Collection[str],
     values: Mapping[str, object],
     kinds: Mapping[str, Kind] | None = None,
+    words: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[list[Problem], tuple[TaskCheck, ...]]:
     """Every problem with a task's `checks` against its `entrant` inputs,
     the task's files `paths` and its scoring's `values`, each tree by its
-    name, and each check as read when there is none."""
+    name, what each value gives (`kinds`) and the words of each that gives
+    an outcome (`words`), and each check as read when there is none."""
     problems: list[Problem] = []
     found: list[TaskCheck] = []
     marked = using(values, ENTERED) if checks else frozenset()
@@ -159,9 +156,9 @@ def check_checks(
                 problems.append(Problem(path=(*at, "submit", name), message=read))
             else:
                 given[name] = read
-        verdict, numbers = _expected(check.expect, values, marked, at, problems, kinds or {})
+        numbers = _expected(check.expect, values, marked, at, problems, kinds or {}, words or {})
         if len(problems) == before:
-            found.append(TaskCheck(index + 1, given, verdict, numbers))
+            found.append(TaskCheck(index + 1, given, numbers))
     return problems, tuple(found)
 
 
@@ -230,32 +227,21 @@ def _expected(
     at: Path,
     problems: list[Problem],
     kinds: Mapping[str, Kind],
-) -> tuple[str | None, dict[str, Fraction | str]]:
-    """The verdict and the number or text a check expects, each problem
-    added, `marked` the values reading a mark staff enter."""
-    verdict: str | None = None
+    words: Mapping[str, Sequence[str]],
+) -> dict[str, Fraction | str]:
+    """The number or text a check expects, one of its words for a value
+    that gives an outcome, each problem added, `marked` the values reading
+    a mark staff enter."""
     numbers: dict[str, Fraction | str] = {}
     for name, raw in expect.items():
         where: Path = (*at, "expect", name)
-        if name == VERDICT:
-            if not isinstance(raw, str) or raw not in STEP_OUTCOMES:
-                problems.append(
-                    Problem(
-                        path=where,
-                        message=f"A verdict is one of {joined(list(STEP_OUTCOMES))}.",
-                    )
-                )
-            else:
-                verdict = raw
-            continue
         if name not in values:
             listed = joined(sorted(values)) if values else "none"
             problems.append(
                 Problem(
                     path=where,
                     message=f"There is no value {name} in the task's scoring, so a check "
-                    f"cannot expect it. Its values are {listed}, and verdict names the "
-                    "verdict every run must get.",
+                    f"cannot expect it. Its values are {listed}.",
                 )
             )
             continue
@@ -270,7 +256,16 @@ def _expected(
             )
             continue
         if isinstance(raw, str):
-            if kinds.get(name) is Kind.TEXT:
+            allowed = words.get(name)
+            if allowed and raw not in allowed:
+                problems.append(
+                    Problem(
+                        path=where,
+                        message=f"{name} is an outcome, so expect one of its words: "
+                        f"{', '.join(allowed)}.",
+                    )
+                )
+            elif kinds.get(name) is Kind.TEXT:
                 numbers[name] = raw
             else:
                 problems.append(Problem(path=where, message=f"Give the number {name} must be."))
@@ -289,7 +284,7 @@ def _expected(
             )
             continue
         numbers[name] = number
-    return verdict, numbers
+    return numbers
 
 
 def check_paths(checks: Sequence[TaskCheck]) -> frozenset[str]:
@@ -340,54 +335,24 @@ def check_room(keys: Sequence[Mapping[str, object]], reports: int, steps: int) -
     """The most bytes one check may keep in its save row's result, for a
     task whose runs have `keys`, whose plan names `reports` and whose
     graded steps number `steps`: its runs kept, each at most the widest
-    key with every report, text and staff item, then its steps done once
-    and its sentences."""
+    key with every report and text, then its steps done once and its
+    sentences."""
     widest = max((len(exact_json.dumps(dict(key))) for key in keys), default=0)
     entry = 512 + widest + 160 * reports + 256 * steps
     return min(len(keys), RUNS_KEPT) * entry + 2048 + 256 * steps + 320 * MOST_FAILING
 
 
-def keep_runs(entry: dict[str, object], verdict: str | None) -> None:
+def keep_runs(entry: dict[str, Any]) -> None:
     """Leave in a check's `entry` of its save row's result the runs worth
-    reading: none once it passed, else at most `RUNS_KEPT`, those that did
-    not get `verdict`, or were not accepted when it expects none, first,
-    kept in the task's order; and only the staff items of a run kept or a
-    step done once."""
-    runs = entry.get("runs")
-    if not isinstance(runs, list):
-        return
-    if entry.get("passed") is True:
-        kept: list[object] = []
-    else:
-        wanted = verdict or "accepted"
-        missed = [
-            place
-            for place, run in enumerate(runs)
-            if not isinstance(run, Mapping) or run.get("verdict") != wanted
-        ]
-        rest = [place for place in range(len(runs)) if place not in set(missed)]
-        kept = [runs[place] for place in sorted([*missed, *rest][:RUNS_KEPT])]
-    entry["runs"] = kept
-    ids = {run.get("id") for run in kept if isinstance(run, Mapping)}
-    staff = entry.get("staff")
-    if isinstance(staff, list):
-        entry["staff"] = [
-            item
-            for item in staff
-            if not isinstance(item, Mapping) or item.get("run") is None or item.get("run") in ids
-        ]
-
-
-def failing_words(run: str, got: str, wanted: str) -> str:
-    """The sentence for a run that got another verdict than expected."""
-    return f"The run {run} got {got}, not {wanted}."
+    reading: none once it passed, else the first `RUNS_KEPT` in the task's
+    order."""
+    entry["runs"] = [] if entry["passed"] is True else entry["runs"][:RUNS_KEPT]
 
 
 __all__ = [
     "CHECKS_ROOM",
     "MOST_FAILING",
     "RUNS_KEPT",
-    "VERDICT",
     "Given",
     "TaskCheck",
     "check_checks",
@@ -395,6 +360,5 @@ __all__ = [
     "check_paths",
     "check_room",
     "copy_of",
-    "failing_words",
     "keep_runs",
 ]

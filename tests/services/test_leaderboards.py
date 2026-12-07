@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 from fractions import Fraction
 from typing import Any
 
+import pytest
+
 from forge.domain.grading import GradingStatus
 from forge.domain.leaderboards import Counted, LeaderboardCell, LeaderboardView, LeaderboardViewRow
 from forge.domain.roles import Scope
@@ -25,8 +27,8 @@ from forge.testing import FakeClock
 from tests.services.conftest import SPRING, Acme, signed_in, upload, write_contest
 from tests.services.test_examples import BASE, _judged, _task, _workflows
 from tests.services.test_pipelines import (
-    ACCEPTED,
     AFTER_CLOSE,
+    ALL_RIGHT,
     BEFORE_CLOSE,
     LIVE,
     _checked,
@@ -80,7 +82,7 @@ async def _graded(setup: Setup) -> None:
     """Every row still running ended with every run accepted."""
     for row in await _rows(setup, "grading"):
         if row.status is not GradingStatus.DONE:
-            await _ended(setup, row, ACCEPTED)
+            await _ended(setup, row, ALL_RIGHT)
 
 
 async def _entrant(setup: Setup, acme: Acme, islands: Islands, user: int) -> Any:
@@ -191,6 +193,51 @@ async def test_a_column_shows_a_value_to_no_entrant_whose_show_lists_it_under_no
         ]
     staffs = await _standings(setup, staff)
     assert [cell.number for cell in staffs.rows[0].cells] == [1, 100, 1]
+
+
+@pytest.mark.parametrize(
+    ("word", "colour"),
+    # A word the task's outcome does not list is grey.
+    [("accepted", "green"), ("teapot", "grey")],
+)
+async def test_a_column_giving_an_outcomes_word_shows_it_with_its_colour(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock, word: str, colour: str
+) -> None:
+    first = "    first: {run: [{block: first, from: {runs: all}}, verdict]}\n"
+    task = (
+        TASKS["islands"][0]
+        .replace("  values:\n", "  values:\n" + first, 1)
+        .replace(
+            "values: [sample_score, sample_time]", "values: [sample_score, sample_time, first]"
+        )
+    )
+    verdict = (
+        "      verdict: {value: [{block: latest, from: {results: islands}}, first]}\n    sort:"
+    )
+    contest = OPEN.replace("    sort:", verdict, 1).replace(
+        "display: [sample, total, tries]", "display: [sample, tries, verdict]", 1
+    )
+    clock.set(at(13, 0))
+    islands = await _checked(setup, acme, task, contest=contest)
+    acme.fake.add_user(20, "entrant20")
+    await _submit(setup, acme, islands, user=20)
+    judged = {
+        **ALL_RIGHT,
+        "runs": [{**run, "outcomes": {"verdict": word}} for run in ALL_RIGHT["runs"]],
+    }
+    [row] = await _rows(setup, "grading")
+    await _ended(setup, row, judged)
+    clock.set(BEFORE_CLOSE)
+    staff = await _staff(setup, acme)
+
+    # Staff, who read every cell at once, see it as a visitor does.
+    for viewer in (None, staff):
+        cell = (await _standings(setup, viewer)).rows[0].cells[2]
+        assert (cell.number, cell.text, cell.outcome) == (
+            None,
+            None,
+            {"word": word, "colour": colour},
+        )
 
 
 async def test_a_withdrawn_tasks_columns_are_listed_to_no_entrant_and_read_nothing(
@@ -392,7 +439,7 @@ async def test_a_value_whose_row_still_runs_after_the_reveal_waits_for_every_vie
         acme.fake.add_user(user, f"entrant{user}")
         sessions.append(await _submit(setup, acme, islands, user=user))
     done, running = await _rows(setup, "grading")
-    await _ended(setup, done, ACCEPTED)
+    await _ended(setup, done, ALL_RIGHT)
     clock.set(AFTER_CLOSE)
 
     visitor = await _standings(setup, None)

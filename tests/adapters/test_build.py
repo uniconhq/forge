@@ -21,6 +21,7 @@ async def test_forgejo_grades_with_forgejo_actions() -> None:
         forgejo=ForgejoSettings(
             internal_url="http://forgejo:3000",
             admin_token="admin",
+            admin_password="password",
             oauth_client_id="client",
             oauth_client_secret="secret",
             platform_account="platform",

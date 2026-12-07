@@ -13,15 +13,15 @@ with what it read, every number an exact fraction.
   through `{run: [<group>, <column>]}`. `weights` gives a run a weight by
   the value of one input set for each run, 1 when it names none; `sum` adds each run's
   `of` times its weight, and `count` adds the weights.
-- A report is missing when its run wasn't accepted, or it has no number
-  for it, as when its step didn't run. In a fold it counts as the fold's
+- A report is missing when its run has no number for it, as when its step
+  didn't run. In a fold it counts as the fold's
   `missing` says when it says: `skip` leaves the run out, and a number
   counts as that number. Otherwise it counts as the column's worst bound:
   `at_least` when higher is better, `at_most` when lower is; a column with
-  no bound on its worse side makes the fold missing. `passed` and a key's
-  number are never missing.
+  no bound on its worse side makes the fold missing. A key's number is
+  never missing.
 - A fold left with no runs is missing, but `count`, which is 0.
-- **Waiting:** a run whose verdict is `system_error` waits for staff, and
+- **Waiting:** a run whose state is `system_error` waits for staff, and
   makes every fold over a group holding it waiting; a fact still to come,
   `compiled` before its compile has run, waits too. Waiting spreads
   through everything that reads it, ahead of missing, but an `if` branch
@@ -65,9 +65,9 @@ from forge.domain.blocks.check import form_of, same_value
 from forge.domain.blocks.numbers import Better, exact
 from forge.domain.blocks.tree_reads import leaves, reached
 
-ACCEPTED = "accepted"
 SYSTEM_ERROR = "system_error"
-"""The verdict of a run that waits for staff (9.3)."""
+"""The state of a run that waits for staff (9.3), as a step faulted or gave
+nothing for it."""
 MOST_BITS = 4096
 """The most bits a number's numerator or denominator holds."""
 
@@ -79,12 +79,13 @@ def past_most_bits(number: Fraction) -> bool:
 
 @dataclass(frozen=True, slots=True)
 class RunResult:
-    """One run as a fold reads it: its id, its verdict, its key's values and
-    its number reports, the reports of steps done once among them.
+    """One run as a fold reads it: its id, its state, none for a run its
+    steps graded, its key's values and its number and outcome reports, the
+    reports of steps done once among them.
     """
 
     id: str
-    verdict: str
+    state: str | None = None
     key: Mapping[str, object] = field(default_factory=dict)
     reports: Mapping[str, object] = field(default_factory=dict)
 
@@ -92,12 +93,14 @@ class RunResult:
 @dataclass(frozen=True, slots=True)
 class Column:
     """A report column as the plan gives it: which way is better, `higher`
-    or `lower`, and its bounds.
+    or `lower`, and its bounds; or, for an outcome, its words and their
+    colours, read as text.
     """
 
     better: Better | None = None
     at_least: Fraction | None = None
     at_most: Fraction | None = None
+    outcomes: Mapping[str, str] | None = None
 
     @property
     def worst(self) -> Fraction | None:
@@ -149,7 +152,7 @@ def evaluate(
     value's `exec` program reported, and `programs_waiting` the values
     whose program waits, each by the value's name; `facts_waiting` the
     facts still to come, which `facts` leaves out. A run's other columns
-    are `passed` and its key's.
+    are its key's.
     """
     walk = _Walk(runs, facts, columns, _reading_runs(values.values()))
     walk.entered = entered or {}
@@ -312,12 +315,13 @@ class _Walk:
         run = scope.run
         if run is None:
             raise ValueError(f"the column {column} is read outside a fold")
-        if column == "verdict":
-            return _Got(None, text=run.verdict)
-        if column == "passed":
-            return _Got(Fraction(1 if run.verdict == ACCEPTED else 0))
+        if column in self.columns and self.columns[column].outcomes is not None:
+            word = run.reports.get(column)
+            if isinstance(word, str):
+                return _Got(None, text=word)
+            return _Got(None, skip=scope.missing == SKIP)
         if column in self.columns:
-            number = exact(run.reports.get(column)) if run.verdict == ACCEPTED else None
+            number = exact(run.reports.get(column))
             if number is not None:
                 return _Got(_kept(number))
             if scope.missing == SKIP:
@@ -376,7 +380,7 @@ class _Walk:
         group = source.get("runs")
         runs = list(self.runs[group]) if isinstance(group, str) and group in self.runs else []
         read = _Got(None, runs=frozenset(run.id for run in runs))
-        if any(run.verdict == SYSTEM_ERROR for run in runs):
+        if any(run.state == SYSTEM_ERROR for run in runs):
             return _Got(None, waiting=True).reading(read)
         chosen: RunResult | None = None
         best: Fraction | None = None
@@ -419,7 +423,7 @@ class _Walk:
         assert isinstance(over, dict)
         runs = self.runs[over["runs"]]
         read = _Got(None, runs=frozenset(run.id for run in runs))
-        if any(run.verdict == SYSTEM_ERROR for run in runs):
+        if any(run.state == SYSTEM_ERROR for run in runs):
             return _Got(None, waiting=True).reading(read)
         missing = node.get("missing")
         taken: list[tuple[Fraction, Fraction]] = []
@@ -488,7 +492,7 @@ class _Walk:
         runs = self.runs[over["runs"]]
         read = _Got(None, runs=frozenset(run.id for run in runs))
         waiting = self.current in self.programs_waiting
-        if waiting or any(run.verdict == SYSTEM_ERROR for run in runs):
+        if waiting or any(run.state == SYSTEM_ERROR for run in runs):
             return _Got(None, waiting=True).reading(read)
         number = self.programs.get(self.current)
         if number is None:
@@ -713,7 +717,6 @@ def _value_leaves(tree: object) -> set[str]:
 
 
 __all__ = [
-    "ACCEPTED",
     "MOST_BITS",
     "SYSTEM_ERROR",
     "Column",

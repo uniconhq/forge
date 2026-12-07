@@ -19,9 +19,8 @@ that finished with a result.
 
 What a regrade changed is summed up by what it changed, not by a direction
 (SIMPLER-CORE.md 11.8, stage 5 section 6 item 4): each value of a
-submission whose number changed, old to new, and each run whose verdict
-changed, so a submission that now fails to compile is told
-(`run_changes`). Its values have no direction (#490): up and down are a
+submission whose number or text changed, old to new (`run_changes`). Its
+values have no direction (#490): up and down are a
 row's place on a leaderboard, which the leaderboard's sort says, and each leaderboard that
 reads the task gives its rows before and after (`LeaderboardDiff`, from phase
 5.5).
@@ -33,12 +32,12 @@ from dataclasses import dataclass
 from enum import StrEnum
 from fractions import Fraction
 
-from forge.domain.blocks.evaluate import RunResult
 from forge.domain.ids import PublicationId
 from forge.domain.leaderboards import Counted, Header, LeaderboardView
 from forge.domain.names import WorkspaceOwner
 from forge.domain.publication_record import Publication
 from forge.domain.run_results import Worked
+from forge.domain.run_showing import value_given
 
 
 class RegradeCause(StrEnum):
@@ -112,7 +111,8 @@ def counted(changes: Iterable[ChangeKind]) -> dict[ChangeKind, int]:
 class ValueChange:
     """One value of a task's submission that a regrade changed: its
     name, its number before and after, none where it had none or waits,
-    and whether it waits after, for a run or for staff."""
+    whether it waits after, for a run or for staff, and its text, or its
+    outcome's word and colour, on each side."""
 
     name: str
     before: Fraction | None
@@ -120,31 +120,16 @@ class ValueChange:
     waiting: bool = False
     text_before: str | None = None
     text_after: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class VerdictChange:
-    """One run whose verdict a regrade changed: its id and its verdict
-    before and after, none where the grading did not hold the run; or,
-    with no id, every one of the submission's `runs` runs, each of which
-    changed from the same verdict to the same other one."""
-
-    run: str | None
-    before: str | None
-    after: str | None
-    runs: int = 1
-
-
-VERDICTS_SHOWN = 20
-"""The most runs a submission's change lists one by one; the rest are
-counted."""
+    outcome_before: Mapping[str, str] | None = None
+    outcome_after: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class CellDiff:
     """One displayed cell of a row, its number before the regrade and
     after, none for missing, and the submissions it left out after as
-    still waiting, as the live leaderboard says."""
+    still waiting, as the live leaderboard says; its text, or its outcome's
+    word and colour, on each side."""
 
     column: str
     before: Fraction | None
@@ -152,10 +137,19 @@ class CellDiff:
     waiting: tuple[Counted, ...] = ()
     text_before: str | None = None
     text_after: str | None = None
+    outcome_before: Mapping[str, str] | None = None
+    outcome_after: Mapping[str, str] | None = None
 
     @property
     def changed(self) -> bool:
-        return self.before != self.after or self.text_before != self.text_after
+        """Whether its number, text or word changed; a colour alone is no
+        change."""
+        said = _said(self.text_before, self.outcome_before)
+        return self.before != self.after or said != _said(self.text_after, self.outcome_after)
+
+
+def _said(text: str | None, outcome: Mapping[str, str] | None) -> str | None:
+    return outcome["word"] if outcome is not None else text
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,13 +200,16 @@ def leaderboard_diff(
         cells = tuple(
             CellDiff(
                 cell.column,
-                old.number if then is not None and (old := then.cell(cell.column)) else None,
+                old.number if old is not None else None,
                 cell.number,
                 cell.waiting,
-                old.text if then is not None and (old := then.cell(cell.column)) else None,
+                old.text if old is not None else None,
                 cell.text,
+                old.outcome if old is not None else None,
+                cell.outcome,
             )
             for cell in row.cells
+            for old in (then.cell(cell.column) if then is not None else None,)
         )
         rows.append(
             RowDiff(
@@ -227,27 +224,19 @@ def leaderboard_diff(
     return LeaderboardDiff(after.key, after.title, after.headers, after.sort, tuple(rows))
 
 
-@dataclass(frozen=True, slots=True)
-class RunChanges:
-    """What a regrade changed of one submission: its values, its verdicts,
-    at most `VERDICTS_SHOWN` of them, and how many more runs changed."""
-
-    values: tuple[ValueChange, ...]
-    verdicts: tuple[VerdictChange, ...]
-    more_verdicts: int = 0
-
-    def __bool__(self) -> bool:
-        return bool(self.values or self.verdicts)
-
-
-def run_changes(before: Worked | None, after: Worked) -> RunChanges:
+def run_changes(
+    before: Worked | None,
+    after: Worked,
+    colours_before: Mapping[str, Mapping[str, str]],
+    colours_after: Mapping[str, Mapping[str, str]],
+) -> tuple[ValueChange, ...]:
     """What a regrade's grading `after` changed against `before`, the one
-    that counted when the regrade began, none when none did, each as
-    organisers read it: every value whose number moved, or that now waits
-    or no longer does, in the order the task lists them, and every run
-    whose verdict moved, by id, the first `VERDICTS_SHOWN` of them and the
-    rest counted; one line for them all when every run changed from the
-    same verdict to the same other one."""
+    that counted when the regrade began, none when none did, as organisers
+    read it: every value whose number, text or outcome's word moved, or
+    that now waits or no longer does, in the order the task lists them. A
+    value giving an outcome column's word is told as its outcome, in the
+    colours of the publication each side counted under (`colours_before`,
+    `colours_after`); a colour alone is no change."""
     then = before.outcomes if before is not None else {}
     values: list[ValueChange] = []
     for name in [*after.outcomes, *(each for each in then if each not in after.outcomes)]:
@@ -258,32 +247,18 @@ def run_changes(before: Worked | None, after: Worked) -> RunChanges:
         new_text = now.text if now is not None else None
         waits = now is not None and now.waiting
         if old != new or old_text != new_text or (was is not None and was.waiting) != waits:
-            values.append(ValueChange(name, old, new, waits, old_text, new_text))
-    read_before = before.grading.read if before is not None else {}
-    read_after = after.grading.read
-    verdicts: list[VerdictChange] = []
-    every = sorted(read_before.keys() | read_after.keys(), key=_run_order)
-    for run in every:
-        verdict = VerdictChange(run, _verdict(read_before, run), _verdict(read_after, run))
-        if verdict.before != verdict.after:
-            verdicts.append(verdict)
-    pairs = {(each.before, each.after) for each in verdicts}
-    if len(verdicts) > 1 and len(verdicts) == len(every) and len(pairs) == 1:
-        [(first, last)] = pairs
-        return RunChanges(tuple(values), (VerdictChange(None, first, last, len(verdicts)),))
-    return RunChanges(
-        tuple(values),
-        tuple(verdicts[:VERDICTS_SHOWN]),
-        max(0, len(verdicts) - VERDICTS_SHOWN),
-    )
-
-
-def _verdict(read: Mapping[str, RunResult], run: str) -> str | None:
-    found = read.get(run)
-    return found.verdict if found is not None else None
-
-
-def _run_order(run: str) -> tuple[int, str]:
-    """A run id by its number, r2 before r10."""
-    digits = run.lstrip("r")
-    return (int(digits), run) if digits.isdigit() else (0, run)
+            old_look = value_given(name, old_text, colours_before)
+            new_look = value_given(name, new_text, colours_after)
+            values.append(
+                ValueChange(
+                    name,
+                    old,
+                    new,
+                    waits,
+                    old_look.get("text"),
+                    new_look.get("text"),
+                    old_look.get("outcome"),
+                    new_look.get("outcome"),
+                )
+            )
+    return tuple(values)

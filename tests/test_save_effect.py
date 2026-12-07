@@ -343,12 +343,12 @@ def test_a_leaderboard_reading_the_task_through_another_leaderboards_column_is_n
 
 def test_a_run_input_shown_at_another_time_is_said_under_what_entrants_read_alone() -> None:
     later = ISLANDS.replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: sample_tests, fields: [verdict, passed, score, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}",
+        "{of: sample_tests, fields: [verdict, score, time_ms]}",
     ).replace(
-        "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n",
+        "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n",
         "      runs:\n"
-        "        - {of: all, fields: [verdict, passed, score, time_ms]}\n"
+        "        - {of: all, fields: [verdict, score, time_ms]}\n"
         "        - {of: sample_tests, fields: [input]}\n",
     )
     effect = _run_effect(later)

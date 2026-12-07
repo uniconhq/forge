@@ -5,10 +5,8 @@ from typing import Any
 from forge.domain.checks import CHECKS_ROOM, RUNS_KEPT, TaskCheck, check_room, copy_of
 from forge.domain.content import named_by
 from forge.domain.definitions import DEFAULT_MAX_SIZE, TaskDefinition
-from forge.domain.environment import EnvironmentLock
 from forge.domain.grading import WALL_CEILING, Machine, wall_of
-from forge.domain.primitives import PROGRAMS, PrimitiveDeclaration
-from forge.domain.run_plan.environment_plan import with_environment
+from forge.domain.primitives import PROGRAMS, exec_declaration
 from forge.domain.run_plan.models import (
     CheckStep,
     Confirmation,
@@ -23,7 +21,6 @@ from forge.domain.run_plan.models import (
 )
 from forge.domain.run_plan.plan_checks import order_problems
 from forge.domain.run_plan.planner import _Planner
-from forge.domain.run_plan.records import EXEC_USE
 from forge.domain.run_task import RunTask, key_json
 from forge.domain.run_workflow import RunWorkflowCheck
 from forge.domain.types import FILES
@@ -43,22 +40,16 @@ def plan_runs(
     task_files: Mapping[str, FileFact],
     workflow_files: Mapping[str, FileFact],
     machine: Machine,
-    images: Mapping[str, str],
     inner_workflows: tuple[PinnedWorkflow, ...] = (),
-    programs: Mapping[str, PrimitiveDeclaration] | None = None,
-    environment: EnvironmentLock | None = None,
 ) -> RunPlanCheck:
     """The plan of the task `definition`, as `check_run_task` checked it
     (`task`) against its workflow resolved at `commit` (`checked`).
     `task_files` and `workflow_files` hold the facts of every file
-    `files_named` names, each folder's files each by itself; `images` is
-    each workflow step's image as its `main.yml` pins it; `machine` is
-    the largest a step may take; `programs` the declarations of
-    `PROGRAM_USES`, by use, when a value has an `exec` program, which is
-    compiled at the save and run once per grading in its score run, after
-    the grading's runs (`_Planner.programs`), or
-    the workflow uses `EXEC_USE`, whose sources of the task's own are
-    compiled at the save too (`_Planner.builds`).
+    `files_named` names, each folder's files each by itself; `machine` is
+    the largest a step may take. A value's `exec` program is compiled at
+    the save and run once per grading in its score run, after the
+    grading's runs (`_Planner.programs`), and the task's own sources of an
+    exec step are compiled at the save too (`_Planner.builds`).
     The plan holds both splits of a grading (9.4): the one made before any
     release, and when a release moves anything, the one made while the
     task's results are released (`RunPlan.released`), each fitted to the
@@ -71,10 +62,7 @@ def plan_runs(
         checked,
         task,
         task_files,
-        workflow_files,
         machine,
-        images,
-        {index: pin.files for index, pin in enumerate(inner_workflows, start=1)},
     )
     for step in workflow.steps:
         planner.bind(step.id, step.with_)
@@ -82,13 +70,11 @@ def plan_runs(
         *order_problems(planner.classes, planner.reads),
         *planner.shown_outputs(),
         *planner.once_problems(),
+        *planner.reserved(),
     ]
-    if any(step.use == EXEC_USE for step in checked.steps.values()):
-        assert programs is not None, "a save reads the program primitives the workflow uses"
-        problems += planner.builds(programs[EXEC_USE])
+    problems += planner.builds(exec_declaration())
     if task.programs:
-        assert programs is not None, "a save reads the program primitives when a value has one"
-        problems += planner.programs(programs[EXEC_USE])
+        problems += planner.programs(exec_declaration())
     if problems:
         return RunPlanCheck(problems, None)
     pipelines = planner.pipelines()
@@ -115,7 +101,11 @@ def plan_runs(
         pipelines = {"save": save, **{k: v for k, v in pipelines.items() if k != "save"}}
     plan = RunPlan(
         workflow=PinnedWorkflow(
-            ref=ref, id=workflow_id, commit=commit, files=dict(sorted(workflow_files.items()))
+            ref=ref,
+            id=workflow_id,
+            commit=commit,
+            files=dict(sorted(workflow_files.items())),
+            environment=workflow.environment,
         ),
         inner_workflows=inner_workflows,
         task_files=dict(sorted(task_files.items())),
@@ -133,8 +123,6 @@ def plan_runs(
         ),
         released=released,
     )
-    if environment is not None:
-        plan = with_environment(plan, environment, task.entrant)
     return RunPlanCheck([], plan)
 
 
@@ -178,11 +166,7 @@ def _check_copies(
         for step in order:
             copied[rename[step]] = _copied(steps[step], step, check, rename, task)
         for each in whole:
-            save.append(
-                each.model_copy(
-                    update={"name": copy_of(check.index, each.name), "step": rename[each.step]}
-                )
-            )
+            save.append(each.model_copy(update={"step": rename[each.step]}))
     if problems:
         return {}, (), problems
     total = wall_of([held.limits.time_ms for held in save])
@@ -286,6 +270,8 @@ def _for_check(value: Any, check: TaskCheck, rename: Mapping[str, str], task: Ru
                 name: _for_check(each, check, rename, task) for name, each in value["files"].items()
             }
         }
+    if "items" in value:
+        return {"items": [_for_check(each, check, rename, task) for each in value["items"]]}
     if PROGRAMS in value:
         return {
             PROGRAMS: {

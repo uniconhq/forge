@@ -81,7 +81,6 @@ def check_run_task(
     *,
     previous: RunsFile | None,
     submitted: bool,
-    secrets: Collection[str],
     machine: Machine,
 ) -> RunTaskCheck:
     """Check the task `definition` against its workflow, as
@@ -89,9 +88,9 @@ def check_run_task(
     files and `manifests` the content of each task file a manifest input is
     filled with (`manifest_files`) that is there. `previous` is the latest
     publication's runs file, `submitted` whether anyone has submitted to
-    the task, and `secrets` the org's.
+    the task.
     """
-    binder = _Binder(definition, workflow, checked, paths, secrets, machine)
+    binder = _Binder(definition, workflow, checked, paths, machine)
     binder.bind()
     runs = binder.make_runs()
     groups = binder.groups(runs)
@@ -112,6 +111,7 @@ def check_run_task(
         paths,
         definition.scoring.values,
         values.kinds,
+        values.words,
     )
     binder.problems += refused
     if binder.problems:
@@ -128,6 +128,7 @@ def check_run_task(
         binder.manifest_outputs(manifests),
         programs,
         checks,
+        binder.shared_box(),
     )
     early = task.early()
     task = RunTask(
@@ -142,5 +143,6 @@ def check_run_task(
         task.manifest_outputs,
         task.programs,
         task.checks,
+        task.shared_box,
     )
     return RunTaskCheck([], task)

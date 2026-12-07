@@ -1,8 +1,7 @@
 """The organiser's and the contestant's whole path against the real Forgejo,
 over a `Setup` built on `ForgejoForge`, the fake CI and the test Postgres.
-A person asks for an org and the poller makes it, its service account
-included; as the org's admin they ask for a
-contest and a task and the poller makes those; they save the starter
+A person asks for an org and the poller makes it; as the org's admin they
+ask for a contest and a task and the poller makes those; they save the starter
 request with one change and the statement written, and it is published
 once its toolchains are prepared, forge's workflow files built again with
 them; a bad save is a draft with its errors and no new tag. Once that
@@ -32,7 +31,7 @@ from forge.domain.names import EntrantOwner
 from forge.domain.registration import Status
 from forge.domain.roles import Role, Scope
 from forge.domain.sessions import Session
-from forge.domain.yaml_models import load_mapping, path_text
+from forge.domain.yaml_models import path_text
 from forge.runtime.setup import Setup
 from forge.services import (
     access,
@@ -47,7 +46,7 @@ from forge.services import (
     tasks,
 )
 from forge.services.task_save import Draft, Preparing, preparing
-from forge.testing import head_request, request_text, save_task
+from forge.testing import CLASSIC, classic_task, request_text, save_task
 from tests.live.conftest import (
     LIVE,
     credential_of,
@@ -67,7 +66,6 @@ def org(admin: httpx.Client, stamp: str) -> Iterator[str]:
     name = f"live-path-{stamp}"
     yield name
     delete_org(admin, name)
-    delete_user(admin, f"unicon-ci-{name}")
 
 
 @pytest.fixture
@@ -150,9 +148,13 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
         tasks.ListedTask(task, "sum", may_manage=True),
     )
 
+    # A new task holds its title alone; its organiser picks the workflow,
+    # here a copy of the classic one in the org.
+    workflow = await live_setup.forge.workflows.create_workflow(PLATFORM, org, "classic", CLASSIC)
+    await live_setup.forge.workflows.create_workflow_version(PLATFORM, workflow, "v6")
     head = await live_setup.forge.content.list_files(PLATFORM, task)
-    request = load_mapping("task.yaml", await head_request(live_setup, task))
-    request["inputs"]["time_limit"] = 3
+    request, given = classic_task("Sum of Two")
+    request["workflow"] = f"{org}/classic@v6"
     # A contest opens only with every task's statement written (C5).
     saved = await save_task(
         live_setup,
@@ -161,6 +163,8 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
         {
             "task.yaml": Edit(request_text(request), head.tokens["task.yaml"]),
             "statement.md": Edit(b"Add two numbers.\n", head.tokens["statement.md"]),
+            "1.in": Edit(given["1.in"]),
+            "1.ans": Edit(given["1.ans"]),
         },
     )
 
@@ -176,21 +180,21 @@ async def test_an_organiser_makes_an_org_a_contest_and_a_task_and_a_save_publish
     tags = {tag["name"]: tag for tag in admin.get(f"{repo}/tags").json()}
     assert set(tags) == {"published/1"}
     # The save commits the organiser's files and forge's built from them,
-    # the preparation forge's built again with the lock, each as the
-    # organiser, and the publication tags the latter.
+    # the preparation the lock and the save's file built again with it, each
+    # as the organiser, and the publication tags the latter.
     built = [".forgejo/workflows/grade.yml", ".forgejo/workflows/save.yml"]
     prepared_at = admin.get(f"{repo}/git/commits/{tags['published/1']['commit']['sha']}").json()
     (parent,) = prepared_at["parents"]
     commits = [prepared_at, admin.get(f"{repo}/git/commits/{parent['sha']}").json()]
     assert [commit["author"]["login"] for commit in commits] == [person["login"]] * 2
     assert [sorted(entry["filename"] for entry in commit["files"]) for commit in commits] == [
-        built,
-        [*built, "statement.md"],
+        [".forgejo/workflows/save.yml", "lock.json"],
+        [*built, "1.ans", "1.in", "statement.md", "task.yaml"],
     ]
     assert commits[-1]["sha"] == saved.version
 
     head = await live_setup.forge.content.list_files(PLATFORM, task)
-    request["workflow"] = "unicon/classic@v9"
+    request["workflow"] = f"{org}/classic@v9"
     broken = await save_task(
         live_setup,
         organiser,

@@ -83,10 +83,10 @@ def test_a_staff_cancel_voids_only_a_submission_that_never_had_a_result() -> Non
 
 
 def test_a_newer_result_replaces_an_earlier_one_even_a_better_one() -> None:
-    accepted = {"stopped": None, "tests": [{"test": "main/1", "outcome": "accepted"}]}
-    wrong = {"stopped": None, "tests": [{"test": "main/1", "outcome": "wrong_answer"}]}
+    right = {"schema_version": 6, "runs": [{"id": "r1", "reports": {"score": 1}}]}
+    wrong = {"schema_version": 6, "runs": [{"id": "r1", "reports": {"score": 0}}]}
     newer = _attempt(3, "done", wrong)
-    rows = [_attempt(1, "done", accepted), _attempt(2, "system_error"), newer]
+    rows = [_attempt(1, "done", right), _attempt(2, "system_error"), newer]
 
     read = usable(rows)
 

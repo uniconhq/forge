@@ -13,6 +13,7 @@ by side, narrowed to one change; what it changed, run by run, is
 
 import uuid
 from datetime import timedelta
+from fractions import Fraction
 from typing import Any
 
 import pytest
@@ -23,7 +24,7 @@ from forge.domain.content import Edit
 from forge.domain.errors import Forbidden, NotFound
 from forge.domain.identity import PLATFORM, User
 from forge.domain.ids import TaskId
-from forge.domain.regrades import ChangeKind, RegradeCause
+from forge.domain.regrades import ChangeKind, RegradeCause, ValueChange
 from forge.domain.roles import Role, RoleGrant, Scope
 from forge.domain.run_task.show_rules import canonical, run_id_of
 from forge.domain.submissions import SubmittedInput
@@ -41,24 +42,22 @@ SUM_RUN = run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
 """The id of sum's one run."""
 
 
-def _result(verdict: str) -> dict[str, Any]:
+def _result(score: int) -> dict[str, Any]:
     return {
         "schema_version": 6,
         "runs": [
             {
                 "id": SUM_RUN,
                 "key": {"input": "1.in", "answer": "1.ans"},
-                "verdict": verdict,
-                "passed": 1 if verdict == "accepted" else 0,
-                "reports": {},
+                "reports": {"score": score},
                 "texts": {},
             }
         ],
     }
 
 
-ACCEPTED: dict[str, Any] = {"status": "done", "result": _result("accepted")}
-WRONG: dict[str, Any] = {"status": "done", "result": _result("wrong_answer")}
+RIGHT: dict[str, Any] = {"status": "done", "result": _result(1)}
+WRONG: dict[str, Any] = {"status": "done", "result": _result(0)}
 FAILED: dict[str, Any] = {"status": "system_error", "error": "The checker crashed."}
 
 
@@ -101,10 +100,10 @@ async def _stands(setup: Setup, number: int, **values: Any) -> None:
 
 
 async def _five(setup: Setup, acme: Acme, entered: Entered, clock: FakeClock) -> None:
-    """Five submissions: four graded, accepted, wrong, accepted, accepted,
-    and the fifth delayed.
+    """Five submissions: four graded, right, wrong, right, right, and the
+    fifth delayed.
     """
-    for number, stands in enumerate((ACCEPTED, WRONG, ACCEPTED, ACCEPTED, FAILED), start=1):
+    for number, stands in enumerate((RIGHT, WRONG, RIGHT, RIGHT, FAILED), start=1):
         await _submit(setup, acme, entered, clock, number)
         await _stands(setup, number, **stands)
 
@@ -145,8 +144,8 @@ async def test_a_rejudge_is_one_regrade_and_says_what_it_changed(
     )
     assert {row.regrade_id for row in await _rows(setup) if row.attempt == 2} == {kept.id}
     assert {row.regrade_id for row in await _rows(setup) if row.attempt == 1} == {None}
-    # Four graded again, whatever their verdicts now, and one still running.
-    for number, stands in ((1, WRONG), (2, ACCEPTED), (3, WRONG), (4, ACCEPTED)):
+    # Four graded again, whatever their scores now, and one still running.
+    for number, stands in ((1, WRONG), (2, RIGHT), (3, WRONG), (4, RIGHT)):
         await _stands(setup, number, **stands)
 
     (summary,) = await regrades.latest(setup, observer, SPRING)
@@ -179,7 +178,7 @@ async def test_a_rejudge_is_one_regrade_and_says_what_it_changed(
     assert all(entry.grading.regrade == kept.id for entry in every)
 
     # The delayed one graded, it is newly graded: there was nothing to compare.
-    await _stands(setup, 5, **ACCEPTED)
+    await _stands(setup, 5, **RIGHT)
     (summary,) = await regrades.latest(setup, observer, SPRING)
     assert (summary.graded, summary.running, summary.counts[ChangeKind.NEW]) == (5, False, 1)
 
@@ -188,7 +187,7 @@ async def test_a_retry_of_a_regrades_attempt_belongs_to_it(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     rejudged = await gradings.rejudge(setup, manager, entered.task)
     await _stands(setup, 1, **FAILED)
@@ -210,7 +209,7 @@ async def test_a_retry_of_a_regrades_attempt_belongs_to_it(
     assert again.regrade == rejudged.regrade
     await _submit(setup, acme, entered, clock, 2)
     (second,) = [row for row in await _rows(setup) if row.submission_number == 2]
-    await _stands(setup, 2, **ACCEPTED)
+    await _stands(setup, 2, **RIGHT)
     assert (await gradings.retry(setup, manager, second.id)).regrade is None
 
 
@@ -218,10 +217,10 @@ async def test_a_saves_regrade_is_one_too_and_replaces_the_one_before(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     await gradings.rejudge(setup, manager, entered.task)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
 
     head = await acme.fake.content.list_files(PLATFORM, entered.task)
     request = await _request(setup, entered.task)
@@ -268,17 +267,17 @@ async def _save(setup: Setup, acme: Acme, task: TaskId, files: dict[str, bytes])
     return saved
 
 
-async def test_each_side_of_a_saves_regrade_is_an_attempt_and_its_verdicts_are_compared(
+async def test_each_side_of_a_saves_regrade_is_an_attempt_and_its_values_are_compared(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     # A save that breaks the test's answer regrades bob's result: graded
-    # again either way, its verdict told as changed once it is not accepted.
+    # again either way, its score told as changed once the run is wrong.
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     await _save(setup, acme, entered.task, {"1.ans": b"4\n"})
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
 
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     (summary,) = await regrades.latest(setup, manager, SPRING)
     (entry,) = await regrades.gradings_of(setup, manager, SPRING, summary.id)
 
@@ -289,23 +288,21 @@ async def test_each_side_of_a_saves_regrade_is_an_attempt_and_its_verdicts_are_c
     assert (await regrades.run_summary(setup, manager, entered.task, summary.id)).changed == ()
     await _stands(setup, 1, **WRONG)
     (changed,) = (await regrades.run_summary(setup, manager, entered.task, summary.id)).changed
-    assert [(each.run, each.before, each.after) for each in changed.verdicts] == [
-        (SUM_RUN, "accepted", "wrong_answer")
-    ]
+    assert changed.values == (ValueChange("score", Fraction(1), Fraction(0)),)
 
 
 async def test_a_finished_regrade_reads_the_same_after_a_later_save(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
-    # The rejudge changed no verdict; a save that changes only how the task
+    # The rejudge changed no value; a save that changes only how the task
     # scores afterwards regrades nothing, and the rejudge's summary still
     # reads what the rejudge did.
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     rejudged = await gradings.rejudge(setup, manager, entered.task)
     assert rejudged.regrade is not None
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     request = await _request(setup, entered.task)
     request["scoring"]["values"]["total"] = {"block": "count", "over": {"runs": "all"}}
 
@@ -325,7 +322,7 @@ async def test_a_manager_dismisses_a_regrade_for_everyone(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     observer = _held(acme, SUM, Role.OBSERVER)
     rejudged = await gradings.rejudge(setup, manager, entered.task)
@@ -342,7 +339,7 @@ async def test_a_manager_dismisses_a_regrade_for_everyone(
     # Its gradings still read by the regrade.
     assert len(await regrades.gradings_of(setup, observer, SPRING, rejudged.regrade)) == 1
     # A newer regrade shows again.
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     again = await gradings.rejudge(setup, manager, entered.task)
     (summary,) = await regrades.latest(setup, observer, SPRING)
     assert summary.id == again.regrade
@@ -363,7 +360,7 @@ async def test_a_regrade_of_a_task_not_observed_reads_as_none(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     rejudged = await gradings.rejudge(setup, manager, entered.task)
     assert rejudged.regrade is not None

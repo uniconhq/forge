@@ -1,7 +1,7 @@
 from collections.abc import Collection, Iterable, Mapping
 from typing import Any
 
-from forge.domain.primitives import PrimitiveDeclaration
+from forge.domain.primitives import Port, PrimitiveDeclaration
 from forge.domain.run_plan.records import _READS, ONCE, PAGE_KB, StepClass
 from forge.domain.workflow_definition import BadReference, Reference, RunStep, whole_reference
 from forge.domain.yaml_models import is_number
@@ -14,6 +14,13 @@ def _declared(declaration: PrimitiveDeclaration) -> dict[str, str]:
         f"{name}?" if port.optional else name: port.type.value
         for name, port in declaration.outputs.items()
     }
+
+
+def _outcome_words(outputs: Mapping[str, Port]) -> dict[str, tuple[str, ...]] | None:
+    """The words of each outcome output, as a plan's step lists them."""
+    return {
+        name: tuple(port.outcomes) for name, port in outputs.items() if port.outcomes is not None
+    } or None
 
 
 def _references_in(values: Iterable[object]) -> list[Reference]:
@@ -66,14 +73,16 @@ def once_steps(steps: Iterable[RunStep], repeated: Collection[str]) -> set[str]:
 
 
 def _leaves(values: Iterable[object]) -> Iterable[dict[str, Any]]:
-    """Every plain value among `values`: inside named files and programs
-    too.
+    """Every plain value among `values`: inside named files, a list of
+    items and programs too.
     """
     for value in values:
         if not isinstance(value, dict):
             continue
         if "files" in value:
             yield from _leaves(value["files"].values())
+        elif "items" in value:
+            yield from _leaves(value["items"])
         elif "programs" in value:
             for inputs in value["programs"].values():
                 yield from _leaves(inputs.values())

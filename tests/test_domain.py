@@ -61,7 +61,7 @@ def test_contest_and_task_names_stop_at_twenty_four() -> None:
 
 
 def test_a_username_follows_the_forges_rule() -> None:
-    for good in ("bob", "Ada.Lovelace", "unicon-ci-acme", "a_b-c.d", "7", "a" * USERNAME_MAX):
+    for good in ("bob", "Ada.Lovelace", "ci-acme", "a_b-c.d", "7", "a" * USERNAME_MAX):
         assert is_username(good), good
     for bad in (
         "",

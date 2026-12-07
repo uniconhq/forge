@@ -558,14 +558,12 @@ RESULT = {
         {
             "id": SUM_RUN,
             "key": {"input": "1.in", "answer": "1.ans"},
-            "verdict": "accepted",
-            "passed": 1,
-            "reports": {},
+            "reports": {"score": 1},
             "texts": {},
         }
     ],
 }
-"""The result of sum's one run, accepted."""
+"""The result of sum's one run, right."""
 
 
 async def test_a_delayed_submission_uses_up_none_while_it_waits_and_is_graded_only_with_room(

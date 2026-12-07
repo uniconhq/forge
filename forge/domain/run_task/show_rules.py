@@ -4,20 +4,16 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 
 from forge.domain import exact_json
-from forge.domain.blocks.catalogue import ALL, FIRST_NOT_PASSED, SHOWN_FACTS
+from forge.domain.blocks.catalogue import ALL, SHOWN_FACTS
 from forge.domain.blocks.check import ValuesCheck, same_value
 from forge.domain.definitions import AFTER_RELEASE, ALWAYS, Scoring, Shown, ShowTimes
 from forge.domain.port_values import scalar_to_text
 from forge.domain.run_task.records import OPENNESS, RELEASED_OPENNESS, SHOWN_WORDS
 from forge.domain.run_task.task_helpers import key_json
-from forge.domain.workflow_definition import RUN_NAMES, TEXT_OUTPUTS
 from forge.domain.yaml_models import Path, Problem, is_number, joined
 
 KINDS = ("values", "inputs", "outputs")
 """The lists of a moment of `show` that name things by name alone."""
-RUN_FIELDS = (*RUN_NAMES, *TEXT_OUTPUTS)
-"""What every run gives, beside its own inputs and outputs: its verdict,
-`passed`, and the `label` and `message` shown with its verdict."""
 _LISTED = "{name} is already listed above. Remove this one."
 _ALWAYS_SHOWN = (
     "{name} is already shown always, which shows it after the deadline and once results "
@@ -98,12 +94,11 @@ def picks(
 
 def results(of: str, fields: Iterable[str], columns: Collection[str]) -> bool:
     """Whether a run entry picking runs `of` and showing `fields` shows
-    anything of its runs' results: always for `first_not_passed`, whose
-    pick tells which run failed first, and otherwise a field that is not one
-    of the run's own inputs, `columns` the inputs set for each run, which are
-    known before any grading.
+    anything of its runs' results: a field that is not one of the run's own
+    inputs, `columns` the inputs set for each run, which are known before
+    any grading.
     """
-    return of == FIRST_NOT_PASSED or any(name not in columns for name in fields)
+    return any(name not in columns for name in fields)
 
 
 def covers(moments: Collection[str], moment: str) -> bool:
@@ -138,8 +133,8 @@ def value_moment(show: ShowTimes, name: str) -> str | None:
 @dataclass(frozen=True, slots=True)
 class ShowNames:
     """What a task's `show` may name, as its save knows the task: its values
-    and its groups; the settings it gives once for every run, and of them
-    the secrets; the entrant's inputs; the inputs set for each run
+    and its groups; the settings it gives once for every run; the
+    entrant's inputs; the inputs set for each run
     (`columns`); and each output of the workflow, with
     whether it is a number or text (true), a file (false), or not known yet,
     as an output of a manifest the task gives (none).
@@ -148,7 +143,6 @@ class ShowNames:
     values: Collection[str]
     groups: Collection[str]
     settings: Collection[str]
-    secrets: Collection[str]
     entrant: Collection[str]
     columns: Collection[str]
     outputs: Mapping[str, bool | None]
@@ -192,12 +186,11 @@ def show_problems(show: ShowTimes, names: ShowNames) -> list[tuple[Path, str]]:
                 )
                 continue
             picked.add(entry.of)
-            if entry.of not in (ALL, FIRST_NOT_PASSED, *names.groups):
+            if entry.of not in (ALL, *names.groups):
                 found.append(
                     (
                         (*at, "of"),
-                        f"The task has no group {entry.of}. Pick runs by a group, {ALL} or "
-                        f"{FIRST_NOT_PASSED}.",
+                        f"The task has no group {entry.of}. Pick runs by a group or {ALL}.",
                     )
                 )
                 continue
@@ -222,8 +215,6 @@ def _name_problem(kind: str, name: str, names: ShowNames) -> str | None:
             return f"The task has no value {name}, and no values to show."
         return f"The task has no value {name}. Show one of {joined(sorted(names.values))}."
     if kind == "inputs":
-        if name in names.secrets:
-            return "A secret is never shown. Remove it."
         if name in names.settings:
             return None
         if name in names.entrant:
@@ -249,7 +240,7 @@ def _name_problem(kind: str, name: str, names: ShowNames) -> str | None:
 
 
 def _field_problem(name: str, names: ShowNames) -> str | None:
-    if name in RUN_FIELDS or name in names.columns:
+    if name in names.columns:
         return None
     if name in names.entrant:
         return f"{name} is the entrant's own input, which they already have. Remove it."
@@ -262,8 +253,8 @@ def _field_problem(name: str, names: ShowNames) -> str | None:
     inputs = sorted(names.columns)
     return (
         f"A run has no field {name}. Give "
-        + (f"one of the inputs set for each run, {joined(inputs)}, " if inputs else "")
-        + f"{joined([*RUN_FIELDS])}, or an output of the workflow."
+        + (f"one of the inputs set for each run, {joined(inputs)}, or " if inputs else "")
+        + "an output of the workflow."
     )
 
 
@@ -351,8 +342,8 @@ def read_later(
 
 def _compiled_later(moment: str, scoring: Scoring, columns: Collection[str]) -> str | None:
     """Why `compiled`, listed under the later `moment`, cannot be: a run
-    entry shown `always` shows the runs' results, whose verdicts tell it
-    then. The two later moments are not ordered against each other.
+    entry shown `always` shows the runs' results, which tell it then. The
+    two later moments are not ordered against each other.
     """
     if moment == ALWAYS:
         return None
@@ -360,7 +351,7 @@ def _compiled_later(moment: str, scoring: Scoring, columns: Collection[str]) -> 
         if results(entry.of, entry.fields, columns):
             return (
                 f"{entry.of}, shown {SHOWN_WORDS[ALWAYS]}, shows {SHOWN_FACTS[0]} with its "
-                f"runs, since their verdicts tell it. Remove {SHOWN_FACTS[0]} here, or show "
+                f"runs, since their results tell it. Remove {SHOWN_FACTS[0]} here, or show "
                 f"{entry.of} later."
             )
     return None
@@ -395,8 +386,8 @@ def draft_problems(
 
 def members(of: str, scoring: Scoring, keys: Mapping[str, Mapping[str, object]]) -> list[str]:
     """The ids of the runs a run entry picks `of`, of the runs `keys` holds
-    by id with their keys, in its order: every run for `all`, a group's
-    runs, and none for `first_not_passed`, which picks one per submission.
+    by id with their keys, in its order: every run for `all`, and a group's
+    runs.
     """
     if of == ALL:
         return list(keys)
@@ -409,8 +400,7 @@ def members(of: str, scoring: Scoring, keys: Mapping[str, Mapping[str, object]])
 Key = tuple[str, ...]
 """What a `show` shows, resolved: a value, a setting or an output by its
 kind and name, `("values", "total")`, and a run's field by the run's id
-and the field, `("runs", "r3", "score")`, `first_not_passed` standing in
-for the id of whichever run it picks."""
+and the field, `("runs", "r3", "score")`."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,12 +422,7 @@ def shown_under(scoring: Scoring, keys: Mapping[str, Mapping[str, object]]) -> S
             for name in getattr(shown, kind):
                 found.setdefault((kind, name), set()).add(moment)
         for entry in shown.runs:
-            runs = (
-                [FIRST_NOT_PASSED]
-                if entry.of == FIRST_NOT_PASSED
-                else members(entry.of, scoring, keys)
-            )
-            for run in runs:
+            for run in members(entry.of, scoring, keys):
                 for name in entry.fields:
                     found.setdefault(("runs", run, name), set()).add(moment)
     return ShownUnder({key: frozenset(each) for key, each in found.items()})
@@ -478,18 +463,14 @@ def hidden_again(
     now = shown_under(scoring, keys)
     hidden: dict[tuple[str, str, str, str | None], int] = {}
     for key, moments in before.shown.items():
-        if key[0] == "runs" and key[1] != FIRST_NOT_PASSED and key[1] not in keys:
+        if key[0] == "runs" and key[1] not in keys:
             continue
         then = _soonest(moments, rank)
-        was = _now_soonest(key, now, keys, rank)
+        moments_now = now.shown.get(key)
+        was = _soonest(moments_now, rank) if moments_now else None
         if was is not None and rank[was] >= rank[then]:
             continue
-        if key[0] != "runs":
-            told = (key[0], key[1], then, was)
-        elif key[1] == FIRST_NOT_PASSED:
-            told = (FIRST_NOT_PASSED, f"{key[2]} of {FIRST_NOT_PASSED}", then, was)
-        else:
-            told = ("runs", key[2], then, was)
+        told = (key[0], key[1] if key[0] != "runs" else key[2], then, was)
         hidden[told] = hidden.get(told, 0) + 1
     problems: list[Problem] = []
     for (kind, name, then, was), count in hidden.items():
@@ -507,23 +488,6 @@ def hidden_again(
 
 def _soonest(moments: Collection[str], rank: Mapping[str, int]) -> str:
     return max(moments, key=lambda moment: rank[moment])
-
-
-def _now_soonest(
-    key: Key, now: ShownUnder, keys: Mapping[str, Mapping[str, object]], rank: Mapping[str, int]
-) -> str | None:
-    """The soonest moment `now` shows `key` at, by `rank`, none when it does
-    not: the first run not passed's field is shown too where every run's is.
-    """
-    moments = now.shown.get(key)
-    if moments:
-        return _soonest(moments, rank)
-    if key[0] != "runs" or key[1] != FIRST_NOT_PASSED or not keys:
-        return None
-    each = [now.shown.get(("runs", run, key[2])) for run in keys]
-    if not all(each):
-        return None
-    return min((_soonest(moments, rank) for moments in each if moments), key=lambda m: rank[m])
 
 
 def unreleased(shown: ShownUnder) -> ShownUnder:

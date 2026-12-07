@@ -70,17 +70,17 @@ from tests.test_run_task import ISLANDS_AFTER
 AFTER_ST1 = """\
     after_deadline:
       values: [st1]
-      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]
+      runs: [{of: all, fields: [verdict, score, time_ms]}]
 """
 RELEASING = TASKS["islands"][0].replace(
     ISLANDS_AFTER,
     AFTER_ST1 + "    after_release:\n      values: [st2]\n"
-    "      runs: [{of: st2_tests, fields: [input, verdict, passed, score]}]\n",
+    "      runs: [{of: st2_tests, fields: [input, verdict, score]}]\n",
 )
 """islands showing st2, and its runs with their inputs, on a release."""
 DROPPED = RELEASING.replace(
-    "{of: st2_tests, fields: [input, verdict, passed, score]}",
-    "{of: st2_tests, fields: [verdict, passed, score]}",
+    "{of: st2_tests, fields: [input, verdict, score]}",
+    "{of: st2_tests, fields: [verdict, score]}",
 )
 """RELEASING with its released runs' inputs no longer shown."""
 CONTEST = Scope("acme", "spring")
@@ -109,8 +109,8 @@ async def test_what_after_release_lists_is_shown_only_while_the_results_are_rele
     clock.set(BEFORE_CLOSE)
     islands, session = await _graded_submission(setup, acme, RELEASING)
     hidden = {"sample_score": 1, "sample_time": 12}
-    samples = [("sample_tests", 1, "accepted"), ("sample_tests", 2, "accepted")]
-    shown = [*samples, ("st2_tests", 1, "accepted"), ("st2_tests", 2, "accepted")]
+    samples = [("sample_tests", 1, 1), ("sample_tests", 2, 1)]
+    shown = [*samples, ("st2_tests", 1, 1), ("st2_tests", 2, 1)]
     inputs = [{"file": "tests/3.in"}, {"file": "tests/4.in"}]
 
     async def seen() -> tuple[dict[str, Any], list[Any], list[Any]]:
@@ -168,9 +168,9 @@ async def test_each_action_asks_first_and_changes_nothing_unconfirmed(
     assert asked.value.extra == {"action": "release"}
     assert asked.value.detail == (
         "Every entrant of islands will be shown, from now on, what its scoring's show lists "
-        "under after_release: st2, input of st2_tests, verdict of st2_tests, passed of "
-        "st2_tests, score of st2_tests. You can "
-        "hide the results again later, though entrants may have seen them by then."
+        "under after_release: st2, input of st2_tests, verdict of st2_tests, score of "
+        "st2_tests. You can hide the results again later, though entrants may have seen them "
+        "by then."
     )
     assert (await tasks.state(setup, acme.ada, islands.task)).results == ResultsState(False, ())
 
@@ -220,6 +220,7 @@ async def test_a_grading_keeps_the_split_it_was_made_with(
 
     await _submit(setup, acme, islands, user=8)
     await _release(setup, acme, islands.task)
+    acme.fake.add_user(9, "carol")
     await _submit(setup, acme, islands, user=9)
     by = {row.submitted_by: row for row in await _rows(setup, "grading")}
     before, during = by[8], by[9]
@@ -376,7 +377,6 @@ async def test_a_group_reading_fewer_shown_runs_warns_then_saves(
         "input",
         "answer",
         "verdict",
-        "passed",
         "score",
         "time_ms",
     ]
@@ -409,12 +409,12 @@ async def test_later_close_warns_about_results_even_after_a_take_back(
 
 
 OPEN = RELEASING.replace(
-    "      runs: [{of: st2_tests, fields: [input, verdict, passed, score]}]\n", ""
+    "      runs: [{of: st2_tests, fields: [input, verdict, score]}]\n", ""
 ).replace(
-    "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n",
+    "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n",
     "      runs:\n"
-    "        - {of: all, fields: [verdict, passed, score, time_ms]}\n"
-    "        - {of: st2_tests, fields: [input, verdict, passed, score]}\n",
+    "        - {of: all, fields: [verdict, score, time_ms]}\n"
+    "        - {of: st2_tests, fields: [input, verdict, score]}\n",
 )
 """RELEASING with st2_tests' runs and their inputs shown after the deadline
 instead."""
@@ -430,7 +430,7 @@ async def test_released_files_moving_between_release_and_reveal_warn_only_when_h
     await _checked_again(setup, acme)
     # Each field of st2_tests' two runs moved, its input among them.
     before = await _warn_save(setup, acme, islands.task, OPEN)
-    assert len(before) == 4
+    assert len(before) == 3
     assert all("of 2 runs once results are released" in line for line in before)
     assert any("input of 2 runs" in line for line in before)
     clock.set(AFTER_CLOSE)
@@ -482,7 +482,7 @@ async def test_a_save_that_moves_only_what_a_release_shows_regrades_nobody(
 ) -> None:
     clock.set(BEFORE_CLOSE)
     files_only = RELEASING.replace("      values: [st2]\n", "").replace(
-        "{of: st2_tests, fields: [input, verdict, passed, score]}",
+        "{of: st2_tests, fields: [input, verdict, score]}",
         "{of: st2_tests, fields: [input]}",
     )
     islands, _ = await _graded_submission(setup, acme, files_only)
@@ -536,7 +536,7 @@ async def test_a_release_during_package_preparation_does_not_publish_unconfirmed
     from collections.abc import AsyncIterator, Awaitable, Callable
     from contextlib import asynccontextmanager
 
-    from forge.domain.environment import Environment, EnvironmentLock
+    from forge.domain.environment import Asked, EnvironmentLock
     from forge.port.packages import PreparedEnvironment
     from forge.services.task_save import preparing
 
@@ -555,7 +555,7 @@ async def test_a_release_during_package_preparation_does_not_publish_unconfirmed
 
     @asynccontextmanager
     async def delayed(
-        asked: Environment,
+        asked: Asked,
         *,
         cap: int,
         previous: EnvironmentLock | None = None,

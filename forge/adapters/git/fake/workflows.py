@@ -1,4 +1,4 @@
-"""The workflow and primitive areas in memory."""
+"""The workflow area in memory."""
 
 from collections.abc import Mapping
 from urllib.parse import quote
@@ -6,23 +6,18 @@ from urllib.parse import quote
 from forge.adapters.git.fake.state import Repo, State, token_of
 from forge.adapters.git.fake.uploads import FakeUploads
 from forge.adapters.ids import (
-    PLATFORM_ORG,
-    PRIMITIVE,
     PROTECTED_PREFIXES,
     WORKFLOW,
     WorkflowRef,
     parse_workflow,
-    primitive_repo,
 )
 from forge.domain.content import ConflictToken, File, Files, FileSet, WrittenEdit
 from forge.domain.errors import Conflict, Forbidden, NotFound, Rejected
 from forge.domain.identity import PLATFORM, Identity
-from forge.domain.ids import PrimitiveId, VersionId, WorkflowId
+from forge.domain.ids import VersionId, WorkflowId
 from forge.domain.roles import Role, Scope
 from forge.domain.uploads import Door
-from forge.domain.workflows import Primitive, Workflow
-
-DECLARATION = "primitive.yaml"
+from forge.domain.workflows import Workflow
 
 
 class FakeWorkflows:
@@ -384,48 +379,6 @@ class FakeWorkflows:
         if repo.marked != WORKFLOW:
             raise NotFound(f"{workflow} is not a workflow")
         return repo
-
-
-class FakePrimitives:
-    def __init__(self, state: State) -> None:
-        self._state = state
-
-    def add(self, name: str, versions: Mapping[str, bytes]) -> None:
-        """Seed a primitive the way bootstrap does, one declaration per
-        version, beside the versions it holds already.
-        """
-        try:
-            repo = self._state.create_repo(
-                PLATFORM, PLATFORM_ORG, primitive_repo(PrimitiveId(name)), {}, marked=PRIMITIVE
-            )
-        except Conflict:
-            repo = self._state.repo(PLATFORM_ORG, primitive_repo(PrimitiveId(name)))
-        repo.private = False
-        for version, declaration in versions.items():
-            self._state.commit(repo, {DECLARATION: declaration}, version, None)
-            self._state.create_version(PLATFORM, repo, version)
-
-    async def list_primitives(self) -> tuple[Primitive, ...]:
-        self._state.record("list_primitives", PLATFORM)
-        return tuple(
-            Primitive(
-                id=PrimitiveId(repo.name.removesuffix(f".{PRIMITIVE}")),
-                name=repo.name.removesuffix(f".{PRIMITIVE}"),
-                versions=tuple(repo.versions),
-            )
-            for repo in self._state.repos.values()
-            if repo.marked == PRIMITIVE
-        )
-
-    async def read_declaration(self, as_: Identity, primitive: PrimitiveId, version: str) -> bytes:
-        self._state.record("read_declaration", as_, primitive=primitive, version=version)
-        self._state.check_up()
-        repo = self._state.repo(PLATFORM_ORG, primitive_repo(primitive))
-        self._state.require_read(as_, repo)
-        files = self._state.version_files(repo, version) if version in repo.versions else {}
-        if DECLARATION not in files:
-            raise NotFound(f"{primitive} has no declaration at {version}")
-        return files[DECLARATION]
 
 
 def _workflow(repo: Repo) -> Workflow:

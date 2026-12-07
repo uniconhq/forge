@@ -28,9 +28,7 @@ from forge.domain.errors import (
     Unavailable,
     said,
 )
-from forge.domain.identity import PLATFORM, AsOrgAccount, AsUser, Credential
-
-ACME = AsOrgAccount("acme", forge_token="forge-token-acme")
+from forge.domain.identity import PLATFORM, AsUser, Credential
 
 
 def _client(answers: list[httpx.Response | Exception], seen: list[httpx.Request]) -> Http:
@@ -144,26 +142,20 @@ async def test_a_refusal_is_one_of_the_five_errors(
 
 async def test_each_identity_signs_its_own_way() -> None:
     seen: list[httpx.Request] = []
-    http = _client([httpx.Response(200, json={})] * 3, seen)
+    http = _client([httpx.Response(200, json={})] * 2, seen)
     credential = Credential("access-7", "refresh-7", expires_at=_later())
 
     await http.call(PLATFORM, "GET", "/a")
     await http.call(AsUser(7, credential), "GET", "/b")
-    await http.call(ACME, "GET", "/c")
 
     assert [request.headers["Authorization"] for request in seen] == [
         "token admin",
         "Bearer access-7",
-        "token forge-token-acme",
     ]
     # Forgejo's client takes the port's identities alone; one it does not
     # know is refused all the same.
     with pytest.raises(Forbidden):
         await http.call(object(), "GET", "/d")  # type: ignore[arg-type]
-
-
-def test_an_org_accounts_credentials_are_never_printed() -> None:
-    assert "token-acme" not in repr(ACME)
 
 
 @pytest.mark.parametrize(

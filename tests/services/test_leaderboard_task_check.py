@@ -343,15 +343,19 @@ LATEST_GRADED = _column(
 
 
 async def _check_refused(setup: Setup, publication: str) -> None:
-    """The save row checking `publication` ended `done` with a run not
-    accepted, so it never takes over."""
+    """The save row checking `publication` ended `done` with its checker
+    not compiling, so it never takes over."""
     async with setup.unit_of_work() as ctx:
         await ctx.db.execute(
             update(Grading)
             .where(Grading.publication_id == publication, Grading.pipeline == "save")
             .values(
                 status=GradingStatus.DONE,
-                result={"schema_version": 6, "runs": [{"verdict": "wrong_answer"}]},
+                result={
+                    "schema_version": 6,
+                    "runs": [],
+                    "once": {"steps": {"build-compare": "compile_error"}},
+                },
             )
         )
 

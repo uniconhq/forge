@@ -28,11 +28,13 @@ from typing import Literal
 import yaml
 
 from forge.domain.ids import PublicationId, VersionId
+from forge.domain.primitives import shown_outcome
 
 Check = Literal["checking", "refused", "replaced", "unchecked"]
 """Where a task's publication stands while its save row has not let it
-take over: still `checking`; `refused`, its checking ended without every
-run accepted and every check given what it expects; `unchecked`, its
+take over: still `checking`; `refused`, its checking ended with a run
+faulted, a step done once not finished, or a check not given what it
+expects; `unchecked`, its
 checking never began, since its save failed after publishing; or
 `replaced`, its checking stopped by a later save."""
 
@@ -40,32 +42,36 @@ checking never began, since its save failed after publishing; or
 @dataclass(frozen=True, slots=True)
 class CheckRun:
     """One run of a check as its save graded it: its id, its key, its
-    verdict and its number reports."""
+    state, none for a run its steps graded, its number reports and its
+    outcome reports, each `{word, colour}`."""
 
     id: str
     key: Mapping[str, object]
-    verdict: str
+    state: str | None
     reports: Mapping[str, object]
+    outcomes: Mapping[str, Mapping[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
 class FailedCheck:
     """A check that refused its save, for the organiser (SIMPLER-CORE.md
     9.6): its place in `checks`, from 1, why it failed, a sentence each,
-    its runs, the outcome of each step done once, the number each value's
-    program reported, and the fault of its steps, if any."""
+    its runs, the outcome of each step done once (`steps`), the number each
+    value's program reported, and the fault of its steps, if any."""
 
     index: int
     failing: tuple[str, ...]
     runs: tuple[CheckRun, ...]
-    outcomes: Mapping[str, str]
+    steps: Mapping[str, str]
     values: Mapping[str, object]
     error: str | None
 
 
-def failed_checks(result: Mapping[str, object] | None) -> tuple[FailedCheck, ...]:
+def failed_checks(
+    result: Mapping[str, object] | None, colours: Mapping[str, Mapping[str, str]]
+) -> tuple[FailedCheck, ...]:
     """Each check of a save row's `result` that did not get what it
-    expects."""
+    expects, `colours` each outcome report's words' colours."""
     entries = (result or {}).get("checks")
     if not isinstance(entries, list):
         return ()
@@ -82,14 +88,17 @@ def failed_checks(result: Mapping[str, object] | None) -> tuple[FailedCheck, ...
                     CheckRun(
                         id=str(run["id"]),
                         key=dict(run.get("key") or {}),
-                        verdict=str(run["verdict"]),
+                        state=run.get("state"),
                         reports=dict(run.get("reports") or {}),
+                        outcomes={
+                            name: shown_outcome(word, colours.get(name))
+                            for name, word in (run.get("outcomes") or {}).items()
+                        },
                     )
                     for run in entry.get("runs") or ()
                 ),
-                outcomes={
-                    str(step): str(outcome)
-                    for step, outcome in (once.get("outcomes") or {}).items()
+                steps={
+                    str(step): str(outcome) for step, outcome in (once.get("steps") or {}).items()
                 },
                 values=dict(entry.get("values") or {}),
                 error=entry.get("error") if isinstance(entry.get("error"), str) else None,
@@ -105,7 +114,8 @@ class Publication:
     an organiser, `check`, where a task's one stands while it has not
     taken over, none once it has or when it needs no checking;
     `checked_first` when it is not the task's until a save row passes; and
-    when its check is `refused`, each of the task's checks that failed it.
+    when its check is `refused`, each of the task's checks that failed it,
+    or the log of each build of its packages that failed it.
     """
 
     id: PublicationId
@@ -119,6 +129,7 @@ class Publication:
     checked_first: bool = False
     scores_only: bool = False
     failed_checks: tuple[FailedCheck, ...] = ()
+    failed_packages: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

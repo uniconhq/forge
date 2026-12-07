@@ -54,6 +54,7 @@ from forge.domain.definitions import (
     starter_task,
     title_of,
 )
+from forge.domain.environment import TASK_SET
 from forge.domain.errors import Conflict, NotFound, PortError
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId, VersionId
@@ -262,9 +263,9 @@ async def state(ctx: Context, organiser: Organiser, task: TaskId) -> TaskState:
     made = await ctx.forge.workspaces.list_publications(task)
     latest = made[-1] if made else None
     if latest is not None:
-        check = (await pipelines.checks(ctx, task, made)).get(latest.id)
-        failed = await pipelines.failed(ctx, task, [latest.id] if check == "refused" else [])
-        latest = replace(latest, check=check, failed_checks=failed.get(latest.id, ()))
+        latest = replace(latest, check=(await pipelines.checks(ctx, task, made)).get(latest.id))
+        refused = [latest] if latest.check == "refused" else []
+        latest = (await pipelines.failed(ctx, task, refused)).get(latest.id, latest)
     token = head.tokens.get(STATEMENT_FILE)
     written = token is not None and await entrant_view.statement_written_at(
         ctx, task, head.version, token
@@ -277,7 +278,7 @@ async def state(ctx: Context, organiser: Organiser, task: TaskId) -> TaskState:
         language: Toolchain(
             entry.picked, str(entry.asked["version"]) if "version" in entry.asked else None
         )
-        for language, entry in (locked.platforms.get("linux-64", {}) if locked else {}).items()
+        for language, entry in (locked.sets[TASK_SET]["linux-64"] if locked else {}).items()
     }
     allowed = may.at_place(organiser.grants, task_scope(task))
     if latest is not None and latest.version == head.version:

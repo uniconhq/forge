@@ -27,7 +27,7 @@ def test_each_language_accepts_one_of_its_versions_and_conda_packages() -> None:
             "typescript": {"version": "6.0", "packages": ["chai", "JSONStream@1", "@Legacy/Name"]},
             "kotlin": {"packages": ["org.jetbrains.kotlin:kotlin-test-junit5:2.4.20"]},
             "csharp": {"version": "10.0"},
-            "rust": {"version": "1.99"},
+            "rust": {"version": "1.99", "edition": "2021"},
             "r": {"version": "4.5", "packages": ["testthat", "data.table=1.17"]},
             "ruby": {"version": "4.0"},
         }
@@ -37,6 +37,13 @@ def test_each_language_accepts_one_of_its_versions_and_conda_packages() -> None:
         "version": "4.5",
         "packages": ["testthat", "data.table=1.17"],
     }
+    assert parsed.requirements()["rust"] == {"version": "1.99", "edition": "2021"}
+
+
+def test_rusts_edition_is_the_newest_when_none_is_named() -> None:
+    """The lock always records an edition, as it records the version
+    picked, so exec never chooses one itself."""
+    assert Environment.model_validate({"rust": {}}).requirements() == {"rust": {"edition": "2024"}}
 
 
 def test_every_language_offers_versions_and_only_four_sources_take_packages() -> None:
@@ -78,6 +85,15 @@ def test_every_language_offers_versions_and_only_four_sources_take_packages() ->
             ),
         ),
         ({"python": {"version": ">=3.13"}}, ("python.version", "Name one version, such as 3.13")),
+        (
+            {"rust": {"edition": "2027"}},
+            (
+                "rust.edition",
+                "Rust offers the editions 2024 or 2021 or 2018 or 2015. Name one of them, or "
+                "none for the newest.",
+            ),
+        ),
+        ({"cpp": {"edition": "2024"}}, ("cpp.edition", "C++ takes no edition.")),
         (
             {"python": {"version": "3.13"}},
             ("python.version", "Python offers 3.15. Name one of them, or none for the newest."),

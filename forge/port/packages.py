@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from forge.domain.environment import Environment, EnvironmentLock
+from forge.domain.environment import Asked, EnvironmentLock
 
 
 @dataclass(frozen=True, slots=True)
@@ -18,13 +18,13 @@ class PreparedEnvironment:
 class PackageResolver(Protocol):
     def prepare(
         self,
-        asked: Environment,
+        asked: Asked,
         *,
         cap: int,
         previous: EnvironmentLock | None = None,
         proceed: Callable[[], Awaitable[None]] | None = None,
     ) -> AbstractAsyncContextManager[PreparedEnvironment]:
-        """Resolve and download `asked`, awaiting `proceed` before each
+        """Resolve and download each set `asked` asks for, awaiting `proceed` before each
         language and each piece downloaded; it raises to stop the work.
         """
         ...

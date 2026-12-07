@@ -1,9 +1,8 @@
 """Identity: signing a user in through the host, keeping their credential
-alive, and the account lifecycle, including the accounts the platform makes
-itself: a person's when sign-up is closed, and an org's service account.
+alive, and the account lifecycle, including the account the platform makes
+for a person when sign-up is closed.
 """
 
-from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -84,15 +83,6 @@ class IdentityPort(Protocol):
     ) -> User:
         """Make an account at the host, as the platform. `Conflict` when the
         username or the email is taken.
-        """
-        ...
-
-    async def mint_token(
-        self, username: str, password: str, *, name: str, scopes: Sequence[str]
-    ) -> str:
-        """A long-lived credential for the user, made with their password and
-        named so a rerun replaces it rather than adding another. `Forbidden`
-        when the password is wrong.
         """
         ...
 

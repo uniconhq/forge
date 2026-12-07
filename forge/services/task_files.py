@@ -5,10 +5,10 @@ from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
+from forge.domain.ci_files.main_file import LOCK_FILE
 from forge.domain.ci_files.task_file import (
     FORGE_PATHS,
     GRADE_PATH,
-    LOCK_FILE,
     Pinned,
     ReadTask,
     pinned_use,

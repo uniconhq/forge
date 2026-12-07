@@ -1,7 +1,5 @@
 """The identity area over Forgejo."""
 
-from collections.abc import Sequence
-
 from forge.adapters.git.forgejo.oauth import OAuth
 from forge.adapters.git.forgejo.users import Users
 from forge.domain.identity import Credential, User
@@ -58,11 +56,6 @@ class ForgejoIdentity:
             password,
             must_change_password=must_change_password,
         )
-
-    async def mint_token(
-        self, username: str, password: str, *, name: str, scopes: Sequence[str]
-    ) -> str:
-        return await self._users.mint_token(username, password, name=name, scopes=scopes)
 
     async def deactivate_user(self, user_id: int) -> None:
         await self._users.deactivate(user_id)

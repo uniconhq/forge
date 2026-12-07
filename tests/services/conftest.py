@@ -1,9 +1,8 @@
 """What the organiser-path tests share: the org acme made with ada as its
-admin and its service account made, the built-in
-workflow `unicon/classic@v6` public at the fake as bootstrap makes it, a
-contest and a task made the way an organiser makes them, a checked
-`Organiser` for anyone, and what the fake holds, to compare before and after
-a create that failed. For the contestant's side: a session for anyone,
+admin, the built-in workflow `unicon/classic@v6` public at the fake as
+bootstrap makes it, a contest and a task made the way an organiser makes
+them, a checked `Organiser` for anyone, and what the fake holds, to
+compare before and after a create that failed. For the contestant's side: a session for anyone,
 the contest's settings written as a test needs them, a task made and one
 published by a save of its starter, its save's runs checked, a contestant
 entered alone in a running contest, and a file uploaded as a browser
@@ -80,22 +79,18 @@ async def organiser(
 
 
 def forge_state(fake: FakeForge) -> dict[str, Any]:
-    """Everything a create could make or change at the fake forge and CI:
-    each org with its roles, labels, service account's place and event push,
-    the users, the files of every place, the accounts' credentials at the
-    forge, and the orgs set up at the CI.
+    """Everything a create could make or change at the fake forge: each org
+    with its roles, labels and event push, the users, and the files of every
+    place.
     """
     state = fake.state
     return copy.deepcopy(
         {
             "orgs": {
-                name: (org.roles, org.labels, org.account_members, org.event_push)
-                for name, org in state.orgs.items()
+                name: (org.roles, org.labels, org.event_push) for name, org in state.orgs.items()
             },
             "users": state.users,
             "places": {key: repo.files for key, repo in state.repos.items()},
-            "tokens": state.tokens,
-            "checkout_keys": fake.ci.checkout_keys,
         }
     )
 

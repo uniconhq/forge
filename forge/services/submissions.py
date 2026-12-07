@@ -154,7 +154,6 @@ from forge.domain.uploads import (
     pointer_text,
     read_pointer,
 )
-from forge.domain.workflow_definition import RUN_NAMES
 from forge.domain.yaml_models import (
     InvalidDefinition,
     Problem,
@@ -928,8 +927,8 @@ async def shown_input(
 ) -> ShownInput:
     """An input of a run the signed-in person's own submission of the task
     shows them now that is a file or a folder, the run named by the group
-    it is shown under and its place there, `first_not_passed` and 1 for
-    that row (`run_showing.shown_file`): a folder's files, or with `path`
+    it is shown under and its place there (`run_showing.shown_file`): a
+    folder's files, or with `path`
     the one below it (`entrant_view.shown_input`). `NotFound` for a run or
     an input the answer does not show now, and for a submission that is
     not theirs.
@@ -1047,7 +1046,7 @@ def _with_show(
 ) -> TaskDefinition:
     """`definition` with the draft `show` in place of its own, once the
     draft reads and fits the publication alone: its values, groups,
-    settings and secrets, its entrant inputs and those set for each run, and its plan's
+    settings, its entrant inputs and those set for each run, and its plan's
     reports, a workflow output the plan does not report being a file.
     `InvalidDefinition` naming every problem at its path in the request.
     """
@@ -1066,8 +1065,7 @@ def _with_show(
     names = ShowNames(
         values=frozenset(scoring.values),
         groups=frozenset(scoring.groups),
-        settings=frozenset(held.settings) | held.secrets,
-        secrets=held.secrets,
+        settings=frozenset(held.settings),
         entrant=frozenset(plan.entrant),
         columns=columns,
         outputs={name: name in plan.reports for name in held.outputs},
@@ -1080,7 +1078,7 @@ def _with_show(
     values = check_values(
         scoring.values,
         groups=scoring.groups,
-        columns=dict.fromkeys((*plan.reports, *RUN_NAMES, *columns)),
+        columns=dict.fromkeys((*plan.reports, *columns)),
         keys={},
     )
     problems = draft_problems(scoring, names, once, values)
@@ -1354,6 +1352,8 @@ def _told(
             hidden=scored.hidden,
             columns=scored.held.per_run,
             meanings=scored.held.meanings,
+            colours=scored.held.colours,
+            value_colours=scored.held.value_colours,
             settings=scored.held.settings,
             kinds=scored.held.kinds,
         )

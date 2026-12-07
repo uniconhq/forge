@@ -2,10 +2,8 @@
 and the kind each takes (SIMPLER-CORE.md 10.1 and 14, #511 and #512; the
 leaderboards note's 5.3 and 6.1). It is the
 one allowlist: the editor offers these and nothing else, and the forge runs
-these and nothing else. Once the simpler core ships, a block a version is
-saved with is never dropped, since a published task grades the same
-forever; until then nothing is published (#513), so stage 4's fold names
-could give way to the spec's.
+these and nothing else. A block a published version is saved with is not
+dropped while that version still scores.
 
 A value is saved as its tree, never as formula text: a node is
 `{block: <name>, <input>: ..., ...}`, an input taking one node or a list of
@@ -172,9 +170,6 @@ SKIP = "skip"
 """A fold's `missing` that leaves out a run whose report is missing."""
 ALL = "all"
 """The group every task has, every run, built in."""
-FIRST_NOT_PASSED = "first_not_passed"
-"""What a run entry of `show` picks to show, for each submission, the first
-run in the runs file's order whose `passed` is not 1 (SIMPLER-CORE.md 9.4)."""
 MARKED = "marked"
 """The fact a hold hides on another row: a mark may change until the close."""
 ROW_FACTS = ("attempt", "seconds", "seconds_late", MARKED)
@@ -224,10 +219,7 @@ EXEC = "exec"
 value at most (SIMPLER-CORE.md 14)."""
 LANGUAGES = (*TOOLCHAINS, "ipynb")
 """The languages an `exec` block's program may be written in: those
-`unicon/exec@v4` takes."""
-EXEC_TIME_LIMIT = 2
-"""The seconds of CPU an `exec` block's program may use when it gives none,
-`unicon/exec`'s own."""
+`unicon/exec` takes."""
 EXEC_MEMORY_LIMIT = 256
 """The megabytes an `exec` block's program may use when it gives none,
 `unicon/exec`'s own."""

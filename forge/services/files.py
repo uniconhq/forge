@@ -65,7 +65,12 @@ from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId, VersionId, is_commit
 from forge.domain.release import has_started
 from forge.domain.roles import Role, ScopeKind, holds, scope_of_place, task_scope
-from forge.domain.uploads import Door, may_be_pointer, refuse_pointer, upload_info
+from forge.domain.uploads import (
+    Door,
+    may_be_pointer,
+    refuse_pointer,
+    upload_info,
+)
 from forge.domain.yaml_models import InvalidDefinition, mapping_or_empty
 from forge.log import get_logger
 from forge.runtime.actions import action

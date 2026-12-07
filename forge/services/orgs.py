@@ -1,14 +1,11 @@
 """Making an org, the two things an org's admin may change about it
 afterwards, and reading them back. `create` makes everything an org needs before it answers: its
-account row, the org itself, its roles, the labels its threads are marked
-with, its signed event push, its first admin, its service account at the
-forge, that account's place in the org and its forge credential, and its
-set-up at the CI. A step that fails fails the whole request, which writes
-nothing here, and what the try already made at the forge and the CI is
-removed again, the latest first, before the person is told: what the CI
-was given, the account's place in the org, the account, and the org with
-everything in it. That is best effort; what a removal could
-not remove is logged (`forge.services.making`). The person asks again.
+row, the org itself, its roles, the labels its threads are marked with,
+its signed event push and its first admin. A step that fails fails the
+whole request, which writes nothing here, and the org the try already made
+at the forge is removed again, with everything in it, before the person is
+told. That is best effort; what a removal could not remove is logged
+(`forge.services.making`). The person asks again.
 
 The org's name is a label: `create` reserves it and the org is made at the
 forge under its key, so a rename never moves it and a name freed and taken
@@ -30,11 +27,10 @@ from forge.domain.sessions import Session
 from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import Context
-from forge.services import making, names, org_accounts
+from forge.services import making, names, org_rows
 from forge.services.access import Organiser
 from forge.services.events import EVENTS_PATH
 from forge.services.may import OrgMay, at_org
-from forge.services.passwords import new_password
 from forge.settings import Settings
 
 log = get_logger(__name__)
@@ -102,45 +98,19 @@ async def _make(ctx: Context, org: OrgId, *, description: str, admin: int) -> No
 async def _steps(
     ctx: Context, org: OrgId, made: making.Made, *, description: str, admin: int
 ) -> None:
-    """The service account's password is made here, used to mint its two
-    credentials, and never written.
-
-    What the steps make is noted in `made`. The org is noted once it is
+    """What the steps make is noted in `made`. The org is noted once it is
     made, and removing it takes what was made in it, its roles, labels,
-    event push and the admin's role, along. The account is noted once it is
-    made, by the id the forge gave it: a username someone else holds is
-    refused, and their account is never noted. Its place in the org and its
-    set-up at the CI belong to it and are noted before the steps that make
-    them, so a step that fails halfway is undone too; the forge deletes an
-    account only once it has left its place, which is why that is noted
-    after the account and so removed before it.
+    event push and the admin's role, along.
     """
-    await org_accounts.ensure_row(ctx, org)
+    secret = await org_rows.add(ctx, org)
     await ctx.forge.orgs.create_org(org, description=description)
     made.add("org", org, lambda: ctx.forge.orgs.delete_org(org))
     await ctx.forge.orgs.create_roles(org)
     await ctx.forge.orgs.create_thread_labels(org)
-    secret = await org_accounts.event_secret_of(ctx, org)
     await ctx.forge.orgs.create_event_push(
         org, url=event_push_url(ctx.settings, org), secret=secret.decode()
     )
     await ctx.forge.orgs.grant_role(admin, Scope(org), Role.ADMIN)
-    password = new_password()
-    account = await org_accounts.create_forge_account(ctx, org, password)
-    made.add("service_account", str(account), lambda: ctx.forge.identity.delete_user(account))
-    made.add(
-        "account_membership",
-        str(account),
-        lambda: ctx.forge.orgs.remove_account_membership(org, account),
-    )
-    await org_accounts.join_org(ctx, org)
-    await org_accounts.mint_forge_token(ctx, org, password)
-    made.add(
-        "ci_org",
-        org,
-        lambda: ctx.forge.grading.tear_down_org(org),
-    )
-    await org_accounts.set_up_at_ci(ctx, org, password)
 
 
 @action

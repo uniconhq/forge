@@ -639,6 +639,61 @@ def test_the_kaggle_private_leaderboard_is_hidden_until_private_is_shown() -> No
     assert public.rows[0].cells[0].number == 80
 
 
+def test_a_value_giving_an_outcomes_word_is_its_word_on_a_leaderboard() -> None:
+    shown = [
+        ValueShown("verdict", None, False, False, outcome={"word": "accepted", "colour": "green"}),
+        ValueShown("note", None, False, False, text="fast"),
+    ]
+
+    seen = results_seen(1, {}, shown, 1, ["verdict", "note"], ["verdict", "note"], True)
+
+    assert seen.texts == {"verdict": "accepted", "note": "fast"}
+    assert seen.colours == {"verdict": "green"}
+
+
+def test_a_cell_giving_an_outcomes_word_keeps_its_colour() -> None:
+    text = (
+        "tasks: [{id: a}]\nleaderboards:\n  s:\n    audience: {who: everyone}\n"
+        "    columns:\n"
+        "      verdict: {value: [{block: latest, from: {results: a}}, verdict]}\n"
+        "      note: {value: [{block: latest, from: {results: a}}, note]}\n"
+        "    display: [verdict, note]\n"
+    )
+    submitted = Submitted(
+        1, texts={"verdict": "accepted", "note": "fast"}, colours={"verdict": "green"}
+    )
+
+    [leaderboard] = read_as(text, "s", [(1, "r1", {"a": [submitted]})], Viewer())
+
+    assert leaderboard.rows[0].cells == (
+        LeaderboardCell("verdict", None, outcome={"word": "accepted", "colour": "green"}),
+        LeaderboardCell("note", None, text="fast"),
+    )
+
+
+def test_a_column_over_two_tasks_colours_each_cell_by_its_own_task() -> None:
+    text = (
+        "tasks: [{id: a}, {id: b}]\nleaderboards:\n  s:\n    audience: {who: everyone}\n"
+        "    columns:\n"
+        "      verdict:\n"
+        "        block: otherwise\n"
+        "        of:\n"
+        "          - {value: [{block: latest, from: {results: a}}, verdict]}\n"
+        "          - {value: [{block: latest, from: {results: b}}, verdict]}\n"
+        "    display: [verdict]\n"
+    )
+    in_a = Submitted(1, texts={"verdict": "accepted"}, colours={"verdict": "green"})
+    in_b = Submitted(1, texts={"verdict": "accepted"}, colours={"verdict": "purple"})
+    rows = [(1, "r1", {"a": [in_a]}), (2, "r2", {"b": [in_b]})]
+
+    [leaderboard] = read_as(text, "s", rows, Viewer())
+
+    assert [row.cells[0].outcome for row in leaderboard.rows] == [
+        {"word": "accepted", "colour": "green"},
+        {"word": "accepted", "colour": "purple"},
+    ]
+
+
 def test_a_value_listed_always_but_not_yet_shown_waits_and_one_not_listed_is_hidden() -> None:
     # A late run still running or faulted leaves a value listed always out of
     # what its entrant is shown: it waits, so no viewer learns which rows

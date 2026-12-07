@@ -23,7 +23,6 @@ PublicationId = NewType("PublicationId", str)
 SubmissionId = NewType("SubmissionId", str)
 ThreadId = NewType("ThreadId", str)
 WorkflowId = NewType("WorkflowId", str)
-PrimitiveId = NewType("PrimitiveId", str)
 RunId = NewType("RunId", str)
 
 COMMIT = re.compile(r"[0-9a-f]{40}([0-9a-f]{24})?")

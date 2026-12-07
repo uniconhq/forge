@@ -81,7 +81,7 @@ from forge.domain.port_values import accepted_types, natural, stray_units
 from forge.domain.primitives import Port
 from forge.domain.roles import Role, RoleGrant, Scope, holds
 from forge.domain.run_plan import once_steps
-from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
+from forge.domain.run_workflow import ResolvedOutput, WorkflowFiles, check_run_workflow
 from forge.domain.sessions import Session
 from forge.domain.types import Type
 from forge.domain.uploads import (
@@ -224,11 +224,15 @@ class BoxOutput:
     `type` and the number's meaning are none while that port is not known,
     as an output of a manifest the task gives is not. `title` and `unit` are
     the words the workflow gave the output, and a unit only on a number.
+    `outcomes` are an outcome's words, each with its colour, which a
+    task's check may expect and a formula compares with.
     `once` is whether it is given once for every run, which `show` lists
     under `outputs`, rather than for each run, which a run entry shows: so
     when its port is the same for every item, or its step reads none of the
     inputs set for each run, directly or through the steps it reads;
     none when the port does not say and those inputs were not given.
+    `kind` is what a task's formula reads it as: a number, as one whose
+    port is not known yet is taken, or text.
     """
 
     name: str
@@ -238,7 +242,9 @@ class BoxOutput:
     better: str | None
     at_least: int | Decimal | None
     at_most: int | Decimal | None
+    kind: Literal["number", "text"]
     once: bool | None = None
+    outcomes: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -813,22 +819,10 @@ async def box(
     as_ = await _as_user(ctx, session)
     definition = run_workflow_of(await _read_at(ctx, as_, found))
     newer = await newer_version(ctx, as_, found)
-    workflow = await names.workflow_id(ctx, found)
-    expanded = await workflow_boxes.expand(ctx, as_, definition, own=workflow)
+    resolved = await resolved_outputs(ctx, as_, found, definition)
     outputs: dict[str, BoxOutput] = {}
-    if expanded.flat is not None:
-        at = await ctx.forge.workflows.workflow_version(as_, workflow, found.version)
-        files = await workflow_boxes.files_at(ctx, as_, workflow, at, definition)
-        checked = check_run_workflow(
-            expanded.flat.workflow,
-            expanded.primitives,
-            files,
-            inner_files=expanded.inner_files,
-            boxes=expanded.flat.boxes,
-            flat=bool(expanded.flat.boxes),
-        )
-        resolved = placed(checked, expanded.flat) if expanded.flat.boxes else checked
-        once = None if repeated is None else once_steps(expanded.flat.workflow.steps, repeated)
+    if resolved is not None:
+        once = None if repeated is None else once_steps(resolved[1].steps, repeated)
         outputs = {
             name: _box_output(
                 name,
@@ -837,7 +831,7 @@ async def box(
                 output.unit,
                 _once(output.port, None if once is None else output.step not in once),
             )
-            for name, output in resolved.outputs.items()
+            for name, output in resolved[0].items()
         }
     return Box(
         True,
@@ -849,6 +843,30 @@ async def box(
         newer,
         definition.description,
     )
+
+
+async def resolved_outputs(
+    ctx: Context, as_: AsUser, found: WorkflowRef, definition: RunWorkflow
+) -> tuple[Mapping[str, ResolvedOutput], RunWorkflow] | None:
+    """Each output of the version `found`, whose request is `definition`,
+    as the port it resolves to, checked as `as_`, with the workflow it
+    flattens to; none when a box it uses does not read."""
+    workflow = await names.workflow_id(ctx, found)
+    expanded = await workflow_boxes.expand(ctx, as_, definition, own=workflow)
+    if expanded.flat is None:
+        return None
+    at = await ctx.forge.workflows.workflow_version(as_, workflow, found.version)
+    files = await workflow_boxes.files_at(ctx, as_, workflow, at, definition)
+    checked = check_run_workflow(
+        expanded.flat.workflow,
+        expanded.primitives,
+        files,
+        inner_files=expanded.inner_files,
+        boxes=expanded.flat.boxes,
+        flat=bool(expanded.flat.boxes),
+    )
+    resolved = placed(checked, expanded.flat) if expanded.flat.boxes else checked
+    return resolved.outputs, expanded.flat.workflow
 
 
 def _box_input(name: str, declared: RunInput) -> BoxInput:
@@ -874,7 +892,7 @@ def _box_output(
     name: str, port: Port | None, title: str | None, unit: str | None, once: bool | None = None
 ) -> BoxOutput:
     if port is None:
-        return BoxOutput(name, None, title, unit, None, None, None, once)
+        return BoxOutput(name, None, title, unit, None, None, None, "number", once)
     number = port.type is Type.NUMBER
     return BoxOutput(
         name,
@@ -884,7 +902,9 @@ def _box_output(
         None if port.better is None else port.better.value,
         port.at_least,
         port.at_most,
+        "number" if number else "text",
         once,
+        port.outcomes,
     )
 
 

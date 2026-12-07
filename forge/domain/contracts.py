@@ -12,6 +12,7 @@ from importlib import resources
 from typing import Any
 
 from jsonschema import Draft202012Validator, FormatChecker
+from referencing import Registry, Resource
 
 CONTRACTS = ("result", "primitive", "submission")
 MESSAGE_LIMIT = 300
@@ -29,11 +30,20 @@ def schema_text(contract: str) -> str:
 
 
 @cache
+def _registry() -> Registry[Any]:
+    """Each contract by its `$id`, so one may use another's definitions."""
+    schemas = [json.loads(schema_text(contract)) for contract in CONTRACTS]
+    return Registry().with_resources(
+        (schema["$id"], Resource.from_contents(schema)) for schema in schemas
+    )
+
+
+@cache
 def _validator(contract: str, branch: str | None = None) -> Draft202012Validator:
     schema: dict[str, Any] = json.loads(schema_text(contract))
     if branch is not None:
-        schema = {"$defs": schema["$defs"], "$ref": f"#/$defs/{branch}"}
-    return Draft202012Validator(schema, format_checker=FormatChecker())
+        schema = {"$ref": f"{schema['$id']}#/$defs/{branch}"}
+    return Draft202012Validator(schema, registry=_registry(), format_checker=FormatChecker())
 
 
 def violation(document: object, contract: str, branch: str | None = None) -> str | None:

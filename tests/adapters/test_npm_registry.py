@@ -16,7 +16,7 @@ import pytest
 
 from forge.adapters.registries import EnvironmentResolver, watch
 from forge.adapters.registries.npm import MOST_LOCKED, Held, NpmResolver, _confined, _runs_on
-from forge.domain.environment import PLATFORMS, Environment
+from forge.domain.environment import PLATFORMS, TASK_SET, Environment
 from forge.domain.errors import Rejected, TooLarge, Unavailable
 from tests.adapters.test_package_resolver import Registry, archive
 
@@ -487,8 +487,8 @@ async def test_a_typescript_lock_gives_each_platform_its_tree_in_its_fingerprint
     resolver = EnvironmentResolver(tmp_path, registry=Registry(tool="typescript"))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", Install())
     asked = Environment.model_validate({"typescript": {"packages": ["jest@30", "chai"]}})
-    async with resolver.prepare(asked, cap=1024 * 1024) as first:
-        locks = [first.lock.platforms[platform]["typescript"] for platform in PLATFORMS]
+    async with resolver.prepare({TASK_SET: asked}, cap=1024 * 1024) as first:
+        locks = [first.lock.sets[TASK_SET][platform]["typescript"] for platform in PLATFORMS]
         assert locks[0].fingerprint != locks[1].fingerprint
         assert {each.sha256 for lock in locks for each in lock.npm} <= first.files.keys()
     moved = {"node_modules/@isaacs/cliui/node_modules/string-width": None}
@@ -498,8 +498,8 @@ async def test_a_typescript_lock_gives_each_platform_its_tree_in_its_fingerprint
         for path, entry in lock["packages"].items()
     }
     monkeypatch.setattr(asyncio, "create_subprocess_exec", Install(lock))
-    async with resolver.prepare(asked, cap=1024 * 1024) as second:
-        again = second.lock.platforms[PLATFORMS[0]]["typescript"]
+    async with resolver.prepare({TASK_SET: asked}, cap=1024 * 1024) as second:
+        again = second.lock.sets[TASK_SET][PLATFORMS[0]]["typescript"]
         assert {each.sha256 for each in again.npm} == {each.sha256 for each in locks[0].npm}
         assert again.fingerprint != locks[0].fingerprint
 
@@ -589,7 +589,7 @@ async def test_the_places_the_toolchain_holds_come_from_its_conda_archives(
     resolver = EnvironmentResolver(tmp_path, registry=Registry(tool="typescript", members=members))
     asked = Environment.model_validate({"typescript": {"packages": ["jest@30"]}})
     with pytest.raises(Rejected, match="the toolchain's typescript already installs its own"):
-        async with resolver.prepare(asked, cap=1024 * 1024):
+        async with resolver.prepare({TASK_SET: asked}, cap=1024 * 1024):
             pass
     assert seen == [
         {

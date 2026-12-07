@@ -79,13 +79,15 @@ SubmissionAt = tuple[str, int]
 class Submitted:
     """One submission's results as a leaderboard reads them: its number, each
     value and fact that has a number, by name, the names still waiting, and
-    the names held back from the reader. A name in none is missing."""
+    the names held back from the reader; each value's text, and the colour
+    of each that is an outcome's word. A name in none is missing."""
 
     number: int
     numbers: Mapping[str, Fraction] = field(default_factory=dict)
     waiting: frozenset[str] = frozenset()
     hidden: frozenset[str] = frozenset()
     texts: Mapping[str, str] = field(default_factory=dict)
+    colours: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +98,8 @@ class Cell:
     those it left out as still waiting; whether it read anything held
     back from the reader; and, for a pick giving no submission, whether
     that is because a submission it looked at was missing what it chose
-    by, rather than none being left."""
+    by, rather than none being left; its text, with its colour when it is an
+    outcome's word."""
 
     number: Fraction | None = None
     picked: tuple[str, Submitted] | None = None
@@ -106,6 +109,7 @@ class Cell:
     hidden: bool = False
     missing: bool = False
     text: str | None = None
+    colour: str | None = None
 
     def having(self, *others: Cell) -> Cell:
         """This, with what `others` counted, left out and read added, and
@@ -119,6 +123,7 @@ class Cell:
             self.hidden or any(other.hidden for other in others),
             self.missing,
             self.text,
+            self.colour,
         )
 
     @property
@@ -482,7 +487,7 @@ def _read(picked: tuple[str, Submitted], name: str) -> Cell:
     if name in submitted.waiting:
         return Cell(waiting=frozenset({(task, submitted.number)}))
     if name in submitted.texts:
-        return Cell(text=submitted.texts[name])
+        return Cell(text=submitted.texts[name], colour=submitted.colours.get(name))
     return Cell(submitted.numbers.get(name))
 
 

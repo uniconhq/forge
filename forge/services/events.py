@@ -31,7 +31,7 @@ from forge.domain.threads import ThreadChange, ThreadKind
 from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import Context
-from forge.services import entrant_view, org_accounts
+from forge.services import entrant_view, org_rows
 
 log = get_logger(__name__)
 
@@ -50,7 +50,7 @@ async def check(ctx: Context, org: OrgId, body: bytes, signature: str) -> None:
     secret over `body`, including for an org that has no secret.
     """
     try:
-        secret = await org_accounts.event_secret_of(ctx, org)
+        secret = await org_rows.event_secret_of(ctx, org)
     except NotFound:
         log.info("events.refused", org=org, reason="unknown_org")
         raise Forbidden("The event's signature does not match.") from None

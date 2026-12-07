@@ -11,11 +11,14 @@ from forge.domain.identity import User
 from forge.domain.ids import ContestId, OrgId, PublicationId, TaskId, VersionId
 from forge.domain.invites import Grant, InviteStatus, MailStatus
 from forge.domain.names import Named, ScopeNames
+from forge.domain.primitives import Colour
 from forge.domain.roles import HeldRole, Role, RoleGrant, Scope, ScopeKind
 from forge.domain.sessions import Session
+from forge.domain.step_data import RunState
 from forge.domain.yaml_models import Problem
 
 __all__ = [
+    "Colour",
     "ConflictToken",
     "ContestId",
     "Edit",
@@ -30,6 +33,7 @@ __all__ = [
     "PublicationId",
     "Role",
     "RoleGrant",
+    "RunState",
     "Scope",
     "ScopeKind",
     "ScopeNames",

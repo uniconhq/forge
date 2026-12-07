@@ -4,8 +4,6 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
 
-from forge.domain.blocks.catalogue import ALL
-from forge.domain.content import named_by
 from forge.domain.definitions import (
     DEFAULT_MAX_SIZE,
     PUBLIC_FOLDER,
@@ -19,14 +17,17 @@ from forge.domain.port_values import scalar_to_text
 from forge.domain.primitives import (
     BATCH_SCALED,
     LIMIT_NAMES,
+    PROGRAM,
     PROGRAMS,
-    SOURCE,
     FromInput,
     FromMax,
     FromSum,
+    Given,
     Port,
     PrimitiveDeclaration,
+    exec_room_mb,
 )
+from forge.domain.run_plan.environment_plan import PACKAGES, save_build
 from forge.domain.run_plan.models import (
     EntrantEntry,
     FileFact,
@@ -38,6 +39,7 @@ from forge.domain.run_plan.models import (
 from forge.domain.run_plan.plan_helpers import (
     _declared,
     _number,
+    _outcome_words,
     _pages,
     _references_in,
     _words,
@@ -47,22 +49,17 @@ from forge.domain.run_plan.records import (
     _READS,
     _UNSHOWN,
     BOX_MEMORY,
-    BOXED,
     BUILT,
-    COMPILE_ERROR,
     EXEC_USE,
     ONCE,
     PIPELINE_WORDS,
-    PRIMITIVE_ROOM_MB,
     PROGRAM_MB,
-    RUN_ENTRY_KB,
     RUNS_FILE,
     SHOWN_DURING,
     PipelineKind,
     StepClass,
 )
 from forge.domain.run_task import (
-    FIRST_NOT_PASSED,
     SHOWN_WORDS,
     RunTask,
     listed,
@@ -70,28 +67,28 @@ from forge.domain.run_task import (
     picks,
     results,
 )
-from forge.domain.run_workflow import ResolvedStep, RunWorkflowCheck
+from forge.domain.run_workflow import COLUMN_TYPES, ResolvedStep, RunWorkflowCheck
 from forge.domain.types import FILES, Type
-from forge.domain.workflow_definition import SELF_REPORTED, RunWorkflow, whole_reference
+from forge.domain.workflow_definition import RunWorkflow, whole_reference
 from forge.domain.yaml_models import Path, Problem, is_number
 
 
 @dataclass(frozen=True, slots=True)
 class _Copy:
-    """A file a boxed primitive copies into a box: the kilobytes it takes
-    in the box's tmpfs, whole pages, what it is in words, and the task's
-    input that gives it, none for the workflow's file or a step's output.
+    """A file exec copies into a box's tmpfs, which is charged to the
+    container and not the box: the kilobytes it takes there, whole pages,
+    and what it is in words.
     """
 
     kb: int
     words: str
-    input: str | None
 
 
 @dataclass
 class _Bound:
     """One run of a step, or its one run when done once: its inputs, every
-    hidden file its outputs carry, why it is tainted, and its limits.
+    hidden file its outputs carry, why it is tainted, its limits, and its
+    memory by the option of each entrant enum input a limit follows.
     """
 
     inputs: dict[str, Any]
@@ -99,6 +96,7 @@ class _Bound:
     tainted: dict[str, Any] | None
     limits: dict[str, int] = field(default_factory=dict)
     copies: list[_Copy] = field(default_factory=list)
+    memory_by: dict[str, dict[str, int]] = field(default_factory=dict)
 
 
 _ABSENT = object()
@@ -120,10 +118,7 @@ class _Planner:
         checked: RunWorkflowCheck,
         task: RunTask,
         task_files: Mapping[str, FileFact],
-        workflow_files: Mapping[str, FileFact],
         machine: Machine,
-        images: Mapping[str, str],
-        inner_files: Mapping[int, Mapping[str, FileFact]] | None = None,
     ) -> None:
         self.definition = definition
         self.scoring = scoring
@@ -131,10 +126,7 @@ class _Planner:
         self.checked = checked
         self.task = task
         self.task_files = task_files
-        self.workflow_files = workflow_files
         self.machine = machine
-        self.images = images
-        self.inner_files = inner_files or {}
         self.entrant = frozenset(task.entrant)
         self.repeated = frozenset(task.runs[0].key) if task.runs else frozenset()
         """The inputs whose value differs per run: each set for each run, the
@@ -153,18 +145,12 @@ class _Planner:
         self.raising: dict[str, list[str]] = {}
         """The task's inputs each step raises its time from."""
         self.bound: dict[tuple[str, str | None], _Bound] = {}
-        self.given_by: dict[str, str] = {}
-        """The task's input each task file value is given by."""
-        self.output_mb: dict[str, int] = {}
-        """The most any run of each step may write, which bounds a file it
-        gives another step."""
         self.once_ms: dict[str, int] = {}
         """The time each step's container takes once before its items, as
         its declaration gives it (`once_time_ms`)."""
         self.compiling: set[str] = set()
-        """The steps that compile the entrant's code and give a compile
-        error the same for every item, which `compiled` reads, but one whose
-        compile error could say what a hidden file holds (`_leaks`)."""
+        """The steps that compile the entrant's code, whose compile error,
+        the same for every item, `compiled` reads."""
         self.program_steps: dict[str, RunStep] = {}
         """The steps the planner adds to the workflow's, by id: the build
         of each source of the task's own at the save (`builds`), and each
@@ -184,7 +170,6 @@ class _Planner:
             program.controlled_by & self.entrant
             for program in (resolved.program, *resolved.programs.values())
         )
-        self_reported = self._self_reported(resolved)
         declaration = resolved.declaration
         assert declaration.limits is not None
         self.once_ms[step_id] = declaration.limits.once_time_ms or 0
@@ -194,14 +179,12 @@ class _Planner:
             beside: dict[str, Any] | None = None
             for name, raw in given.items():
                 port = declaration.inputs[name]
-                value, carried, open_ = self._bind(raw, port, run)
+                value, carried = self._bind(raw, port, run)
                 if value is _ABSENT:
                     continue
                 values[name] = value
                 hidden.extend(each for each in carried if each not in hidden)
-                beside = beside or (open_[0] if open_ else None)
-            if self_reported:
-                values[SELF_REPORTED] = {"value": True}
+                beside = beside or (carried[0] if carried else None)
             tainted: dict[str, Any] | None = None
             if runs_entrant and beside is not None:
                 tainted = {"beside": beside}
@@ -210,30 +193,17 @@ class _Planner:
                     ({"reads": each} for each in read if self._of(each, run).tainted), None
                 )
             bound = _Bound(values, hidden, tainted)
-            bound.limits, bound.copies = self._item_limits(resolved, values)
+            bound.limits, bound.copies = self._item_limits(resolved, values, {})
+            bound.memory_by = {
+                name: {
+                    option: self._item_limits(resolved, values, {name: option})[0]["memory_mb"]
+                    for option in self.task.entrant[name].offered
+                }
+                for name in self._choosing(resolved, values)
+            }
             self.bound[(step_id, run.id if run is not None else None)] = bound
-        self.output_mb[step_id] = max(
-            bound.limits["output_mb"] for (each, _), bound in self.bound.items() if each == step_id
-        )
-        if (
-            self._entrant_source(given)
-            and COMPILE_ERROR in self._once_outcomes(step_id)
-            and not self._leaks(step_id, resolved.use)
-        ):
+        if self._entrant_source(given):
             self.compiling.add(step_id)
-
-    def _leaks(self, step_id: str, use: str) -> bool:
-        """Whether an item of `step_id` gives a compile error that could say
-        what a hidden file holds: one that runs the entrant's code beside a
-        hidden file, unless the step is `EXEC_USE`, whose compile box sees
-        only the source, and always one that reads a tainted step's output.
-        """
-        return any(
-            each == step_id
-            and bound.tainted is not None
-            and ("reads" in bound.tainted or use != EXEC_USE)
-            for (each, _), bound in self.bound.items()
-        )
 
     def _of(self, step_id: str, run: Any) -> _Bound:
         """The run of `step_id` that `run` reads: its own, or the one run of a
@@ -243,34 +213,29 @@ class _Planner:
             return self.bound[(step_id, None)]
         return self.bound[(step_id, run.id)]
 
-    def _bind(
-        self, raw: object, port: Port, run: Any
-    ) -> tuple[object, list[dict[str, Any]], list[dict[str, Any]]]:
+    def _bind(self, raw: object, port: Port, run: Any) -> tuple[object, list[dict[str, Any]]]:
         """A port's value in `run`, `_ABSENT` for an optional input the task
-        leaves out; the hidden files it carries; and those of them it gives on
-        a port not marked secret.
+        leaves out, and the hidden files it carries.
         """
         if port.type is Type.PROGRAMS:
             assert isinstance(raw, dict)
             programs: dict[str, dict[str, Any]] = {}
             hidden: list[dict[str, Any]] = []
-            open_: list[dict[str, Any]] = []
             inner = port.inputs or {}
             for name, values in raw.items():
                 assert isinstance(values, dict)
                 bound: dict[str, Any] = {}
                 for key, each in values.items():
-                    value, carried, given_open = self._bind(each, inner[key], run)
+                    value, carried = self._bind(each, inner[key], run)
                     if value is _ABSENT:
                         continue
                     bound[key] = value
                     hidden += carried
-                    open_ += given_open
                 programs[str(name)] = bound
-            return {"programs": programs}, hidden, open_
+            return {"programs": programs}, hidden
         if port.type is Type.LINKS:
             assert isinstance(raw, list)
-            return {"links": list(raw)}, [], []
+            return {"links": list(raw)}, []
         if port.type is Type.NAMED_FILES:
             assert isinstance(raw, dict)
             files: dict[str, Any] = {}
@@ -279,9 +244,19 @@ class _Planner:
                 value, carried = self._plain(each, port, run)
                 files[str(name)] = value
                 hidden += carried
-            return {"files": files}, hidden, [] if port.secret else hidden
-        value, hidden = self._plain(raw, port, run)
-        return value, hidden, [] if port.secret else hidden
+            return {"files": files}, hidden
+        if isinstance(raw, list):
+            items: list[Any] = []
+            hidden = []
+            for each in raw:
+                value, carried = self._plain(each, port, run)
+                if value is not _ABSENT:
+                    items.append(value)
+                hidden += carried
+            if not items:
+                return _ABSENT, []
+            return {"items": items}, hidden
+        return self._plain(raw, port, run)
 
     def _plain(self, raw: object, port: Port, run: Any) -> tuple[object, list[dict[str, Any]]]:
         if isinstance(raw, bool) or is_number(raw):
@@ -310,7 +285,6 @@ class _Planner:
         if declared.type in FILES:
             assert isinstance(given, str)
             value = {"task": given}
-            self.given_by.setdefault(given, name)
             return value, [value] if self._hidden(given, name, run) else []
         return {"value": scalar_to_text(given) if port.type is Type.TEXT else given}, []
 
@@ -329,7 +303,7 @@ class _Planner:
         if name in self.task.settings:
             given = self.task.settings[name]
             assert isinstance(given, str | bool) or is_number(given), (
-                "a secret is refused at the save until org secrets exist"
+                "the save refuses a setting that is not text, a number or true/false"
             )
             return given
         return _ABSENT
@@ -338,9 +312,7 @@ class _Planner:
         """Whether entrants are not shown a task file during the contest: one
         under `public/` is served with the statement, and one the input
         `name` gives in `run` is shown when `show` shows that input then, as
-        a setting or as a field of a run entry holding `run`. One a run
-        entry of `first_not_passed` may show is hidden, since which run it
-        shows is not known before the grading.
+        a setting or as a field of a run entry holding `run`.
         """
         if path.startswith(PUBLIC_FOLDER):
             return False
@@ -349,140 +321,139 @@ class _Planner:
         if run is None:
             return True
         for of, fields in picks(self.scoring.show, SHOWN_DURING).items():
-            if name in fields and of != FIRST_NOT_PASSED and run.id in self.task.groups.get(of, ()):
+            if name in fields and run.id in self.task.groups.get(of, ()):
                 return False
         return True
-
-    def _self_reported(self, resolved: ResolvedStep) -> bool:
-        """Whether the entrant's code reaches the step's own program given a
-        manifest, where the primitive takes `self_reported` to say so.
-        """
-        program = resolved.program
-        return (
-            SELF_REPORTED in resolved.declaration.inputs
-            and program.manifest is not None
-            and bool(program.controlled_by & self.entrant)
-        )
 
     def _raising(self, resolved: ResolvedStep, given: Mapping[str, Any]) -> list[str]:
         """The task's inputs a step's time is raised from."""
         found: list[str] = []
         programs = given.get(PROGRAMS)
-        for name, source in resolved.declaration.limits_from.items():
+        for name, sources in resolved.declaration.limits_from.items():
             if name not in BATCH_SCALED:
                 continue
-            if isinstance(source, FromInput):
-                raws = [given.get(source.input)]
-            elif isinstance(source, FromSum | FromMax) and isinstance(programs, dict):
-                key = source.program_input
-                raws = [each.get(key) for each in programs.values() if isinstance(each, dict)]
-            else:
-                raws = []
-            for each in _references_in(raws):
-                if each.kind == "inputs" and each.name not in self.entrant:
-                    found.append(each.name)
+            for source in sources:
+                if isinstance(source, FromInput):
+                    raws = [given.get(source.input)]
+                elif isinstance(source, FromSum | FromMax) and isinstance(programs, dict):
+                    key = source.program_input
+                    raws = [each.get(key) for each in programs.values() if isinstance(each, dict)]
+                else:
+                    raws = []
+                for each in _references_in(raws):
+                    if each.kind == "inputs" and each.name not in self.entrant:
+                        found.append(each.name)
         return list(dict.fromkeys(found))
 
     # Limits
 
+    def _words_of(self, step: str) -> dict[str, tuple[str, ...]] | None:
+        """The words each outcome output of `step` may be, as the plan lists
+        them."""
+        outputs = {**self.checked.steps[step].outputs, **self.task.manifest_outputs.get(step, {})}
+        return _outcome_words(outputs)
+
+    def _choosing(self, resolved: ResolvedStep, inputs: Mapping[str, Any]) -> list[str]:
+        """The entrant's enum inputs a limit of this run follows, through a
+        source's `values`, such as the language its compile needs memory
+        for."""
+        held = inputs.get(PROGRAMS)
+        programs = held["programs"].values() if isinstance(held, dict) else ()
+        found: list[str] = []
+        for sources in resolved.declaration.limits_from.values():
+            for source in sources:
+                if source.values is None:
+                    continue
+                if isinstance(source, FromInput):
+                    raws = [inputs.get(source.input)]
+                else:
+                    raws = [each.get(source.program_input) for each in programs]
+                found += [
+                    raw["entrant"] for raw in raws if isinstance(raw, dict) and "entrant" in raw
+                ]
+        return list(dict.fromkeys(found))
+
+    def _limit_value(self, port: Port, value: object, chosen: Mapping[str, str]) -> Given | None:
+        """What a limit source reads of a port's bound value: its number, or
+        for an enum the words it may be, its own, the entrant's choice in
+        `chosen` or else any option the entrant has, or the words the step
+        that gives it lists."""
+        if not isinstance(value, dict):
+            return None
+        if port.type is Type.ENUM:
+            if set(value) == {"value"}:
+                return frozenset({value["value"]})
+            if "step" in value:
+                return frozenset((self._words_of(value["step"]) or {})[value["output"]])
+            name = value["entrant"]
+            if name in chosen:
+                return frozenset({chosen[name]})
+            return frozenset(self.task.entrant[name].offered)
+        if set(value) == {"value"} and _number(value["value"]):
+            given: Given = value["value"]
+            return given
+        return None
+
+    def _limit_values(
+        self,
+        declaration: PrimitiveDeclaration,
+        inputs: Mapping[str, Any],
+        chosen: Mapping[str, str],
+    ) -> tuple[dict[str, Given], dict[str, dict[str, Given]]]:
+        """What the limit sources read of a run's inputs (`_limit_value`):
+        its own, and each program's of its programs port."""
+        numbers = {
+            name: found
+            for name, value in inputs.items()
+            if name in declaration.inputs
+            and (found := self._limit_value(declaration.inputs[name], value, chosen)) is not None
+        }
+        held = inputs.get(PROGRAMS)
+        given: dict[str, dict[str, Any]] = held["programs"] if isinstance(held, dict) else {}
+        inner = declaration.inputs[PROGRAMS].inputs or {} if given else {}
+        programs = {
+            name: {
+                key: found
+                for key, value in values.items()
+                if (found := self._limit_value(inner[key], value, chosen)) is not None
+            }
+            for name, values in given.items()
+        }
+        return numbers, programs
+
     def _item_limits(
-        self, resolved: ResolvedStep, inputs: Mapping[str, Any]
+        self, resolved: ResolvedStep, inputs: Mapping[str, Any], chosen: Mapping[str, str]
     ) -> tuple[dict[str, int], list[_Copy]]:
-        """One run's limits, raised from its numbers, and for a boxed
-        primitive the files it copies into its boxes, its memory what its
+        """One run's limits, raised from its values, each entrant enum
+        input in `chosen` taken as that option, and the files exec
+        copies into its boxes, its memory what its
         declaration gives, its boxes' memory limits and the room it adds,
         with those files on top, and at least its boxes' memory limits,
-        those files and `PRIMITIVE_ROOM_MB`. A source is compiled in a box
-        of its own, before any run, and the program it makes is what a run
-        box takes, at most `PROGRAM_MB`. The primitive caps its step at
+        those files and exec's room (`exec_room_mb`). A program is compiled in a box
+        of its own, before any run, and what it makes is what a run box
+        takes, at most `PROGRAM_MB`. The primitive caps its step at
         this figure, handed to it in the step's job, and does not work it
         out again.
         """
         declaration = resolved.declaration
-        numbers = {
-            name: value["value"]
-            for name, value in inputs.items()
-            if isinstance(value, dict) and set(value) == {"value"} and _number(value["value"])
-        }
+        numbers, programs = self._limit_values(declaration, inputs, chosen)
+        limits = declaration.item_limits(numbers, programs)
         held = inputs.get(PROGRAMS)
         given: dict[str, dict[str, Any]] = held["programs"] if isinstance(held, dict) else {}
-        programs = {
-            name: {
-                key: value["value"]
-                for key, value in values.items()
-                if set(value) == {"value"} and _number(value["value"])
-            }
-            for name, values in given.items()
-        }
-        limits = declaration.item_limits(numbers, programs)
-        copied = BOXED.get(resolved.use.partition("@")[0])
-        copies: list[_Copy] = []
-        if copied is not None:
-            copies = [
-                copy
-                for values in (inputs, *given.values())
-                for port in copied
-                for copy in (
-                    [_Copy(PROGRAM_MB * 1024, "the compiled program", None)]
-                    if port == SOURCE and port in values
-                    else self._copies(values.get(port))
-                )
-            ]
-            kb = sum(copy.kb for copy in copies)
-            boxes_mb = sum(
-                each[BOX_MEMORY]
-                for each in (numbers, *programs.values())
-                if _number(each.get(BOX_MEMORY))
-            )
-            least = math.ceil(boxes_mb + kb / 1024) + PRIMITIVE_ROOM_MB
-            limits["memory_mb"] = max(limits["memory_mb"] + math.ceil(kb / 1024), least)
+        copies = [
+            _Copy(PROGRAM_MB * 1024, "the compiled program")
+            for values in (inputs, *given.values())
+            if PROGRAM in values
+        ]
+        kb = sum(copy.kb for copy in copies)
+        boxes_mb = sum(
+            box
+            for each in (numbers, *programs.values())
+            if not isinstance(box := each.get(BOX_MEMORY, 0), frozenset)
+        )
+        least = math.ceil(boxes_mb + Decimal(kb) / 1024) + exec_room_mb()
+        limits["memory_mb"] = max(limits["memory_mb"] + math.ceil(kb / 1024), least)
         return limits, copies
-
-    def _copies(self, value: object) -> list[_Copy]:
-        """The files a value copies into a box, each to whole pages: a task
-        or workflow file by its size, an entrant's by the most its input
-        may hold, and an earlier step's by the most that step may write.
-        """
-        if not isinstance(value, dict):
-            return []
-        if "files" in value:
-            return [copy for each in value["files"].values() for copy in self._copies(each)]
-        if "task" in value:
-            given = self.given_by.get(value["task"])
-            return [
-                _Copy(_pages(self.task_files[path].size), f"`{path}`", given)
-                for path in sorted(named_by(self.task_files, value["task"]))
-            ]
-        if "workflow" in value:
-            pin = value.get("pin", 0)
-            files = self.inner_files[pin] if pin else self.workflow_files
-            return [
-                _Copy(_pages(files[path].size), f"the workflow's `{path}`", None)
-                for path in sorted(named_by(files, value["workflow"]))
-            ]
-        if "entrant" in value:
-            name = value["entrant"]
-            part = value["part"] if isinstance(value.get("part"), int) else None
-            return [_Copy(_pages(self._max_size(name, part)), f"the entrant's {name}", name)]
-        if "step" in value:
-            step = value["step"]
-            return [_Copy(self.output_mb[step] * 1024, f"what {step} writes", None)]
-        return []
-
-    def _max_size(self, name: str, part: int | None = None) -> int:
-        """The most a part of an entrant file may hold. A part with its own
-        size uses that; otherwise the input's form, otherwise the default.
-        """
-        entrant = self.task.entrant[name]
-        if entrant.type not in FILES:
-            return 0
-        if (
-            part is not None
-            and entrant.part_details is not None
-            and 1 <= part <= len(entrant.part_details)
-        ):
-            return entrant.part_details[part - 1][1]
-        return entrant.form.max_size or DEFAULT_MAX_SIZE
 
     def _largest(self, name: str) -> int:
         """The most any part of the input may hold, which is what an old
@@ -505,8 +476,21 @@ class _Planner:
 
     # The steps the planner adds
 
+    def reserved(self) -> list[Problem]:
+        """A workflow step named like the steps that build packages at the
+        save (`environment_plan.PACKAGES`)."""
+        return [
+            Problem(
+                path=("workflow",),
+                message=f"The workflow has a step called {step.id}, and a name starting "
+                f"{PACKAGES}- is for the steps that build packages at the save. Rename that step.",
+            )
+            for step in self.workflow.steps
+            if step.id.startswith(f"{PACKAGES}-")
+        ]
+
     def builds(self, exec_: PrimitiveDeclaration) -> list[Problem]:
-        """A `build-<step>` step at the save for each `EXEC_USE` step whose
+        """A `build-<step>` step at the save for each step whose
         source is the task's own: given only the workflow's files, the
         task's settings and words written in, never the entrant's nor an
         input set for each run, so the same for every grading. It compiles that
@@ -517,8 +501,6 @@ class _Planner:
         """
         problems: list[Problem] = []
         for step in self.workflow.steps:
-            if self.checked.steps[step.id].use != EXEC_USE:
-                continue
             given = step.with_.get(PROGRAMS)
             sources = (
                 {f"build-{step.id}-{name}": values for name, values in given.items()}
@@ -548,15 +530,15 @@ class _Planner:
                 inputs: dict[str, Any] = {}
                 for key in BUILT:
                     if key in values:
-                        value, _ = self._plain(values[key], ports[key], None)
+                        value, _ = self._bind(values[key], ports[key], None)
                         if value is not _ABSENT:
                             inputs[key] = value
-                if SOURCE in inputs:
+                if PROGRAM in inputs:
                     self._build(build, exec_, inputs, None)
         return problems
 
     def _entrant_source(self, given: Mapping[str, Any]) -> bool:
-        """Whether a `source` the step gives, its own or a program's of its
+        """Whether a `program` the step gives, its own or a program's of its
         programs port, reads an entrant input, directly or through an
         earlier step that does: the code a compile error of the step is the
         entrant's.
@@ -564,8 +546,8 @@ class _Planner:
         programs = given.get(PROGRAMS)
         held = programs.values() if isinstance(programs, dict) else ()
         sources = [
-            given.get(SOURCE),
-            *(each.get(SOURCE) for each in held if isinstance(each, dict)),
+            given.get(PROGRAM),
+            *(each.get(PROGRAM) for each in held if isinstance(each, dict)),
         ]
         return any(
             (each.kind == "inputs" and each.name in self.entrant)
@@ -574,18 +556,13 @@ class _Planner:
         )
 
     def once_problems(self) -> list[Problem]:
-        """A step whose declaration gives an output or an outcome the same
-        for every item of a batch, given a `source`, `language` or `entry`,
-        its own or a program's, that differs by run: its batch would build
-        programs that differ, and tell the first one's for all of them.
+        """A step given a `program`, `language` or `entry`, its own or a
+        program's, that differs by run: it compiles once for every item of a
+        batch, so its batch would build programs that differ, and tell the
+        first one's for all of them.
         """
         problems: list[Problem] = []
         for step in self.workflow.steps:
-            outputs = self.checked.steps[step.id].outputs
-            if not self._once_outcomes(step.id) and not any(
-                port.once is True for port in outputs.values()
-            ):
-                continue
             programs = step.with_.get(PROGRAMS)
             held = (
                 [each for each in programs.values() if isinstance(each, dict)]
@@ -601,7 +578,7 @@ class _Planner:
                 problems.append(
                     Problem(
                         path=("workflow",),
-                        message=f"{step.id} is given a source, language or entry that differs by "
+                        message=f"{step.id} is given a program, language or entry that differs by "
                         "run, but tells its compile once for every run. Give it one the same for "
                         "every run.",
                     )
@@ -609,11 +586,11 @@ class _Planner:
         return problems
 
     def _own_source(self, given: Mapping[str, Any]) -> bool:
-        """Whether a program's `source`, `language` and `entry`, as the
+        """Whether a program's `program`, `language` and `entry`, as the
         workflow gives them, are the task's own: they read no step, no
         entrant input and no input set for each run."""
         found = _references_in([given.get(key) for key in BUILT])
-        return SOURCE in given and all(
+        return PROGRAM in given and all(
             each.kind == "workflow"
             or (each.kind == "inputs" and each.name not in self.entrant | self.repeated)
             for each in found
@@ -625,25 +602,13 @@ class _Planner:
         """The step `step`, done once at the save, compiling `inputs` with
         the `build` form of `exec_`, for the value `value` when it is that
         value's program's."""
-        stepped = exec_.for_step(tuple(inputs), EXEC_USE)
-        assert isinstance(stepped, PrimitiveDeclaration) and stepped.limits is not None
-        self.bound[(step, None)] = _Bound(inputs, [], None, stepped.item_limits({}))
+        named = {"value": {"name": value}} if value is not None else {}
+        stepped, self.program_steps[step] = save_build(exec_, inputs, folders=(PROGRAM,), **named)
+        assert stepped.limits is not None
+        numbers, _ = self._limit_values(stepped, inputs, {})
+        self.bound[(step, None)] = _Bound(inputs, [], None, stepped.item_limits(numbers))
         self.raising[step] = []
         self.once_ms[step] = stepped.limits.once_time_ms or 0
-        self.program_steps[step] = RunStep.model_validate(
-            {
-                "class": "save_once",
-                "primitive": EXEC_USE,
-                "image": stepped.image,
-                "network": stepped.network,
-                "cache": stepped.cache,
-                "boxes": 1,
-                "outputs": _declared(stepped),
-                "folders": (SOURCE,),
-                **({"value": {"name": value}} if value is not None else {}),
-                "inputs": inputs,
-            }
-        )
 
     def programs(self, exec_: PrimitiveDeclaration) -> list[Problem]:
         """The two steps of each value's `exec` program: `build-<value>`,
@@ -676,29 +641,29 @@ class _Planner:
                     )
                 )
                 continue
-            source = {SOURCE: {"task": program.folder}, "language": {"value": program.language}}
+            source = {
+                PROGRAM: {"items": [{"task": program.folder}]},
+                "language": {"value": program.language},
+            }
             self._build(f"build-{name}", exec_, source, name)
+            limited: dict[str, int | Decimal] = {"memory_limit": program.memory_limit}
+            if program.time_limit is not None:
+                limited["cpu_time_limit"] = program.time_limit
             inputs: dict[str, Any] = {
                 **source,
-                "files": {"files": {RUNS_FILE: {"runs": list(ids)}}},
+                "data": {"files": {RUNS_FILE: {"runs": list(ids)}}},
                 "manifest": {"task": program.manifest},
-                "time_limit": {"value": program.time_limit},
-                "memory_limit": {"value": program.memory_limit},
+                **{name: {"value": limit} for name, limit in limited.items()},
             }
             run = exec_.for_step(tuple(inputs), EXEC_USE)
             assert isinstance(run, PrimitiveDeclaration) and run.limits is not None
             copies = [
-                _Copy(PROGRAM_MB * 1024, f"the program of {name}", None),
-                _Copy(_pages(self.task_files[program.manifest].size), program.manifest, None),
-                _Copy(RUN_ENTRY_KB * len(ids), f"the runs {name} reads", None),
+                _Copy(PROGRAM_MB * 1024, f"the program of {name}"),
+                _Copy(_pages(self.task_files[program.manifest].size), program.manifest),
             ]
-            limits = run.item_limits(
-                {"time_limit": program.time_limit, "memory_limit": program.memory_limit}
-            )
+            limits = run.item_limits(self._limit_values(run, inputs, {})[0])
             kb = sum(copy.kb for copy in copies)
-            least = (
-                math.ceil(Decimal(program.memory_limit) + Decimal(kb) / 1024) + PRIMITIVE_ROOM_MB
-            )
+            least = math.ceil(Decimal(program.memory_limit) + Decimal(kb) / 1024) + exec_room_mb()
             limits["memory_mb"] = max(limits["memory_mb"] + math.ceil(kb / 1024), least)
             self.bound[(f"exec-{name}", None)] = _Bound(inputs, [], None, limits, copies)
             self.raising[f"exec-{name}"] = []
@@ -706,13 +671,11 @@ class _Planner:
             self.program_steps[f"exec-{name}"] = RunStep.model_validate(
                 {
                     "class": "grading_once",
-                    "primitive": EXEC_USE,
-                    "image": run.image,
-                    "network": run.network,
                     "cache": run.cache,
                     "boxes": 1,
                     "outputs": {**_declared(run), program.report: Type.NUMBER.value},
-                    "folders": (SOURCE,),
+                    "words": _outcome_words(run.outputs),
+                    "folders": (PROGRAM,),
                     "value": {"name": name, "report": program.report},
                     "inputs": inputs,
                 }
@@ -729,12 +692,12 @@ class _Planner:
         """
         runs = tuple(run.id for run in self.task.runs)
         builds = tuple(
-            PipelineStep(name=step, step=step, limits=self._limits(step, None))
+            PipelineStep(step=step, limits=self._limits(step, None))
             for step, made in self.program_steps.items()
             if made.value is None or made.value.report is None
         )
         scores = tuple(
-            PipelineStep(name=step, step=step, limits=self._limits(step, None))
+            PipelineStep(step=step, limits=self._limits(step, None))
             for step, made in self.program_steps.items()
             if made.value is not None and made.value.report is not None
         )
@@ -771,20 +734,15 @@ class _Planner:
         holds, each with the runs it holds of it, in the workflow's order,
         which they run in: a step reads only the steps before it.
         """
-        made: list[PipelineStep] = []
-        for step_id, runs in held:
-            declaration = self.checked.steps[step_id].declaration
-            if runs is None or declaration.batch:
-                groups: list[tuple[str, tuple[str, ...] | None]] = [(step_id, runs)]
-            else:
-                groups = [(f"{step_id}.{run}", (run,)) for run in runs]
-            made += [
-                PipelineStep(
-                    name=name, step=step_id, runs=group, limits=self._limits(step_id, group)
-                )
-                for name, group in groups
-            ]
-        return tuple(made)
+        return tuple(
+            PipelineStep(
+                step=step_id,
+                runs=runs,
+                limits=self._limits(step_id, runs),
+                memory_by=self._memory_by(step_id, runs),
+            )
+            for step_id, runs in held
+        )
 
     def _limits(self, step_id: str, runs: tuple[str, ...] | None) -> StepLimits:
         """A container's limits over the runs it holds: time summed, with
@@ -801,10 +759,28 @@ class _Planner:
         limits["time_ms"] += self.once_ms.get(step_id, 0)
         return StepLimits(**limits)
 
+    def _memory_by(self, step_id: str, runs: tuple[str, ...] | None) -> dict[str, dict[str, int]]:
+        """A container's memory over the runs it holds, the most of any, by
+        the option of each entrant enum input a limit follows."""
+        items = [self.bound[(step_id, run)] for run in (runs or (None,))]
+        names = dict.fromkeys(name for item in items for name in item.memory_by)
+        return {
+            name: {
+                option: max(
+                    item.memory_by[name][option]
+                    if name in item.memory_by
+                    else item.limits["memory_mb"]
+                    for item in items
+                )
+                for option in self.task.entrant[name].offered
+            }
+            for name in names
+        }
+
     def fit(self, pipelines: Mapping[PipelineKind, Sequence[PipelineStep]]) -> list[Problem]:
         """Each pipeline within the run ceiling, refused at what raises its
         longest step's time, and each step's memory, with the files it
-        copies, on the machine, refused at what gives its largest file.
+        copies, on the machine.
         """
         problems: list[Problem] = []
         ceiling = WALL_CEILING.total_seconds()
@@ -819,7 +795,7 @@ class _Planner:
                     path=self._where(raised[0]) if raised else ("workflow",),
                     message=f"{PIPELINE_WORDS[kind]} take {math.ceil(total / 60)} minutes, but a "
                     f"pipeline may take at most {int(ceiling // 60)}. The longest, "
-                    f"{longest.name}, takes {math.ceil(longest.limits.time_ms / 60_000)}.",
+                    f"{longest.step}, takes {math.ceil(longest.limits.time_ms / 60_000)}.",
                 )
             )
         told: set[str] = set()
@@ -829,6 +805,10 @@ class _Planner:
                 if wanted <= self.machine.memory_mb or step.step in told:
                     continue
                 told.add(step.step)
+                chosen = self._chosen_problem(step)
+                if chosen is not None:
+                    problems.append(chosen)
+                    continue
                 copies = [
                     copy
                     for run in step.runs or (None,)
@@ -842,15 +822,29 @@ class _Planner:
                 )
                 problems.append(
                     Problem(
-                        path=self._where(largest.input)
-                        if largest is not None and largest.input is not None
-                        else ("workflow",),
+                        path=("workflow",),
                         message=f"The step {step.step} needs {wanted} MB of memory, with the "
                         f"files it copies in beside its programs{such} but no machine this task "
                         f"may run on has more than {self.machine.memory_mb}.",
                     )
                 )
         return problems
+
+    def _chosen_problem(self, step: PipelineStep) -> Problem | None:
+        """A step too big only for some options the entrant may choose, such
+        as a language whose compile needs more than any machine has,
+        refused at the input that offers them."""
+        for name, by in step.memory_by.items():
+            over = [option for option, mb in by.items() if mb > self.machine.memory_mb]
+            if over and len(over) < len(by):
+                return Problem(
+                    path=self._where(name),
+                    message=f"The step {step.step} needs {max(by[each] for each in over)} MB of "
+                    f"memory when {name} is {' or '.join(over)}, but no machine this task may "
+                    f"run on has more than {self.machine.memory_mb}. Offer only the options "
+                    "it holds.",
+                )
+        return None
 
     def _where(self, name: str) -> Path:
         """Where in the request the task fills an input."""
@@ -961,8 +955,7 @@ class _Planner:
     def _shown(self) -> Iterable[tuple[str, Path, str, set[str]]]:
         """Each value and run entry showing results that `show` lists during
         the contest, with its moment, where in that moment's lists it is,
-        its name and the runs it reads: a run entry's own, and every run for
-        `first_not_passed`.
+        its name and the runs it reads: a run entry's own.
         """
         columns = self.task.columns
         for time in SHOWN_DURING:
@@ -971,8 +964,7 @@ class _Planner:
                 yield time, ("values", index), entry, self._runs_read(entry)
             for index, each in enumerate(shown.runs):
                 if results(each.of, each.fields, columns):
-                    of = ALL if each.of == FIRST_NOT_PASSED else each.of
-                    yield time, ("runs", index), each.of, set(self.task.groups.get(of, ()))
+                    yield time, ("runs", index), each.of, set(self.task.groups.get(each.of, ()))
 
     def _runs_read(self, entry: str) -> set[str]:
         if entry in self.task.values.reads:
@@ -988,21 +980,16 @@ class _Planner:
             resolved = self.checked.steps[step.id]
             declaration = resolved.declaration
             kind = self.classes[step.id]
-            boxed = resolved.use.partition("@")[0]
+            outputs = {**resolved.outputs, **self.task.manifest_outputs.get(step.id, {})}
             common: dict[str, Any] = {
                 "class": kind,
-                "primitive": resolved.use,
-                "image": self.images[step.id],
-                "network": declaration.network,
                 "cache": declaration.cache,
-                "boxes": (len(resolved.programs) or 1) if boxed in BOXED else None,
+                "boxes": len(resolved.programs) or 1,
                 "outputs": {
                     f"{name}?" if port.optional else name: port.type.value
-                    for name, port in {
-                        **resolved.outputs,
-                        **self.task.manifest_outputs.get(step.id, {}),
-                    }.items()
+                    for name, port in outputs.items()
                 },
+                "words": self._words_of(step.id),
                 "folders": tuple(
                     sorted(
                         name
@@ -1011,7 +998,6 @@ class _Planner:
                     )
                 )
                 or None,
-                "self_reported": True if self._self_reported(resolved) else None,
                 "compiled": True if step.id in self.compiling else None,
             }
             if kind in ONCE:
@@ -1057,7 +1043,7 @@ class _Planner:
             if resolved is None:
                 key = f"{report.program}.{report.output}" if report.program else report.output
                 resolved = self.task.manifest_outputs.get(report.step, {}).get(key)
-            if resolved is not None and resolved.type not in (Type.NUMBER, Type.TEXT):
+            if resolved is not None and resolved.type not in COLUMN_TYPES:
                 continue
             number = resolved is not None and resolved.type is Type.NUMBER
             found[name] = ReportEntry(
@@ -1066,5 +1052,6 @@ class _Planner:
                 better=resolved.better if number and resolved is not None else None,
                 at_least=resolved.at_least if number and resolved is not None else None,
                 at_most=resolved.at_most if number and resolved is not None else None,
+                outcomes=resolved.outcomes if resolved is not None else None,
             )
         return found

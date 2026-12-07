@@ -18,7 +18,6 @@ from forge.domain.errors import (
     WorkflowOwner,
 )
 from forge.domain.identity import AsUser, User
-from forge.domain.names import is_service_account
 from forge.domain.roles import Role, RoleGrant
 from forge.domain.sessions import Session, is_fresh
 from forge.log import get_logger
@@ -35,14 +34,10 @@ log = get_logger(__name__)
 async def create(ctx: Context, username: str, *, email: str) -> tuple[User, str]:
     """Make a person's account at the host, for the operator, and return it
     with its first password, which is shown once and must be changed at the
-    first sign-in. A name reserved for service accounts is refused.
+    first sign-in.
     """
     if not username.strip():
         raise InvalidName("Give a username.")
-    if is_service_account(username):
-        raise InvalidName(
-            f"{username!r} is kept for org service accounts. Choose another username."
-        )
     password = new_password()
     user = await ctx.forge.identity.create_user(
         username, email, password, must_change_password=True

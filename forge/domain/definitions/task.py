@@ -73,8 +73,6 @@ TITLE_MOST = 60
 
 
 def _row_value_problem(value: object) -> str | None:
-    if isinstance(value, dict) and "secret" in value:
-        return "A secret is given once, in inputs, never in a run, so a run's key never shows it."
     if value is None or isinstance(value, list | dict):
         return (
             "Give text, a number, true or false, a file or folder in the task, or a part's "
@@ -121,8 +119,8 @@ other, since a release may come before the deadline."""
 
 
 class ShownRuns(Model):
-    """One entry of a moment's `runs`: the runs it picks, `of` a group, `all`
-    or `first_not_passed`, and the `fields` it shows of each, each a run's
+    """One entry of a moment's `runs`: the runs it picks, `of` a group or
+    `all`, and the `fields` it shows of each, each a run's
     own input (a column of `runs`) or one of its outputs, by its name.
     """
 
@@ -187,8 +185,8 @@ class Check(Model):
     """One of a task's `checks` (SIMPLER-CORE.md 9.6): a made-up
     submission, `submit`, giving each entrant input by its name, a task
     path for a file or folder, a list of them in part order for one given
-    in parts, a value otherwise; and what it must get, `expect`: a
-    `verdict` every run must get, a number or text for each value named, or both.
+    in parts, a value otherwise; and what it must get, `expect`: a number
+    or text for each value named.
     What each names is checked against the task at its save
     (`forge.domain.checks`).
     """

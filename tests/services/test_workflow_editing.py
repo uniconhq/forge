@@ -17,15 +17,15 @@ from forge.domain.ci_files.main_file import MAIN_FILE, REFERENCE_IN_LIST
 from forge.domain.errors import Conflict, Forbidden, InvalidName, NotFound
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import WorkflowId
+from forge.domain.primitives import exec_declaration
 from forge.domain.program_manifest import MAX_MANIFEST, TOO_LARGE
 from forge.domain.roles import Role, Scope
-from forge.domain.run_plan import RETIRED
 from forge.domain.sessions import Session
 from forge.domain.workflow_definition import VALUES_FILE, parse_workflow_ref
 from forge.domain.yaml_models import InvalidDefinition, path_text
 from forge.runtime.setup import Setup
 from forge.services import primitives, workflows
-from forge.testing import CLASSIC, PRIMITIVES, RUN_WORKFLOWS, request_of, workflow_files
+from forge.testing import CLASSIC, RUN_WORKFLOWS, request_of, workflow_files
 from tests.conftest import sibling
 from tests.services.conftest import Acme, signed_in
 
@@ -41,7 +41,7 @@ def _changed(change: Any) -> dict[str, Any]:
 
 
 BROKEN_REFERENCE = _changed(
-    lambda r: r["steps"][1]["with"]["files"].update(output="${{ steps.solver.output }}")
+    lambda r: r["steps"][1]["with"]["data"].update(output="${{ steps.solver.output }}")
 )
 
 
@@ -90,7 +90,7 @@ async def test_the_owner_reads_the_draft_saves_it_and_versions_it(setup: Setup, 
     assert page.editable is True
     assert page.versions == ()
     edited = copy.deepcopy(draft.request)
-    edited["steps"][1]["with"]["time_limit"] = 4
+    edited["steps"][1]["with"]["cpu_time_limit"] = 4
     saved = await workflows.save(setup, bob, "bob", "tuned", edited, draft.token)
 
     assert saved.request == edited
@@ -100,7 +100,7 @@ async def test_the_owner_reads_the_draft_saves_it_and_versions_it(setup: Setup, 
     assert repo.history[-1].author_id == 8
     assert await workflows.create_version(setup, bob, "bob", "tuned", "v1") == "v1"
     later = copy.deepcopy(edited)
-    later["steps"][1]["with"]["time_limit"] = 5
+    later["steps"][1]["with"]["cpu_time_limit"] = 5
     await workflows.save(setup, bob, "bob", "tuned", later, saved.token)
 
     assert (await workflows.read_version(setup, bob, "bob/tuned@v1")).request == edited
@@ -131,7 +131,7 @@ async def test_a_draft_with_problems_saves_and_its_version_is_refused_at_each_pa
 
     assert refused.value.errors == [
         {
-            "path": ("steps", 1, "with", "files", "output"),
+            "path": ("steps", 1, "with", "data", "output"),
             "message": "There is no step called solver before this one.",
         }
     ]
@@ -213,7 +213,7 @@ async def test_a_bad_step_reference_is_named_at_its_path(setup: Setup, acme: Acm
 
     assert found == (
         {
-            "path": ("steps", 1, "with", "files", "output"),
+            "path": ("steps", 1, "with", "data", "output"),
             "message": "There is no step called solver before this one.",
         },
     )
@@ -222,11 +222,11 @@ async def test_a_bad_step_reference_is_named_at_its_path(setup: Setup, acme: Acm
 
 async def test_a_check_names_what_a_draft_save_refuses(setup: Setup, acme: Acme) -> None:
     bob = await signed_in(setup, acme.fake, 8)
-    listed = _changed(lambda r: r["steps"][0]["with"].update(args=["${{ inputs.code }}"]))
+    listed = _changed(lambda r: r["steps"][0]["with"].update(entry=["${{ inputs.code }}"]))
 
     found = await workflows.check(setup, bob, listed)
 
-    assert {"path": ("steps", 0, "with", "args", 0), "message": REFERENCE_IN_LIST} in found
+    assert {"path": ("steps", 0, "with", "entry", 0), "message": REFERENCE_IN_LIST} in found
 
 
 async def test_a_unit_on_an_input_that_is_no_number_is_refused_by_a_check_and_a_version(
@@ -489,49 +489,34 @@ async def test_the_list_leaves_other_peoples_public_workflows_to_the_marketplace
     assert await workflows.read_version(setup, bob, "unicon/classic@v6")
 
 
-async def test_a_primitive_version_with_no_declaration_is_listed_with_why(
+async def test_the_palette_lists_exec_alone_and_a_step_naming_a_version_of_it_is_refused(
     setup: Setup, acme: Acme
 ) -> None:
+    """exec has no version: the palette lists it as forge ships it, and a
+    `use:` naming a version of it names no primitive or workflow."""
     bob = await signed_in(setup, acme.fake, 8)
-    repo = acme.fake.state.repos[("unicon", "exec.primitive")]
-    acme.fake.state.commit(repo, {"primitive.yaml": None}, "empty", None)
-    acme.fake.state.create_version(PLATFORM, repo, "v5")
 
-    listed = await primitives.listing(setup, bob)
+    [listed] = await primitives.listing(setup, bob)
 
-    empty = next(found for found in listed if found.ref == "unicon/exec@v5")
-    assert (empty.declaration, empty.problem) == (
-        None,
-        "Unicon cannot read the settings of unicon/exec@v5.",
+    assert (listed.ref, listed.name, listed.declaration) == (
+        "unicon/exec",
+        "exec",
+        exec_declaration(),
     )
-    assert any(found.ref == "unicon/exec@v4" and found.declaration for found in listed)
-
-
-async def test_a_retired_primitive_version_is_listed_with_why_and_refused_by_a_check(
-    setup: Setup, acme: Acme
-) -> None:
-    """A forge that was never reset still holds compile and exec@v1: the
-    palette lists each with no declaration and the words a step naming it
-    is refused with, which a check of a workflow using either gives."""
-    bob = await signed_in(setup, acme.fake, 8)
-    exec_v2 = PRIMITIVES["unicon/exec@v4"]
-    acme.fake.primitives.add("compile", {"v3": exec_v2})
-    acme.fake.primitives.add("exec", {"v1": exec_v2})
-
-    listed = await primitives.listing(setup, bob)
-
-    for ref in ("unicon/compile@v3", "unicon/exec@v1"):
-        found = next(each for each in listed if each.ref == ref)
-        assert (found.declaration, found.problem) == (None, RETIRED)
-    assert RETIRED == (
-        "unicon/compile and unicon/exec@v1, unicon/exec@v2 and unicon/exec@v3 are retired; "
-        "use unicon/exec@v4."
+    versioned = _changed(lambda r: r["steps"][0].update(use="unicon/exec@v4"))
+    # Only exec's own ports take a list of references, so a draft refuses
+    # the program's first.
+    assert await workflows.check(setup, bob, versioned) == (
+        {"path": ("steps", 0, "with", "program", 0), "message": REFERENCE_IN_LIST},
     )
-    for use in ("unicon/compile@v3", "unicon/exec@v1", "unicon/exec@v3"):
-        retired = _changed(lambda r, use=use: r["steps"][0].update(use=use))
-        assert await workflows.check(setup, bob, retired) == (
-            {"path": ("steps", 0, "use"), "message": RETIRED},
-        )
+    versioned["steps"][0]["with"]["program"] = "${{ inputs.code }}"
+    assert await workflows.check(setup, bob, versioned) == (
+        {
+            "path": ("steps", 0, "use"),
+            "message": "Unicon cannot open unicon/exec@v4: "
+            "there is no such primitive or workflow at that version.",
+        },
+    )
 
 
 async def test_a_capitalised_username_lists_and_opens_its_workflows_in_lower_case(
@@ -645,7 +630,10 @@ async def test_a_run_workflows_path_its_commit_lacks_is_refused_by_a_version_alo
         await workflows.create_version(setup, bob, "bob", "tuned", "v1")
 
     assert refused.value.errors == [
-        {"path": ("steps", 1, "with", "source"), "message": "The workflow has no folder diff/."},
+        {
+            "path": ("steps", 1, "with", "program", 0),
+            "message": "The workflow has no folder diff/.",
+        },
         {
             "path": ("steps", 1, "with", "manifest"),
             "message": "The workflow has no file diff/program.yaml.",

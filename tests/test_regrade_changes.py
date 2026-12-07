@@ -1,23 +1,28 @@
 """What a regrade did to one submission, without a database (#448,
 TASK-FORMAT.md section 3.5): a finished result beside an earlier one is
 unchanged, and with nothing to compare it is newly graded; what changed is
-said by its values and its runs' verdicts.
+said by its values.
 """
 
+import uuid
 from datetime import UTC, datetime
+from fractions import Fraction
 from types import SimpleNamespace
 from typing import cast
 
+from forge.domain.definitions.leaderboard_settings import LeaderboardAudience
 from forge.domain.ids import PublicationId, VersionId
+from forge.domain.leaderboards import Header, LeaderboardCell, LeaderboardView, LeaderboardViewRow
+from forge.domain.names import EntrantOwner
 from forge.domain.publication_record import Publication
 from forge.domain.regrades import (
-    VERDICTS_SHOWN,
     ChangeKind,
     RegradeCause,
-    VerdictChange,
+    ValueChange,
     change_of,
     counted,
     counted_under,
+    leaderboard_diff,
     run_changes,
 )
 from forge.domain.run_results import Worked
@@ -59,22 +64,97 @@ def test_a_result_counted_under_the_latest_publication_before_the_regrade() -> N
     )
 
 
-def _worked(verdicts: dict[str, str]) -> Worked:
-    """A grading worked out with no value, each run getting its verdict."""
-    read = {run: SimpleNamespace(verdict=verdict) for run, verdict in verdicts.items()}
-    return cast(Worked, SimpleNamespace(outcomes={}, grading=SimpleNamespace(read=read)))
+def _worked(**values: object) -> Worked:
+    """A grading worked out to `values`: a number, a text, or "waiting"."""
+    outcomes = {
+        name: SimpleNamespace(
+            number=Fraction(each) if isinstance(each, int) else None,
+            text=each if isinstance(each, str) and each != "waiting" else None,
+            waiting=each == "waiting",
+        )
+        for name, each in values.items()
+    }
+    return cast(Worked, SimpleNamespace(outcomes=outcomes))
 
 
-def test_every_run_changing_alike_is_one_line_and_many_runs_are_counted() -> None:
-    every = {f"r{n}": "accepted" for n in range(1, 1001)}
-    alike = run_changes(_worked(every), _worked(dict.fromkeys(every, "compile_error")))
-    some = run_changes(
-        _worked(every), _worked({**every, **{f"r{n}": "wrong_answer" for n in range(2, 60, 2)}})
+def test_a_regrade_names_each_value_that_moved_in_the_tasks_order() -> None:
+    before = _worked(same=1, score=1, verdict="accepted", held=2, gone=3)
+    after = _worked(same=1, score=0, verdict="wrong", held="waiting", added=4)
+
+    assert run_changes(before, after, {}, {}) == (
+        ValueChange("score", Fraction(1), Fraction(0), False, None, None),
+        ValueChange("verdict", None, None, False, "accepted", "wrong"),
+        ValueChange("held", Fraction(2), None, True, None, None),
+        ValueChange("added", None, Fraction(4), False, None, None),
+        ValueChange("gone", Fraction(3), None, False, None, None),
     )
-    one = run_changes(_worked({"r1": "accepted"}), _worked({"r1": "wrong_answer"}))
+    assert run_changes(None, _worked(score=1), {}, {}) == (
+        ValueChange("score", None, Fraction(1), False, None, None),
+    )
 
-    assert alike.verdicts == (VerdictChange(None, "accepted", "compile_error", 1000),)
-    assert alike.more_verdicts == 0
-    assert [each.run for each in some.verdicts] == [f"r{n}" for n in range(2, 42, 2)]
-    assert len(some.verdicts) == VERDICTS_SHOWN and some.more_verdicts == 9
-    assert one.verdicts == (VerdictChange("r1", "accepted", "wrong_answer"),)
+
+def test_a_regrade_tells_a_value_giving_an_outcome_columns_word_as_its_outcome() -> None:
+    colours = {"verdict": {"accepted": "green", "wrong": "red"}}
+    before, after = _worked(verdict="accepted"), _worked(verdict="wrong")
+
+    assert run_changes(before, after, colours, colours) == (
+        ValueChange(
+            "verdict",
+            None,
+            None,
+            outcome_before={"word": "accepted", "colour": "green"},
+            outcome_after={"word": "wrong", "colour": "red"},
+        ),
+    )
+    # A publication that only recolours the word changes nothing.
+    recoloured = {"verdict": {"accepted": "blue"}}
+    assert run_changes(before, before, colours, recoloured) == ()
+    assert run_changes(before, after, colours, recoloured) == (
+        ValueChange(
+            "verdict",
+            None,
+            None,
+            outcome_before={"word": "accepted", "colour": "green"},
+            outcome_after={"word": "wrong", "colour": "grey"},
+        ),
+    )
+
+
+def _board(word: str, colour: str | None = None) -> LeaderboardView:
+    owner = EntrantOwner(uuid.UUID(int=1))
+    colour = colour or {"accepted": "green", "wrong_answer": "red"}[word]
+    cell = LeaderboardCell("verdict", None, outcome={"word": word, "colour": colour})
+    return LeaderboardView(
+        "board",
+        "Board",
+        cast(LeaderboardAudience, None),
+        (Header("verdict"),),
+        (),
+        (LeaderboardViewRow(owner, "ada", None, (cell,)),),
+    )
+
+
+def test_a_regrade_turning_one_outcome_word_into_another_shows_both_with_their_colours() -> None:
+    diff = leaderboard_diff(_board("accepted"), _board("wrong_answer"), {})
+
+    [row] = diff.rows
+    [cell] = row.cells
+    assert (cell.outcome_before, cell.outcome_after) == (
+        {"word": "accepted", "colour": "green"},
+        {"word": "wrong_answer", "colour": "red"},
+    )
+    assert (cell.text_before, cell.text_after) == (None, None)
+    assert cell.changed
+    [same] = leaderboard_diff(_board("accepted"), _board("accepted"), {}).rows[0].cells
+    assert not same.changed
+
+
+def test_a_regrade_that_only_recolours_a_cells_word_lists_no_change_for_it() -> None:
+    [cell] = leaderboard_diff(_board("accepted"), _board("accepted", "blue"), {}).rows[0].cells
+
+    # Each side is still drawn in its own publication's colour.
+    assert (cell.outcome_before, cell.outcome_after) == (
+        {"word": "accepted", "colour": "green"},
+        {"word": "accepted", "colour": "blue"},
+    )
+    assert not cell.changed

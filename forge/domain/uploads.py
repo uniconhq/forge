@@ -25,8 +25,8 @@ names for a folder input (`forge.domain.submissions.path_problem`).
 
 Content the platform writes from someone's typed text is never a pointer,
 and nobody may write a place's own rules about which of its files are large
-ones (`refuse_pointer`); only the platform lists a submission's pointers
-(`attributes_text`). A pointer names bytes by their hash alone,
+ones (`refuse_pointer`); only the platform lists a submission's and a
+task's pointers (`attributes_text`). A pointer names bytes by their hash alone,
 and a grading machine's checkout serves one from the org's shared store
 without asking the forge, so text that happens to parse as a pointer would
 read another run's file. Every pointer in every place is one the platform
@@ -171,10 +171,14 @@ def upload_info(content: bytes) -> UploadInfo | None:
 
 ATTRIBUTES_FILE = ".gitattributes"
 """The file git reads a place's own rules about its files from. A
-submission's lists its pointers, so its checkout gets the real files. The
-forge's file API applies the rules as they stand at each file it writes, so
-a pointer written under an `lfs` rule is stored as a second object: the list
-is removed before a submission's files are written and written after them."""
+submission's and a task's list their pointers, so a job's checkout of either
+gets the real files. The forge's file API applies the rules as they stand at
+each file it writes, so a pointer written under an `lfs` rule is stored as a
+second object: the list is removed before a submission's files are written
+and written after them, and a task's save that carries the list takes it
+out before its files and puts it back after them. A workflow's lists none:
+a job reads another repository's large files without its token
+(`forge.domain.ci_files.jobs.LFS_PULL`)."""
 
 
 QUOTED = {
@@ -189,10 +193,13 @@ for the pattern, then that and a quote escaped again for git's C quoting."""
 def attributes_text(paths: Iterable[str]) -> bytes:
     """The `.gitattributes` naming each path as a large file. Each path is
     quoted, so a space stays in it, with git's glob characters escaped, so
-    it names that one file."""
+    it names that one file. A path starting with `!` is escaped too, since
+    git reads an unescaped `!` as a pattern that excludes the file."""
     lines = []
     for path in sorted(paths):
         escaped = "".join(QUOTED.get(character, character) for character in path)
+        if path.startswith("!"):
+            escaped = "\\\\" + escaped
         lines.append(f'"{escaped}" filter=lfs diff=lfs merge=lfs -text\n')
     return "".join(lines).encode()
 

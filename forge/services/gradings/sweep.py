@@ -9,8 +9,8 @@ someone else holds it (`FOR UPDATE SKIP LOCKED`) and records what it read
 if the row has not moved meanwhile, so two passes never settle one row
 twice and one row that fails undoes no other's. A row ends in
 `system_error` when it was `queued` past `START_WAIT`, when its run ended
-never begun (`NEVER_BEGAN`), when the CI no longer has it (`GONE`), when
-the org's account is not ready, or when the CI or the store refuses it.
+never begun (`NEVER_BEGAN`), when the CI no longer has it (`GONE`), or
+when the CI or the store refuses it.
 The CI times each job; the sweep times none. While the CI or the store
 does not answer, a row waits (Open question 35).
 
@@ -18,7 +18,8 @@ Then each latest attempt that ended in `system_error` within
 `RETRY_CATCH_UP` and was not itself the platform's retry is noticed
 (`notice`), so its retry by itself starts; and each save row that waits
 for its checks' score rows is finished once they have ended
-(`run_read.scored`).
+(`run_read.scored`). Last, the token of every grading that has ended is
+deleted, so one whose grading ended while forge was down goes too.
 """
 
 import asyncio
@@ -45,11 +46,9 @@ from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import ActionSetup, Context
 from forge.runtime.held import setup_or_held
-from forge.services import org_accounts, run_read
-from forge.services.credentials import CannotDecrypt
-from forge.services.gradings.lookups import changed, find, finish, org_of, scored_ended
+from forge.services import run_read
+from forge.services.gradings.lookups import changed, find, finish, scored_ended
 from forge.services.gradings.records import (
-    ACCOUNT_NOT_READY,
     REFUSED,
     RETRY_CATCH_UP,
     UNREAD_RUN,
@@ -60,6 +59,8 @@ log = get_logger(__name__)
 
 SWEEP_EVERY = timedelta(minutes=1)
 ASKED_STATUSES = (GradingStatus.DISPATCHED, GradingStatus.RUNNING)
+LIVE_STATUSES = (GradingStatus.QUEUED, *ASKED_STATUSES)
+"""The statuses of a grading whose token is kept."""
 ASKED = and_(Grading.status.in_(ASKED_STATUSES), Grading.result.is_(None))
 """The rows whose runs the CI is asked about: not a save row whose run was
 read and that waits for its checks' scores."""
@@ -87,6 +88,7 @@ async def sweep(setup: ActionSetup | None = None) -> None:
             await _finish_scored(setup, grading)
         except Exception:
             log.exception("gradings.sweep_row_failed", grading=str(grading))
+    await _drop_tokens(setup)
 
 
 async def sweeping() -> None:
@@ -132,6 +134,32 @@ async def _retry_failed(ctx: Context) -> None:
 
 
 @action
+async def _drop_tokens(ctx: Context) -> None:
+    """Delete the token of each grading that is no longer queued,
+    dispatched or running, with no connection held while the CI is asked."""
+    try:
+        holders = await ctx.forge.grading.token_holders()
+    except PortError as exc:
+        log.warning("gradings.tokens_unread", error=type(exc).__name__)
+        return
+    live = set(
+        await ctx.db.scalars(
+            select(Grading.id).where(Grading.id.in_(holders), Grading.status.in_(LIVE_STATUSES))
+        )
+    )
+    await ctx.let_go()
+    for grading in holders:
+        if grading in live:
+            continue
+        try:
+            await ctx.forge.grading.drop_token(grading)
+        except PortError as exc:
+            log.warning("gradings.token_kept", grading=str(grading), error=type(exc).__name__)
+            return
+        log.info("gradings.token_dropped", grading=str(grading))
+
+
+@action
 async def _sweep_row(ctx: Context, grading: uuid.UUID) -> None:
     """One dispatched or running row: its run asked about, and read once it
     has ended, with no lock or connection held; then the row, unless
@@ -174,25 +202,19 @@ async def _sweep_row(ctx: Context, grading: uuid.UUID) -> None:
 async def _ask(
     ctx: Context, row: Grading, run: RunId
 ) -> tuple[RunState | None, run_read.Read | str | None]:
-    """Where the row's run is, as its org's account reads it, and once it
-    has ended what it gave, or why the row ends: its run gone or never
-    begun, or the org's account not ready. Holds no lock or connection
+    """Where the row's run is, and once it has ended what it gave, or why
+    the row ends: its run gone or never begun. Holds no lock or connection
     while the CI is asked."""
-    try:
-        account = await org_accounts.identity(ctx, org_of(row))
-    except (NotFound, CannotDecrypt) as exc:
-        log.warning("gradings.sweep_no_account", grading=str(row.id), error=type(exc).__name__)
-        return None, ACCOUNT_NOT_READY
     await ctx.let_go()
     try:
-        state = await ctx.forge.grading.run_state(account, TaskId(row.task_id), run)
+        state = await ctx.forge.grading.run_state(TaskId(row.task_id), run)
     except NotFound:
         return None, GONE
     if not state.ended(ctx.now):
         return state, None
     if state.started is None:
         return state, NEVER_BEGAN
-    return state, await run_read.read(ctx, row, account)
+    return state, await run_read.read(ctx, row)
 
 
 def _refusal(exc: PortError) -> str:

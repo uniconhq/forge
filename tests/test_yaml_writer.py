@@ -268,13 +268,13 @@ inputs:   # what a task gives
 steps:
     # Run first.
     - id: run   # the program
-      use: unicon/exec@v4
+      use: unicon/exec
       with:
-          source: ${{ inputs.code }}
+          program: ["${{ inputs.code }}"]
           # passed on as it is
-          time_limit: ${{ inputs.time_limit }}
+          cpu_time_limit: ${{ inputs.time_limit }}
     - id: check
-      use: unicon/exec@v4   # the checker
+      use: unicon/exec   # the checker
 
 outputs:
   score: ${{ steps.check.score }}  # out of one
@@ -286,8 +286,8 @@ def test_a_commented_file_saved_as_values_keeps_every_comment() -> None:
     values = read(COMMENTED)
     assert isinstance(values, dict)
     values["inputs"]["memory_limit"] = {"type": "number", "title": "Memory limit"}
-    values["steps"][0]["with"]["time_limit"] = 3
-    values["steps"].append({"id": "tidy", "use": "unicon/exec@v4"})
+    values["steps"][0]["with"]["cpu_time_limit"] = 3
+    values["steps"].append({"id": "tidy", "use": "unicon/exec"})
     values["outputs"]["log"] = "${{ steps.run.log }}"
 
     written = write_values(COMMENTED, values)

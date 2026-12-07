@@ -34,8 +34,8 @@ from forge.services import entrant_view, entries, gradings, leaderboards, marks,
 from forge.testing import FakeClock, register_entrant
 from tests.services.conftest import SPRING, Acme, organiser, signed_in, upload
 from tests.services.test_pipelines import (
-    ACCEPTED,
     AFTER_CLOSE,
+    ALL_RIGHT,
     BEFORE_CLOSE,
     ISLANDS,
     LIVE,
@@ -398,7 +398,7 @@ async def _submitted(
     clock: FakeClock,
     islands: Any,
     session: Any,
-    result: dict[str, Any] = ACCEPTED,
+    result: dict[str, Any] = ALL_RIGHT,
 ) -> None:
     """Another submission of islands by the entrant, a minute on, graded
     as `result` gives it."""

@@ -22,7 +22,6 @@ from forge.runtime.setup import Setup
 from forge.services import planning, task_save
 from forge.services.task_save import Draft, Published
 from forge.testing import (
-    PLACEHOLDER_DIGEST,
     head_request,
     job_ports,
     prepared,
@@ -41,44 +40,37 @@ BANNER = OUTER.replace(
     "steps:\n  - id: solve\n",
     "steps:\n"
     "  - id: banner\n"
-    "    use: unicon/exec@v4\n"
+    "    use: unicon/exec\n"
     "    with:\n"
-    "      source: ${{ inputs.code }}\n"
+    '      program: ["${{ inputs.code }}"]\n'
     "      language: ${{ inputs.language }}\n"
-    "      stdin: ${{ inputs.input }}\n"
-    "      time_limit: ${{ inputs.time_limit }}\n"
+    "      data:\n"
+    "        input: ${{ inputs.input }}\n"
+    "      cpu_time_limit: ${{ inputs.time_limit }}\n"
     "      memory_limit: ${{ inputs.memory_limit }}\n"
     "  - id: solve\n",
 ).replace("output: ${{ steps.solve.output }}", "output: ${{ steps.banner.output }}")
-LINK = (
-    f"image: ghcr.io/uniconhq/primitive-link@{PLACEHOLDER_DIGEST}\n"
-    "command: [run]\n"
-    "schema_version: 6\n"
-    "limits: {time_ms: 10000, cpu_ms: 10000, memory_mb: 512, pids: 64, output_mb: 64, gpus: 0}\n"
-    "inputs:\n"
-    "  source: {type: folder, runs: true}\n"
-    "  grader: {type: folder, runs: false}\n"
-    "outputs:\n"
-    "  program: folder\n"
-    "  outcome: outcome\n"
-).encode()
-JUDGE_LINK = """\
+JUDGE_TAINTED = """\
 inputs:
   code: {type: folder}
-  grader: {type: folder}
+  grader: {type: file}
 steps:
   - id: compare
-    use: unicon/link@v1
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
-      grader: ${{ inputs.grader }}
+      program: ["${{ inputs.code }}"]
+      language: python
+      data:
+        grader: ${{ inputs.grader }}
+      cpu_time_limit: 1
+      memory_limit: 64
 outputs:
-  program: ${{ steps.compare.program }}
+  output: ${{ steps.compare.output }}
 """
-OUTER_LINK = """\
+OUTER_TAINTED = """\
 inputs:
   code: {type: folder, title: Solution}
-  grader: {type: folder, title: Grader}
+  grader: {type: file, title: Grader}
   input: {type: file, title: Input}
 steps:
   - id: judge
@@ -87,22 +79,24 @@ steps:
       code: ${{ inputs.code }}
       grader: ${{ inputs.grader }}
   - id: run
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ steps.judge.program }}
+      program: ["${{ inputs.code }}"]
       language: python
-      stdin: ${{ inputs.input }}
-      time_limit: 1
+      data:
+        input: ${{ inputs.input }}
+        judged: ${{ steps.judge.output }}
+      cpu_time_limit: 1
       memory_limit: 64
 outputs:
   time_ms: ${{ steps.run.time_ms }}
 """
-LINK_TASK = """\
+TAINTED_TASK = """\
 name: Linked
 workflow: bob/outer@v1
 inputs:
   code: entrant
-  grader: grader/
+  grader: grader/grader.h
 runs:
   - {input: samples/1.in}
   - {input: tests/2.in}
@@ -113,10 +107,10 @@ scoring:
     fast: {block: max, over: {runs: shown}, of: {run: [shown, time_ms]}}
   show:
     always:
-      runs: [{of: shown, fields: [input, verdict, time_ms]}]
+      runs: [{of: shown, fields: [input, time_ms]}]
     after_deadline:
       values: [fast]
-      runs: [{of: all, fields: [verdict, time_ms]}]
+      runs: [{of: all, fields: [time_ms]}]
 """
 SLOW = """\
 inputs:
@@ -125,12 +119,13 @@ inputs:
   time_limit: {type: number}
 steps:
   - id: solution
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: python
-      stdin: ${{ inputs.input }}
-      time_limit: ${{ inputs.time_limit }}
+      data:
+        input: ${{ inputs.input }}
+      cpu_time_limit: ${{ inputs.time_limit }}
       memory_limit: 64
 outputs:
   time_ms: ${{ steps.solution.time_ms }}
@@ -162,7 +157,7 @@ runs:
 scoring:
   show:
     after_deadline:
-      runs: [{of: all, fields: [verdict]}]
+      runs: [{of: all, fields: [time_ms]}]
 """
 
 
@@ -237,7 +232,7 @@ async def test_a_boxed_classic_task_saves_and_plans_as_the_flat_one(
     # The build reads the checker from the judge's pin; the grading's steps
     # read their own version's files.
     built = await job_ports(setup, task, SAVE_PATH, "build-judge.compare")
-    assert (built["source"], built["language"]) == ({"workflow": "/diff/", "pin": 2}, "python")
+    assert (built["program/0"], built["language"]) == ({"workflow": "/diff/", "pin": 2}, "python")
     grade = (await setup.forge.content.read_file(PLATFORM, task, GRADE_PATH)).content
     given = load_mapping(GRADE_PATH, grade)["jobs"]["grade"]["with"]
     assert (given["code"], given["language"]) == ('{"entrant": "code"}', '{"entrant": "language"}')
@@ -249,9 +244,8 @@ async def test_a_boxed_classic_task_saves_and_plans_as_the_flat_one(
 async def test_taint_through_a_box_names_the_flat_step(
     setup: Setup, acme: Acme, spring: str
 ) -> None:
-    acme.fake.primitives.add("link", {"v1": LINK})
-    await _public(acme, "judge", JUDGE_LINK)
-    await _public(acme, "outer", OUTER_LINK)
+    await _public(acme, "judge", JUDGE_TAINTED)
+    await _public(acme, "outer", OUTER_TAINTED)
     await write_contest(acme.fake, DRAFT)
     task = await make_task(setup, acme, "linked")
     head = await acme.fake.content.list_files(PLATFORM, task)
@@ -260,7 +254,7 @@ async def test_taint_through_a_box_names_the_flat_step(
         acme.ada,
         task,
         {
-            "task.yaml": Edit(LINK_TASK.encode(), head.tokens.get("task.yaml")),
+            "task.yaml": Edit(TAINTED_TASK.encode(), head.tokens.get("task.yaml")),
             "grader/grader.h": Edit(b"int grade();\n", None),
             "samples/1.in": Edit(b"1\n", None),
             "tests/2.in": Edit(b"2\n", None),
@@ -290,7 +284,6 @@ async def test_a_step_added_at_the_top_keeps_the_others_and_a_regrade_runs_every
     built = "build-judge/compare"
     for step in ("solve/solution", built):
         assert was.compared.given[step] == now.compared.given[step]
-    assert before.steps[built].image == plan.steps[built].image
     assert [step.step for step in plan.pipeline("grading")] == [
         "banner",
         "solve/solution",

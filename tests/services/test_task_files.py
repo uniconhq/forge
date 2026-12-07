@@ -18,12 +18,19 @@ from forge.domain.errors import (
     Forbidden,
     InvalidInputs,
     InvalidPath,
+    ReservedPath,
     UploadLimit,
     UploadNotReady,
 )
 from forge.domain.ids import ContestId, TaskId
 from forge.domain.roles import Role, Scope
-from forge.domain.uploads import EMPTY_FILE, UploadStatus, pointer_text
+from forge.domain.uploads import (
+    ATTRIBUTES_FILE,
+    EMPTY_FILE,
+    UploadStatus,
+    attributes_text,
+    pointer_text,
+)
 from forge.port.uploads import TaskPlace
 from forge.runtime.setup import Setup
 from forge.services import files, part_uploads, roles, task_save, uploads
@@ -70,6 +77,108 @@ async def test_an_organisers_file_reaches_the_task_as_a_pointer(
     assert DATA not in written.content
     assert await acme.fake.uploads.holds(
         TaskPlace(entered.task), as_=acme.ada.identity, digest=_digest(DATA), size=len(DATA)
+    )
+
+
+async def _listing(acme: Acme, task: TaskId) -> bytes | None:
+    """The task's list of its uploads at its head, none when it has none."""
+    head = await acme.fake.content.list_files(acme.ada.identity, task)
+    if ATTRIBUTES_FILE not in head.tokens:
+        return None
+    return (await acme.fake.content.read_file(acme.ada.identity, task, ATTRIBUTES_FILE)).content
+
+
+def _saved_paths(acme: Acme) -> list[str]:
+    """The paths the last save wrote."""
+    return list(acme.fake.calls_to("save_files")[-1].arguments["paths"])
+
+
+async def test_a_tasks_uploads_are_listed_so_a_jobs_checkout_gets_their_bytes(
+    setup: Setup, acme: Acme, entered: Entered
+) -> None:
+    # A job checks the task out with `lfs: true`, which fetches a file only
+    # when the task's own rules name it as a large file.
+    other = "data/more weights.bin"
+    for path in (PATH, other):
+        slot = await _slot(setup, acme, entered.task, path)
+        if not slot.ready:
+            await _send(setup, acme, slot, entered.task)
+        await files.write_upload(setup, acme.ada, entered.task, path, slot.id, None, confirm=True)
+
+    assert await _listing(acme, entered.task) == attributes_text([PATH, other])
+    listed = {entry.path: entry for entry in await files.tree(setup, acme.ada, entered.task)}
+    assert listed[ATTRIBUTES_FILE].forge
+
+    await files.write(setup, acme.ada, entered.task, "notes.md", b"n\n", None, confirm=True)
+
+    assert ATTRIBUTES_FILE not in _saved_paths(acme)
+    assert await _listing(acme, entered.task) == attributes_text([PATH, other])
+
+    held = await files.read(setup, acme.ada, entered.task, PATH)
+    await files.write(setup, acme.ada, entered.task, PATH, b"typed\n", held.token, confirm=True)
+
+    assert await _listing(acme, entered.task) == attributes_text([other])
+
+    held = await files.read(setup, acme.ada, entered.task, other)
+    await save_task(setup, acme.ada, entered.task, {other: Edit(None, held.token)}, confirm=True)
+
+    assert await _listing(acme, entered.task) is None
+    head = await acme.fake.content.list_files(acme.ada.identity, entered.task)
+    assert other not in head.tokens
+
+
+async def test_an_upload_saved_again_where_the_list_names_it_carries_the_list(
+    setup: Setup, acme: Acme, entered: Entered
+) -> None:
+    # The forge applies the list as it stands at each file it writes, so a
+    # save writing an upload carries the list, which is taken out before its
+    # files and put back after them, even when the list stays the same.
+    slot = await _slot(setup, acme, entered.task)
+    await _send(setup, acme, slot, entered.task)
+    await files.write_upload(setup, acme.ada, entered.task, PATH, slot.id, None, confirm=True)
+    head = await acme.fake.content.list_files(acme.ada.identity, entered.task)
+    held = await files.read(setup, acme.ada, entered.task, PATH)
+    again = await _slot(setup, acme, entered.task)
+
+    await files.write_upload(
+        setup, acme.ada, entered.task, PATH, again.id, held.token, confirm=True
+    )
+
+    assert ATTRIBUTES_FILE in _saved_paths(acme)
+    expected = acme.fake.calls_to("save_files")[-1].arguments["expected"]
+    assert expected[ATTRIBUTES_FILE] == head.tokens[ATTRIBUTES_FILE]
+    assert await _listing(acme, entered.task) == attributes_text([PATH])
+
+
+async def test_a_save_removing_the_list_of_uploads_is_refused(
+    setup: Setup, acme: Acme, entered: Entered
+) -> None:
+    slot = await _slot(setup, acme, entered.task)
+    await _send(setup, acme, slot, entered.task)
+    await files.write_upload(setup, acme.ada, entered.task, PATH, slot.id, None, confirm=True)
+    head = await acme.fake.content.list_files(acme.ada.identity, entered.task)
+
+    with pytest.raises(ReservedPath) as refused:
+        await save_task(
+            setup,
+            acme.ada,
+            entered.task,
+            {
+                ATTRIBUTES_FILE: Edit(None, head.tokens[ATTRIBUTES_FILE]),
+                "statement.md": Edit(b"Add.\n", head.tokens.get("statement.md")),
+            },
+            confirm=True,
+        )
+
+    assert refused.value.extra["paths"] == [ATTRIBUTES_FILE]
+    assert await _listing(acme, entered.task) == attributes_text([PATH])
+
+
+def test_a_path_starting_with_a_bang_is_not_an_excluding_pattern() -> None:
+    # Git reads a pattern starting with `!` as excluding the file, so the
+    # quoted line escapes it and the file stays listed.
+    assert attributes_text(["!hidden.bin"]) == (
+        b'"\\\\!hidden.bin" filter=lfs diff=lfs merge=lfs -text\n'
     )
 
 
@@ -249,9 +358,12 @@ async def test_a_file_of_rules_about_files_is_refused_wherever_it_is_typed(
     # A place that carries its own rules has every pointer in it stored as a
     # second object by the forge's file API, so every file reads back as 130
     # bytes of text instead of itself.
-    for path in (".gitattributes", "data/.gitattributes"):
-        with pytest.raises(InvalidInputs):
-            await files.write(setup, acme.ada, entered.task, path, b"* filter=lfs\n", None)
+    with pytest.raises(ReservedPath):
+        await files.write(setup, acme.ada, entered.task, ".gitattributes", b"* filter=lfs\n", None)
+    with pytest.raises(InvalidInputs):
+        await files.write(
+            setup, acme.ada, entered.task, "data/.gitattributes", b"* filter=lfs\n", None
+        )
 
 
 @pytest.mark.parametrize("folder", [".forgejo", ".gitea", ".github"])
@@ -298,7 +410,7 @@ async def test_a_pointer_to_an_object_the_task_holds_may_be_written_back(
 
     written = await acme.fake.content.read_file(acme.ada.identity, entered.task, "data/again.bin")
     assert written.content == pointer
-    with pytest.raises(InvalidInputs):
+    with pytest.raises(ReservedPath):
         await files.write(setup, acme.ada, entered.task, ".gitattributes", pointer, None)
 
 

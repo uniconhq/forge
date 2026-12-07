@@ -1,6 +1,7 @@
-from dataclasses import dataclass, replace
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 
-from forge.domain.blocks.check import text_values_of
+from forge.domain.blocks.check import values_given
 from forge.domain.definitions import DEFAULT_RATE, DEFAULT_SUBMISSIONS
 from forge.domain.errors import InvalidName
 from forge.domain.ids import TaskId
@@ -55,8 +56,9 @@ class WorkflowForm:
     a graded submission; and `newer`, the workflow's latest version when it
     comes after the one the task names, which the task keeps until someone
     saves it naming another (Task 10.6.5). `text_values` names the values
-    that give text, in the file's order; a workflow output stays a number. `limits` are what a task
-    allows when its `task.yaml` sets none, for the form to show.
+    that give text, in the file's order, and `value_words` the words of each
+    that gives an outcome as it is, which a check may expect. `limits` are
+    what a task allows when its `task.yaml` sets none, for the form to show.
     """
 
     workflow: str | None
@@ -65,6 +67,7 @@ class WorkflowForm:
     graded: bool = False
     newer: str | None = None
     text_values: tuple[str, ...] = ()
+    value_words: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
     yanked: Yanked | None = None
     limits: DefaultLimits = DefaultLimits()
 
@@ -87,7 +90,7 @@ async def _workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> Wo
     head = await ctx.forge.content.list_files(organiser.identity, task)
     document = (await task_files.read_at(ctx, task, head.version)).request
     named = document.get("workflow")
-    plain = text_values_of(document, {})
+    plain, _ = values_given(document, {}, {})
     if not isinstance(named, str):
         return WorkflowForm(
             None,
@@ -113,11 +116,19 @@ async def _workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> Wo
             text_values=plain,
         )
     types = {name: each.type.value for name, each in workflow.inputs.items()}
+    resolved = await workflows.resolved_outputs(ctx, organiser.identity, ref, workflow)
+    words = {
+        name: tuple(output.port.outcomes)
+        for name, output in (resolved[0] if resolved is not None else {}).items()
+        if output.port is not None and output.port.outcomes is not None
+    }
+    texts, value_words = values_given(document, types, words)
     return WorkflowForm(
         str(ref),
         newer=newer,
         yanked=yanked,
-        text_values=text_values_of(document, types),
+        text_values=texts,
+        value_words=value_words,
         inputs=tuple(
             DeclaredInput(
                 id=name,

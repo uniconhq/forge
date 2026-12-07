@@ -19,7 +19,7 @@ scoring:
         of:
           run:
           - all
-          - passed
+          - score
       - block: count
         over:
           runs: all
@@ -31,4 +31,4 @@ scoring:
       - of: all
         fields:
         - verdict
-        - passed
+        - score

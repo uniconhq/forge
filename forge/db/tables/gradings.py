@@ -166,14 +166,14 @@ PASSED = and_(
     *(
         not_(func.jsonb_path_exists(Grading.result, literal_column(f"'{path}'::jsonpath")))
         for path in (
-            _failing('@.verdict == "accepted" || @.verdict == "skipped"', "$.runs[*]"),
-            _failing('@ == "accepted"', "$.once.outcomes.*"),
+            '$.runs[*] ? (@.state == "system_error")',
+            _failing('@ == "finished"', "$.once.steps.*"),
             _failing("@.passed == true", "$.checks[*]"),
         )
     ),
 )
-"""The rows `done` whose result accepts every run, a skipped one among
-them, every step done once, and whose every check got what it expects,
-exactly as `step_data.all_accepted` tells it: a save row that lets its
-publication take over. A run with no verdict, or a check whose `passed`
-is missing or not `true`, fails it as it does in Python."""
+"""The rows `done` whose result has no run a step faulted for, every step
+done once `finished`, and whose every check got what it expects, exactly
+as `step_data.all_passed` tells it: a save row that lets its publication
+take over. A check whose `passed` is missing or not `true` fails it as it
+does in Python."""

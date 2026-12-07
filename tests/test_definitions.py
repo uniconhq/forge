@@ -118,11 +118,11 @@ scoring:
   show:
     always:
       runs:
-        - {of: samples, fields: [input, verdict, passed]}
+        - {of: samples, fields: [input, verdict, score]}
     after_deadline:
       values: [score]
       runs:
-        - {of: all, fields: [verdict, passed]}
+        - {of: all, fields: [verdict, score]}
 submissions:
   max: 50
   rate: {count: 1, per: 30}
@@ -533,10 +533,10 @@ def test_the_format_documents_example_task_parses() -> None:
     assert list(task.scoring.values) == ["score"]
     show = task.scoring.show
     assert show.always == Shown(
-        runs=[ShownRuns(of="samples", fields=["input", "verdict", "passed"])]
+        runs=[ShownRuns(of="samples", fields=["input", "verdict", "score"])]
     )
     assert show.after_deadline == Shown(
-        values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "passed"])]
+        values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "score"])]
     )
     assert show.after_release.empty
     assert (task.submissions.max, task.submissions.rate.count) == (50, 1)
@@ -719,7 +719,7 @@ def test_the_tests_classic_task_is_the_formats() -> None:
     assert task.runs == [{"input": "1.in", "answer": "1.ans"}]
     assert list(task.scoring.values) == ["score"]
     assert task.scoring.show.always == Shown(
-        values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "passed"])]
+        values=["score"], runs=[ShownRuns(of="all", fields=["verdict", "score"])]
     )
     assert (task.scoring.show.after_deadline.empty, task.scoring.show.after_release.empty) == (
         True,

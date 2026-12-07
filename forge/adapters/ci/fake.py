@@ -5,22 +5,25 @@ Each run it starts is kept with what it was started with, waiting for a
 machine until a test moves it: `begin` has a machine begin it, `end`
 ends it with a status, `forget` makes it answer 404, and `upload` adds an
 artifact, which `expire` marks expired. Each status change is the run's
-last change. Another org's account finds nothing, as on Forgejo, and the
-artifacts are listed newest first. `refuse_starts` makes that many starts
-answer without a run, and `lose_start_answer` starts the next run and then
-fails as if its answer were lost.
+last change, and the artifacts are listed newest first. `refuse_starts`
+makes that many starts answer without a run, and `lose_start_answer`
+starts the next run and then fails as if its answer were lost. Each
+grading's token is kept in `tokens` with the one repo it reads, until it
+is dropped.
 """
 
+import secrets
+import uuid
 from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from datetime import datetime
 
 from forge.adapters.fake_world import FakeWorld
-from forge.adapters.ids import parse_publication, parse_submission, parse_task
+from forge.adapters.ids import parse_publication, parse_submission
 from forge.domain.errors import NotFound, Rejected, Unavailable
 from forge.domain.grading import Artifact, Dispatch, Run, RunInput, RunState
-from forge.domain.identity import PLATFORM, AsOrgAccount, OrgAccountRef
-from forge.domain.ids import OrgId, RunId, TaskId
+from forge.domain.identity import PLATFORM
+from forge.domain.ids import RunId, TaskId
 
 CHUNK = 64 * 1024
 
@@ -48,6 +51,14 @@ class StartedRun:
     artifacts: dict[int, tuple[Artifact, bytes]] = field(default_factory=dict)
 
 
+@dataclass(frozen=True, slots=True)
+class Token:
+    """A grading's token: its value and the one repo it reads."""
+
+    value: str
+    repo: str
+
+
 class FakeCi:
     """The CI's records, which a test reads and turns as `fake.ci`, and its
     grading area over them.
@@ -55,7 +66,7 @@ class FakeCi:
 
     def __init__(self, world: FakeWorld) -> None:
         self.runs: dict[RunId, StartedRun] = {}
-        self.checkout_keys: dict[OrgId, str] = {}
+        self.tokens: dict[uuid.UUID, Token] = {}
         self.refuse_starts = 0
         self.lose_start_answer = False
         self._artifacts = 0
@@ -88,6 +99,10 @@ class FakeCi:
         self.runs[run].artifacts[made.id] = (made, content)
         return made.id
 
+    def reads(self, token: str, repo: str) -> bool:
+        """Whether `token` reads `repo`."""
+        return any(held == Token(token, repo) for held in self.tokens.values())
+
     def expire(self, run: RunId, name: str) -> None:
         """The run's artifact `name` expires."""
         found = self.runs[run].artifacts
@@ -101,20 +116,10 @@ class FakeGrading:
         self._ci = ci
         self._world = world
 
-    async def set_up_org(self, org: OrgId, account: OrgAccountRef) -> None:
-        self._world.record("set_up_org", PLATFORM, org=org, username=account.username)
-        self._world.check_up()
-        self._ci.checkout_keys[org] = account.username
-
-    async def tear_down_org(self, org: OrgId) -> None:
-        self._world.record("tear_down_org", PLATFORM, org=org)
-        self._world.check_up()
-        self._ci.checkout_keys.pop(org, None)
-
-    async def start(self, as_: AsOrgAccount, row: Dispatch, run: RunInput) -> Run:
+    async def start(self, row: Dispatch, run: RunInput) -> Run:
         self._world.record(
             "start",
-            as_,
+            PLATFORM,
             grading=row.grading,
             publication=row.publication,
             workflow=row.workflow,
@@ -122,18 +127,18 @@ class FakeGrading:
         )
         self._world.check_up()
         task = parse_publication(row.publication)[0]
-        if as_.org != task.org:
-            raise NotFound(f"no task {task.id} for {as_.org}")
-        if self._ci.refuse_starts > 0:
-            self._ci.refuse_starts -= 1
-            raise Rejected("the CI answered without a run")
-        repo, commit = "", ""
+        repo, commit, token = "", "", ""
         if row.submission is not None and row.submission_version is not None:
             workspace, name, _ = parse_submission(row.submission)
             repo = f"{workspace.org}/{workspace.submission_repo(name)}"
             commit = str(row.submission_version)
+            token = secrets.token_hex(20)
+            self._ci.tokens[row.grading] = Token(token, repo)
+        if self._ci.refuse_starts > 0:
+            self._ci.refuse_starts -= 1
+            raise Rejected("the CI answered without a run")
         try:
-            text = run.text(repo, commit)
+            text = run.text(repo, commit, token)
         except ValueError as exc:
             raise Rejected(str(exc)) from None
         number = 1 + sum(1 for found in self._ci.runs.values() if found.task == task.id)
@@ -144,24 +149,30 @@ class FakeGrading:
             raise Unavailable("the CI's answer to the start was lost")
         return Run(made, number)
 
-    async def run_state(self, as_: AsOrgAccount, task: TaskId, run: RunId) -> RunState:
-        self._world.record("run_state", as_, task=task, run=run)
-        held = self._held(as_, task, run)
+    async def token_holders(self) -> list[uuid.UUID]:
+        self._world.record("token_holders", PLATFORM)
+        self._world.check_up()
+        return list(self._ci.tokens)
+
+    async def drop_token(self, grading: uuid.UUID) -> None:
+        self._world.record("drop_token", PLATFORM, grading=grading)
+        self._world.check_up()
+        self._ci.tokens.pop(grading, None)
+
+    async def run_state(self, task: TaskId, run: RunId) -> RunState:
+        self._world.record("run_state", PLATFORM, task=task, run=run)
+        held = self._held(task, run)
         return RunState(held.status, held.started, held.updated)
 
-    async def artifacts(self, as_: AsOrgAccount, task: TaskId, run: RunId) -> list[Artifact]:
-        self._world.record("artifacts", as_, task=task, run=run)
+    async def artifacts(self, task: TaskId, run: RunId) -> list[Artifact]:
+        self._world.record("artifacts", PLATFORM, task=task, run=run)
         # Newest first, as Forgejo lists them.
-        held = self._held(as_, task, run).artifacts.values()
+        held = self._held(task, run).artifacts.values()
         return [artifact for artifact, _ in reversed(held)]
 
-    async def artifact_zip(
-        self, as_: AsOrgAccount, task: TaskId, artifact: int
-    ) -> AsyncGenerator[bytes]:
-        self._world.record("artifact_zip", as_, task=task, artifact=artifact)
+    async def artifact_zip(self, task: TaskId, artifact: int) -> AsyncGenerator[bytes]:
+        self._world.record("artifact_zip", PLATFORM, task=task, artifact=artifact)
         self._world.check_up()
-        if as_.org != parse_task(task).org:
-            raise NotFound(f"no artifact {artifact}")
         for held in self._ci.runs.values():
             if held.task == task and not held.gone and artifact in held.artifacts:
                 found, content = held.artifacts[artifact]
@@ -172,9 +183,9 @@ class FakeGrading:
                 return
         raise NotFound(f"no artifact {artifact}")
 
-    def _held(self, as_: AsOrgAccount, task: TaskId, run: RunId) -> StartedRun:
+    def _held(self, task: TaskId, run: RunId) -> StartedRun:
         self._world.check_up()
         held = self._ci.runs.get(run)
-        if held is None or held.gone or held.task != task or as_.org != parse_task(task).org:
+        if held is None or held.gone or held.task != task:
             raise NotFound(f"no run {run}")
         return held

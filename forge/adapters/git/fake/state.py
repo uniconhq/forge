@@ -77,7 +77,6 @@ class Org:
     roles: dict[tuple[Scope, Role], set[int]] = field(default_factory=dict)
     roles_ready: bool = False
     labels: set[str] = field(default_factory=set)
-    account_members: set[int] = field(default_factory=set)
     event_push: tuple[str, str] | None = None
 
 
@@ -99,7 +98,6 @@ class State:
         self.credentials: dict[str, int] = {}
         self.refresh_tokens: dict[str, int] = {}
         self.passwords: dict[int, str] = {}
-        self.tokens: dict[str, int] = {}
         self.unverified: set[str] = set()
         self.refreshes = 0
         self.refuse_refresh = False

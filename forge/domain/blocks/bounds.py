@@ -5,7 +5,7 @@ every row, and which self-reported values a column reads (item 7).
 Bounds are carried where every part has one and are none otherwise:
 
 - a number is its own; a run's report column its plan's `at_least` and
-  `at_most`, a fold's `missing` number widening them; `passed` 0 to 1; a
+  `at_most`, a fold's `missing` number widening them; a
   key's column the least and most its runs take; an `entered` block what
   it declares; `compiled` and `marked` 0 to 1; `attempt` 1 to the task's
   `submissions.max`;
@@ -206,8 +206,6 @@ def _weight(run: RunResult, weights: object) -> Fraction:
 def _run_column(
     column: str, runs: Sequence[RunResult], columns: Mapping[str, Column], missing: object
 ) -> Bounds:
-    if column == "passed":
-        return ZERO_ONE
     if column in columns:
         found = columns[column]
         if found.at_least is None or found.at_most is None:

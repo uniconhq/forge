@@ -48,7 +48,8 @@ def scalar_to_text(value: object) -> str:
 @dataclass(frozen=True, slots=True)
 class Kind:
     """What a value is, to check it against the port it is given to: its
-    type, the options it may take when it is an enum, and where it came from.
+    type, the options it may take when it is an enum or the words an outcome
+    lists, and where it came from.
     """
 
     type: Type
@@ -122,7 +123,7 @@ def check_value_fits_port(kind: Kind, port: Port, raw: object) -> None:
             if raw in allowed:
                 return
             raise Refused(f"This takes one of {', '.join(port.options or ())}.")
-        if kind.type is Type.ENUM and kind.options is not None:
+        if kind.type in (Type.ENUM, Type.OUTCOME) and kind.options is not None:
             extra = sorted(kind.options - allowed)
             if not extra:
                 return

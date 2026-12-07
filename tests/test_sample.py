@@ -10,23 +10,24 @@ from tests.test_run_task import MEAN, MEAN_MANIFEST, MEAN_PATHS
 from tests.test_step_data import _planned
 
 
-def test_runs_pass_in_turn_with_numbers_in_their_bounds() -> None:
+def test_a_sample_makes_up_numbers_by_place_texts_and_each_outcomes_first_word() -> None:
     plan = _planned(MEAN, MEAN_PATHS, manifests={"programs/mean/program.yaml": MEAN_MANIFEST})
     runs = [Run(run.id, {}, True) for run in plan.runs]
 
     rows = samples(runs, plan)
 
-    assert [(row["verdict"], row["passed"], row["score"]) for row in rows] == [
-        ("accepted", 1, Decimal(1)),
-        ("wrong_answer", 0, Decimal(0)),
-        ("accepted", 1, Decimal(1)),
-        ("wrong_answer", 0, Decimal(0)),
+    accepted = {"word": "accepted", "colour": "green"}
+    finished = {"word": "finished", "colour": "green"}
+    assert [(row["verdict"], row["score"], row["ended"], row["time_ms"]) for row in rows] == [
+        (accepted, Decimal(1), finished, Decimal(40 * place)) for place in range(1, 5)
     ]
     assert rows[0]["log"] == "text"
     result = sample_result(runs, plan, ["judged"])
     assert result["runs"][1]["reports"] == {
         name: rows[1][name] for name in ("score", "time_ms", "memory_kb")
     }
+    # The result a grading row would hold keeps each outcome as its word.
+    assert result["runs"][1]["outcomes"] == {"verdict": "accepted", "ended": "finished"}
     assert result["values"] == {"judged": Decimal(10)}
 
 

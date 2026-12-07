@@ -47,23 +47,6 @@ class FakeOrgs:
             return
         org.event_push = (url, secret)
 
-    async def ensure_account_membership(self, name: OrgId, user_id: int) -> bool:
-        self._state.record("ensure_account_membership", PLATFORM, name=name, user_id=user_id)
-        self._state.check_up()
-        org = self._state.org(name)
-        self._state.user(user_id)
-        if user_id in org.account_members:
-            return False
-        org.account_members.add(user_id)
-        return True
-
-    async def remove_account_membership(self, name: OrgId, user_id: int) -> None:
-        self._state.record("remove_account_membership", PLATFORM, name=name, user_id=user_id)
-        self._state.check_up()
-        org = self._state.orgs.get(name)
-        if org is not None:
-            org.account_members.discard(user_id)
-
     async def delete_org(self, name: OrgId) -> None:
         """Refused while a place is still in the org, as a real forge refuses
         an org that owns anything.

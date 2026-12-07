@@ -22,17 +22,12 @@ NOTICED_KEPT = timedelta(seconds=30)
 grading, so two sweeps finding the failure together start it once; a
 retry that never ran is started by the next sweep after this."""
 
-ACCOUNT_NOT_READY = "The org's grading account is not ready."
-REFUSED = "The grading service refused the org's grading account."
+REFUSED = "The grading service refused the platform."
 NO_RUN = "The grading service answered without starting the grading."
 NO_ANSWER = "The grading service did not answer."
 UNREAD_RUN = "The grading service refused to give the grading's run."
 PUBLICATION_GONE = "The publication it grades against is gone."
 NO_SLOT = "No grading machine is large enough for the task's steps."
-WITHDRAWN = (
-    "A step of this task runs {image}, an image the platform has withdrawn. Its "
-    "gradings run again once the task is saved with a version that has a fixed image."
-)
 
 
 @dataclass(frozen=True, slots=True)

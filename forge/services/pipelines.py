@@ -3,13 +3,13 @@
 A task's grading is one row and one run (`forge.services.gradings`, #647).
 A publication whose plan holds steps done at the save is checked by a
 `save` row of its own before it takes over (`queue_save`): until that row
-ends `done` with every run accepted and every check of the task given what
-it expects, the task's publication is the one before (`published.task`), so
+ends `done` and passed, its steps done once finished and every check of
+the task given what it expects, the task's publication is the one before (`published.task`), so
 entrants keep being graded on it.
 
 `concluded` follows a row's run, once read: a `system_error` is tried again once by
 itself as any row is (`gradings.notice`); and a save row that ends `done`
-with every run accepted lets its publication take over (`published.live`).
+and passed lets its publication take over (`published.live`).
 Grading the task's submissions again, when that publication changed how the
 task grades, runs in the background too (`take_over`); until it has, the
 row's `taken_over_at` is empty, and the next save of the task or
@@ -26,6 +26,7 @@ save that made it failed after publishing, checks it again
 """
 
 from collections.abc import Collection, Sequence
+from dataclasses import replace
 
 from sqlalchemy import func, select
 
@@ -33,10 +34,10 @@ from forge.db.tables import Grading
 from forge.db.tables.gradings import PASSED, SAVE
 from forge.domain.grading import UNFINISHED, GradingStatus
 from forge.domain.ids import PublicationId, TaskId
-from forge.domain.publication_record import Check, FailedCheck, Publication, failed_checks
+from forge.domain.publication_record import Check, Publication, failed_checks
 from forge.domain.regrades import RegradeCause
 from forge.domain.run_plan import RunPlan
-from forge.domain.step_data import all_accepted
+from forge.domain.step_data import all_passed
 from forge.log import get_logger
 from forge.runtime.context import Context
 from forge.services import entrant_view, gradings, places, timelines
@@ -47,19 +48,19 @@ log = get_logger(__name__)
 async def concluded(ctx: Context, row: Grading) -> None:
     """What follows a row that has just been concluded, in the unit of work
     that concluded it: its retry by itself for a `system_error`, and the
-    publication taking over for a save row `done` with every run accepted.
+    publication taking over for a save row `done` that passed.
     """
     status = GradingStatus(row.status)
     if status is GradingStatus.SYSTEM_ERROR:
         await gradings.notice(ctx, [row])
-    elif row.pipeline == SAVE and accepted(row):
+    elif row.pipeline == SAVE and passed(row):
         _take_over_later(ctx, TaskId(row.task_id))
 
 
-def accepted(row: Grading) -> bool:
-    """Whether a save row ended `done` with every run accepted, so its
-    publication takes over."""
-    return row.status == GradingStatus.DONE and all_accepted(row.result)
+def passed(row: Grading) -> bool:
+    """Whether a save row ended `done` and passed (`step_data.all_passed`),
+    so its publication takes over."""
+    return row.status == GradingStatus.DONE and all_passed(row.result)
 
 
 async def queue_save(
@@ -126,7 +127,7 @@ async def checks(ctx: Context, task: TaskId, made: Sequence[Publication]) -> dic
         .scalars()
         .all()
     )
-    if any(accepted(row) and row.taken_over_at is None for row in rows):
+    if any(passed(row) and row.taken_over_at is None for row in rows):
         _take_over_later(ctx, task)
     found: dict[str, Check] = {each.id: "unchecked" for each in made if each.checked_first}
     for row in rows:
@@ -139,13 +140,15 @@ async def checks(ctx: Context, task: TaskId, made: Sequence[Publication]) -> dic
 
 
 async def failed(
-    ctx: Context, task: TaskId, refused: Collection[str]
-) -> dict[str, tuple[FailedCheck, ...]]:
-    """Each check that refused each publication of the task in `refused`,
-    by the publication's id, from its latest save row, for its organisers;
-    none for one whose row graded no check."""
+    ctx: Context, task: TaskId, refused: Collection[Publication]
+) -> dict[str, Publication]:
+    """Each publication of the task in `refused` with what refused it, from
+    its latest save row, for its organisers: each check that failed, each
+    outcome with the colour its plan lists, and the log of each build of
+    its packages that failed; one whose row graded nothing is left out."""
     if not refused:
         return {}
+    given = {each.id: each for each in refused}
     rows = (
         (
             await ctx.db.execute(
@@ -153,7 +156,7 @@ async def failed(
                 .where(
                     Grading.task_id == task,
                     Grading.pipeline == SAVE,
-                    Grading.publication_id.in_(sorted(refused)),
+                    Grading.publication_id.in_(sorted(given)),
                 )
                 .order_by(Grading.publication_id, Grading.attempt.desc())
                 .distinct(Grading.publication_id)
@@ -162,7 +165,21 @@ async def failed(
         .scalars()
         .all()
     )
-    return {row.publication_id: failed_checks(row.result) for row in rows}
+    found: dict[str, Publication] = {}
+    for row in rows:
+        publication = given[PublicationId(row.publication_id)]
+        plan = await entrant_view.plan_at(ctx, task, publication.version)
+        colours = {
+            name: entry.outcomes
+            for name, entry in plan.reports.items()
+            if entry.outcomes is not None
+        }
+        found[row.publication_id] = replace(
+            publication,
+            failed_checks=failed_checks(row.result, colours),
+            failed_packages=tuple((row.result or {}).get("packages", ())),
+        )
+    return found
 
 
 async def check_again(
@@ -210,7 +227,7 @@ def _check_of(ctx: Context, row: Grading) -> Check | None:
     status = GradingStatus(row.status)
     if status in UNFINISHED:
         return "checking"
-    if accepted(row):
+    if passed(row):
         return None
     if status is GradingStatus.CANCELLED:
         return "replaced"

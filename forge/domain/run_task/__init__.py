@@ -5,7 +5,6 @@ shown when, and `task_check` reports what does not fit. See SIMPLER-CORE.md
 8 and 9.
 """
 
-from forge.domain.blocks.catalogue import FIRST_NOT_PASSED
 from forge.domain.run_task.models import (
     EntrantInput,
     ProgramValue,
@@ -22,7 +21,6 @@ from forge.domain.run_task.records import (
     SHOWN_WORDS,
 )
 from forge.domain.run_task.show_rules import (
-    RUN_FIELDS,
     ShowNames,
     ShownUnder,
     canonical,
@@ -49,10 +47,8 @@ from forge.domain.run_task.task_check import check_run_task, fewer_runs, manifes
 from forge.domain.run_task.task_helpers import key_json
 
 __all__ = [
-    "FIRST_NOT_PASSED",
     "MOST_RUNS",
     "RELEASED_OPENNESS",
-    "RUN_FIELDS",
     "RUN_ID",
     "SHOWN_WORDS",
     "EntrantInput",

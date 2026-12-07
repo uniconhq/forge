@@ -200,12 +200,10 @@ async def create(
 
 async def target(ctx: Context, username: str | None, email: str | None) -> Target:
     """Whom an invite names: exactly one of a username, looked up at the
-    forge now, and an address. An org's service account is never invited.
+    forge now, and an address.
     """
     named, address = rules.checked_target(username, email)
     user = await roles.person_named(ctx, named) if named is not None else None
-    if user is not None:
-        await roles.refuse_service_account(ctx, user.id)
     return Target(user, address)
 
 

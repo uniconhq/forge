@@ -20,7 +20,7 @@ PIN_ANSWER = "pin"
 workflow's pin, so only an answer to that question confirms it."""
 PIN_MOVED = (
     "This save moves the workflow's pin, so its submissions are graded again on the new "
-    "version. Once that regrade runs, its summary lists each value and verdict it changed."
+    "version. Once that regrade runs, its summary lists each value it changed."
 )
 REQUEST_MOVED = "The task's settings have changed since they were read."
 

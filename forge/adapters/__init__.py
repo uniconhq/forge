@@ -41,7 +41,6 @@ class JoinedForge:
         self.workspaces = git.workspaces
         self.threads = git.threads
         self.workflows = git.workflows
-        self.primitives = git.primitives
         self.uploads = git.uploads
         self.grading = ci.grading
         self.objects = objects
@@ -103,7 +102,11 @@ def _implementation(settings: Settings, sign_in_redirect_uri: str) -> Forge:
         )
     )
     # One client, so the git host's and the CI's calls share one pool.
-    ci = ForgejoCi(git.client)
+    ci = ForgejoCi(
+        git.client,
+        platform_account=forgejo.platform_account,
+        password=forgejo.admin_password.get_secret_value(),
+    )
     return JoinedForge(
         git=git,
         ci=ci,

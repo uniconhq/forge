@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Annotated, Any, Literal
 
@@ -5,13 +6,13 @@ from pydantic import ConfigDict, Field
 
 from forge.domain.content import named_by
 from forge.domain.definitions import VALUE_NAME
-from forge.domain.plan_basics import PRIMITIVE, Image, ReportEntry, StepLimits
+from forge.domain.environment import Environment
+from forge.domain.plan_basics import ReportEntry, StepLimits
 from forge.domain.run_plan.plan_helpers import _leaves
 from forge.domain.run_plan.records import (
     BLOB_ID,
     COMMIT,
     ONCE,
-    PIPELINE_STEP,
     PIPELINES,
     SCHEMA_VERSION,
     Inputs,
@@ -36,14 +37,15 @@ class FileFact(Model):
 
 class PinnedWorkflow(Model):
     """The run workflow the task names: the reference it wrote, the forge's
-    id for it, the commit its version stood at when the task was saved, and
-    each of its files a step is given.
+    id for it, the commit its version stood at when the task was saved,
+    each of its files a step is given, and the packages its own programs use.
     """
 
     ref: str
     id: Annotated[str, Field(min_length=1)]
     commit: Annotated[str, Field(pattern=COMMIT)]
     files: dict[str, FileFact] = Field(default_factory=dict)
+    environment: Environment | None = None
 
 
 class PartDetails(Model):
@@ -105,12 +107,11 @@ class CheckStep(Model):
 
 
 class RunStep(Model):
-    """One workflow step bound to the task's values: its class, its
-    primitive and image, whether it may reach the network and takes the
-    cache, the boxes one item uses at once, its outputs, its folder ports,
-    whether its manifest program's reports are the entrant's, and its
-    inputs once or an item per run, by run id, each with why it is tainted.
-    A step graded per run says what its primitive gives the same for every
+    """One workflow step bound to the task's values: its class, whether it
+    takes the cache, the boxes one item uses at once, its outputs, the
+    words each outcome among them may be (`words`), its folder ports, and
+    its inputs once or an item per run, by run id, each with why it is
+    tainted. A step graded per run says what exec gives the same for every
     item (`once_outputs`, `once_outcomes`), and a step that compiles the
     entrant's code says `compiled` reads it. A value's program is two steps
     of its own (`value`): compiled once at the save, and run once per
@@ -121,14 +122,11 @@ class RunStep(Model):
     model_config = ConfigDict(extra="forbid", frozen=True, populate_by_name=True)
 
     class_: StepClass = Field(alias="class")
-    primitive: Annotated[str, Field(pattern=PRIMITIVE)]
-    image: Image
-    network: bool
     cache: bool
-    boxes: Annotated[int, Field(ge=1)] | None = None
+    boxes: Annotated[int, Field(ge=1)]
     outputs: dict[str, str]
+    words: dict[str, tuple[str, ...]] | None = None
     folders: tuple[str, ...] | None = None
-    self_reported: Literal[True] | None = None
     once_outputs: tuple[str, ...] | None = None
     once_outcomes: tuple[str, ...] | None = None
     compiled: Literal[True] | None = None
@@ -150,15 +148,35 @@ class RunStep(Model):
 
 
 class PipelineStep(Model):
-    """One step of a pipeline: its name inside the plan, the workflow step it
-    runs, the runs it holds, none for a step done once, and its container's
-    limits. A pipeline's steps run one after another in its order (#630).
+    """One step of a pipeline: the workflow step it runs, the runs it
+    holds, none for a step done once, and its container's limits, its
+    memory the most any option the entrant may choose needs.
+    `memory_by` gives, for each entrant enum input a limit follows, such
+    as the language, the memory each of its options needs, which a grading
+    reserves for the submission's own (`RunPlan.chosen`). A pipeline's steps
+    run one after another in its order (#630).
     """
 
-    name: Annotated[str, Field(pattern=PIPELINE_STEP)]
     step: StepId
     runs: tuple[RunId, ...] | None = Field(default=None, min_length=1)
     limits: StepLimits
+    memory_by: dict[str, dict[str, int]] = Field(default_factory=dict)
+
+    def chosen(self, inputs: Mapping[str, Any]) -> PipelineStep:
+        """The step as a submission's `inputs` runs it: its memory the
+        least that each entrant enum input it follows allows, by the option
+        chosen. When any input it follows is not given, or is an option the
+        plan no longer offers, as on a regrade, it keeps the plan's most."""
+        allowed: list[int] = []
+        for name, by in self.memory_by.items():
+            value = inputs.get(name, {}).get("value")
+            if value not in by:
+                return self
+            allowed.append(by[value])
+        if not allowed:
+            return self
+        limits = self.limits.model_copy(update={"memory_mb": min(allowed)})
+        return self.model_copy(update={"limits": limits})
 
 
 class ReleasedSplit(Model):
@@ -236,6 +254,18 @@ class RunPlan(Model):
                     run.model_copy(update={"early": run.id in early}) for run in self.runs
                 ),
                 "released": None,
+            }
+        )
+
+    def chosen(self, inputs: Mapping[str, Any]) -> RunPlan:
+        """The plan as a submission's `inputs` runs it: each pipeline step
+        reserving the memory its options need (`PipelineStep.chosen`)."""
+        return self.model_copy(
+            update={
+                "pipelines": {
+                    kind: tuple(step.chosen(inputs) for step in steps)
+                    for kind, steps in self.pipelines.items()
+                }
             }
         )
 

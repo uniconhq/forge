@@ -19,7 +19,7 @@ scoring:
         of:
           run:
           - all
-          - passed
+          - score
       - block: count
         over:
           runs: all
@@ -31,10 +31,10 @@ scoring:
       - of: all
         fields:
         - verdict
-        - passed
+        - score
 checks:
 - submit:
     code: checks/good
     language: python
   expect:
-    verdict: accepted
+    score: 1

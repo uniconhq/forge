@@ -14,7 +14,8 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from forge.domain.ci_files.task_file import GRADE_PATH, LOCK_FILE, SAVE_PATH
+from forge.domain.ci_files.main_file import LOCK_FILE
+from forge.domain.ci_files.task_file import GRADE_PATH, SAVE_PATH
 from forge.domain.clock import FakeClock
 from forge.domain.content import ConflictToken, Edit, start_of
 from forge.domain.definitions import TASK_FILE, parse_contest
@@ -101,6 +102,7 @@ async def test_the_history_names_an_author_who_no_longer_holds_a_role(
     bob = acme.fake.state.users[8].username
 
     latest, *_ = await files.history(setup, acme.ada, spring, "contest.yaml")
+    acme.fake.add_user(9, "carol")
     await acme.fake.orgs.grant_role(9, Scope("acme", "spring"), Role.OBSERVER)
     observer = await organiser(setup, acme.fake, 9, Scope("acme", "spring"), Role.OBSERVER)
     seen, *_ = await files.history(setup, observer, spring, "contest.yaml")
@@ -274,7 +276,8 @@ async def test_a_tasks_write_is_a_save(setup: Setup, acme: Acme, sum_task: TaskI
     assert len(acme.fake.calls_to("write_file")) == 0
     assert [call.arguments["paths"] for call in acme.fake.calls_to("save_files")] == [
         [GRADE_PATH, SAVE_PATH, "statement.md", TASK_FILE],
-        [GRADE_PATH, SAVE_PATH, LOCK_FILE],
+        # The lock is the build's set; no call passes it.
+        [SAVE_PATH, LOCK_FILE],
     ]
 
 

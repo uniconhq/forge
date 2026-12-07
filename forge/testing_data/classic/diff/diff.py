@@ -1,10 +1,11 @@
 """The classic workflow's diff script: does a run's output match the answer?
 
-exec runs it with the run's `output` and the run's `answer` placed in its
-working directory, and `program.yaml` beside this file as its manifest. It
-reports through the folder exec names in `UNICON_REPORT`: `verdict` 0 and
-`score` 1 when the two match, and `verdict` 1 when they do not, so a wrong
-answer's score counts as 0, the worst its bounds allow.
+exec runs it with the solution's outbox as `output` and the run's `answer`
+as its data, under `/data`, and `program.yaml` beside this file as its
+manifest. It compares what the solution printed, `output/stdout`, with the
+answer, and writes its values in its outbox, `/box/out`: `verdict`
+`accepted` and `score` 1 when the two match, and `verdict` `wrong_answer`
+and `score` 0 when they do not.
 
 Two files match when they hold the same words in the same order, a word
 being a run of bytes between spaces, tabs, carriage returns and line feeds,
@@ -23,12 +24,11 @@ a 48 MB answer took 0.3 s and 34 MB on a laptop, the interpreter included,
 and two 32 MB files of one word each 16 MB. The step needs a memory limit
 of 128 MB or more, which leaves room.
 
-A file that is missing or cannot be read ends the script with an error, as a
-program that cannot judge does: exec makes that a fault for staff, never a
-score.
+A file that is missing or cannot be read ends the script with an error, so
+it writes no values: exec says so in `values_error`, and the run ends
+there, with no score.
 """
 
-import os
 import re
 import sys
 from collections.abc import Iterator
@@ -41,16 +41,18 @@ SPACE = frozenset(b" \t\r\n")
 NOT_SPACE = (b"\x0b", b"\x0c")
 """The bytes `bytes.split` splits on that are part of a word here."""
 WORD = re.compile(rb"[^ \t\r\n]+")
+DATA = Path("/data")
+OUTBOX = Path("/box/out")
 
 
 def main() -> int:
-    """Compare `output` with `answer` and write the report."""
-    report = Path(os.environ["UNICON_REPORT"])
-    if same(Path("output"), Path("answer")):
-        (report / "score").write_text("1\n")
-        (report / "verdict").write_text("0\n")
+    """Compare what the solution printed with `answer` and write the values."""
+    if same(DATA / "output" / "stdout", DATA / "answer"):
+        (OUTBOX / "verdict").write_text("accepted\n")
+        (OUTBOX / "score").write_text("1\n")
     else:
-        (report / "verdict").write_text("1\n")
+        (OUTBOX / "verdict").write_text("wrong_answer\n")
+        (OUTBOX / "score").write_text("0\n")
     return 0
 
 

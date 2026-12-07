@@ -1,7 +1,7 @@
 """Orgs and the roles held at them, at their contests and at their tasks.
 Roles live at the host and are read live; the package stores none. An org
 also has its event push, the one signed call the host makes to the platform
-when something in the org changes, and its service account's place in it.
+when something in the org changes.
 
 An org is made and found at the host by its id, the key it is filed under,
 never by the name people call it; that name is the platform's own.
@@ -30,8 +30,8 @@ class OrgPort(Protocol):
         ...
 
     async def create_roles(self, name: OrgId) -> None:
-        """Make the org's three roles and the org account's place in it. A
-        role that exists is kept, so this can be run again.
+        """Make the org's three roles. A role that exists is kept, so this
+        can be run again.
         """
         ...
 
@@ -45,19 +45,6 @@ class OrgPort(Protocol):
         """Make the org's one event push: every change in the org is sent to
         `url`, signed with `secret`. A push to that URL that exists is kept,
         so this can be run again.
-        """
-        ...
-
-    async def ensure_account_membership(self, name: OrgId, user_id: int) -> bool:
-        """Put the org's service account in its place in the org, the one
-        `create_roles` made, and say whether it had to be put back.
-        """
-        ...
-
-    async def remove_account_membership(self, name: OrgId, user_id: int) -> None:
-        """Take the org's service account out of its place in the org, which
-        the host asks for before the account itself may be deleted. An
-        account not there, or an org not there, changes nothing.
         """
         ...
 
@@ -88,10 +75,7 @@ class OrgPort(Protocol):
         ...
 
     async def revoke_role(self, user_id: int, scope: Scope, role: Role) -> None:
-        """Take the role away; revoking a role not held changes nothing. The
-        service account's place in the org is not a role, and this never
-        touches it.
-        """
+        """Take the role away; revoking a role not held changes nothing."""
         ...
 
     async def roles_of(self, as_: AsUser) -> tuple[RoleGrant, ...]:
@@ -110,7 +94,6 @@ class OrgPort(Protocol):
 
     async def holders_of(self, scope: Scope, role: Role) -> tuple[User, ...]:
         """Everyone holding the role directly at the scope, as the forge
-        lists them. Telling a person from a service account is the
-        platform's business, by the account's id.
+        lists them.
         """
         ...

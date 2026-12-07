@@ -1,9 +1,9 @@
-"""A program's manifest, its `program.yaml`: a report of each kind parses,
+"""A program's manifest, its `program.yaml`: a value of each kind parses,
 what breaks the format or a primitive's name rules is refused naming the
-file and the report, and the JSON the forge hands a primitive is what the
+file and the value, and the file the forge hands a primitive is what the
 primitive's own `read_manifest` accepts, checked against `exec` in the
-checkout beside this one, on both forms, whose name rules the forge
-copies.
+checkout beside this one, on both forms, whose name rules both read from
+exec's declaration.
 """
 
 import importlib.util
@@ -22,21 +22,22 @@ from forge.domain.program_manifest import (
     EXEC_OWN_NAMES,
     MAX_MANIFEST,
     PROGRAMS_OWN_NAMES,
-    Report,
+    Value,
     parse_program,
 )
 from forge.domain.workflow_definition import REPORT_NAME
-from forge.domain.yaml_models import InvalidDefinition, Problem, load_yaml, path_text
+from forge.domain.yaml_models import InvalidDefinition, Problem, path_text
 from tests.conftest import sibling
 
 PATH = "checker/program.yaml"
 EVERY_KIND = """\
-reports:
+values:
   score: {better: higher, at_least: 0, at_most: 1}
   error: {type: number, better: lower, at_least: 0, optional: true}
   steps: {}
   note: {type: text, optional: true}
   verdict_detail: {type: text}
+  verdict: {type: outcome, outcomes: {accepted: green, wrong_answer: red}, optional: true}
 """
 
 
@@ -58,10 +59,12 @@ def primitive(name: str, module: str) -> ModuleType:
 
 @pytest.fixture(scope="module", params=["one", "programs"])
 def checker(request: pytest.FixtureRequest) -> tuple[ModuleType, frozenset[str]]:
-    """exec's one form and its programs form, with the names the forge copies
-    for each.
+    """exec's one form and its programs form, with the names the forge reads
+    from exec's declaration for each.
     """
     own = {"one": EXEC_OWN_NAMES, "programs": PROGRAMS_OWN_NAMES}[request.param]
+    shared: Any = primitive("exec", "shared")
+    shared.DECLARATION = sibling("primitive-exec", "primitive.yaml")
     return primitive("exec", "inputs"), own
 
 
@@ -71,20 +74,30 @@ def refused(text: str, own_names: Collection[str] = EXEC_OWN_NAMES) -> InvalidDe
     return raised.value
 
 
-def read_by(module: ModuleType, manifest: bytes, tmp_path: Path) -> dict[str, Any]:
-    """The reports `module`'s `read_manifest` reads from `manifest`."""
-    path = tmp_path / "manifest.json"
+def read_by(
+    module: ModuleType, manifest: bytes, tmp_path: Path, own: frozenset[str]
+) -> dict[str, Any]:
+    """The values `module`'s `read_manifest` reads from `manifest`, no value
+    named one of `own`."""
+    path = tmp_path / "program.yaml"
     path.write_bytes(manifest)
-    read: dict[str, Any] = module.read_manifest(path, "the manifest")
+    read: dict[str, Any] = module.read_manifest(path, "the manifest", own)
     return read
 
 
-def test_a_report_of_each_kind_parses_in_the_files_order() -> None:
+def test_a_value_of_each_kind_parses_in_the_files_order() -> None:
     manifest = parse_program(EVERY_KIND, PATH, own_names=EXEC_OWN_NAMES)
 
-    assert list(manifest.reports) == ["score", "error", "steps", "note", "verdict_detail"]
+    assert list(manifest.values) == [
+        "score",
+        "error",
+        "steps",
+        "note",
+        "verdict_detail",
+        "verdict",
+    ]
     score, error, steps, note = (
-        manifest.reports[name] for name in ("score", "error", "steps", "note")
+        manifest.values[name] for name in ("score", "error", "steps", "note")
     )
     assert (score.type, score.optional, score.better, score.at_least, score.at_most) == (
         "number",
@@ -96,58 +109,85 @@ def test_a_report_of_each_kind_parses_in_the_files_order() -> None:
     assert (error.better, error.optional, error.at_most) == (Better.LOWER, True, None)
     assert (steps.type, steps.better, steps.at_least) == ("number", None, None)
     assert (note.type, note.optional) == ("text", True)
+    verdict = manifest.values["verdict"]
+    assert (verdict.type, verdict.optional, verdict.outcomes) == (
+        "outcome",
+        True,
+        {"accepted": "green", "wrong_answer": "red"},
+    )
 
 
 @pytest.mark.parametrize(
     ("text", "path", "message"),
     [
-        ("reports: {}\nversion: 1\n", "version", "Unicon does not know this setting."),
-        ("{}\n", "reports", "This is required."),
+        ("values: {}\nversion: 1\n", "version", "Unicon does not know this setting."),
+        ("{}\n", "values", "This is required."),
         (
-            "reports:\n  score: {title: Score}\n",
-            "reports.score.title",
+            "values:\n  score: {title: Score}\n",
+            "values.score.title",
             "Unicon does not know this setting.",
         ),
         (
-            "reports:\n  note: {type: text, better: higher}\n",
-            "reports.note.better",
+            "values:\n  note: {type: text, better: higher}\n",
+            "values.note.better",
             "note is text, and only a number says which way is better or its bounds.",
         ),
         (
-            "reports:\n  note: {type: text, at_most: 1}\n",
-            "reports.note.at_most",
+            "values:\n  note: {type: text, at_most: 1}\n",
+            "values.note.at_most",
             "note is text, and only a number says which way",
         ),
         (
-            "reports:\n  score: {at_least: 2, at_most: 1}\n",
-            "reports.score.at_most",
+            "values:\n  score: {at_least: 2, at_most: 1}\n",
+            "values.score.at_most",
             "score has at_least 2 above at_most 1, so no value fits.",
         ),
-        ("reports:\n  score: {better: faster}\n", "reports.score.better", "higher or lower"),
-        ("reports:\n  score: {type: file}\n", "reports.score.type", "number or text"),
-        ("reports:\n  score: {optional: 'yes'}\n", "reports.score.optional", "true or false"),
-        ("reports:\n  score: {at_most: .inf}\n", "reports.score.at_most", "a number"),
+        ("values:\n  score: {better: faster}\n", "values.score.better", "higher or lower"),
+        ("values:\n  score: {type: file}\n", "values.score.type", "number, text or outcome"),
         (
-            "reports:\n  score: {at_least: -1e400}\n",
-            "reports.score.at_least",
+            "values:\n  verdict: {type: outcome}\n",
+            "values.verdict.outcomes",
+            "verdict is an outcome, so list each word it may be with its colour",
+        ),
+        (
+            "values:\n  verdict: {type: outcome, outcomes: {accepted: teal}}\n",
+            "values.verdict.outcomes.accepted",
+            "This must be one of green, red",
+        ),
+        (
+            "values:\n  note: {type: text, outcomes: {accepted: green}}\n",
+            "values.note.outcomes",
+            "Only an outcome lists outcomes. Remove them.",
+        ),
+        (
+            "values:\n  verdict: {type: outcome, outcomes: {a: green}, better: higher}\n",
+            "values.verdict.better",
+            "verdict is an outcome",
+        ),
+        ("values:\n  score: {optional: 'yes'}\n", "values.score.optional", "true or false"),
+        ("values:\n  score: {at_most: .inf}\n", "values.score.at_most", "a number"),
+        (
+            "values:\n  score: {at_least: -1e400}\n",
+            "values.score.at_least",
             "too large for the primitive to read",
         ),
         (
-            "reports:\n  score: {at_most: 1" + "0" * 400 + "}\n",
-            "reports.score.at_most",
+            "values:\n  score: {at_most: 1" + "0" * 400 + "}\n",
+            "values.score.at_most",
             "too large for the primitive to read",
         ),
         (
-            "reports:\n  verdict: {}\n",
-            "reports.verdict",
-            "verdict is a name the primitive running the program gives itself.",
+            "values:\n  values_error: {}\n",
+            "values.values_error",
+            "values_error is a name the primitive running the program gives itself.",
         ),
-        ("reports:\n  time_ms: {}\n", "reports.time_ms", "time_ms is a name the primitive"),
-        ("reports:\n  Bad: {}\n", "reports.Bad", "'Bad' cannot be a report's name."),
-        ("reports:\n  " + "a" * 65 + ": {}\n", "reports." + "a" * 65, "at most 64"),
+        ("values:\n  time_ms: {}\n", "values.time_ms", "time_ms is a name the primitive"),
+        ("values:\n  stdout: {}\n", "values.stdout", "stdout is a name the primitive"),
+        ("values:\n  Bad: {}\n", "values.Bad", "'Bad' cannot be a value's name."),
+        ("values:\n  " + "a" * 65 + ": {}\n", "values." + "a" * 65, "at most 64"),
     ],
 )
-def test_a_manifest_that_breaks_a_rule_is_refused_naming_the_file_and_the_report(
+def test_a_manifest_that_breaks_a_rule_is_refused_naming_the_file_and_the_value(
     text: str, path: str, message: str
 ) -> None:
     problem = refused(text)
@@ -158,17 +198,24 @@ def test_a_manifest_that_breaks_a_rule_is_refused_naming_the_file_and_the_report
 
 
 def test_a_name_the_programs_form_gives_is_refused_only_on_that_form() -> None:
-    text = "reports:\n  ended: {type: text}\n  facts: {}\n"
+    text = "values:\n  signal: {type: text}\n  facts: {}\n"
 
-    assert list(parse_program(text, PATH, own_names=EXEC_OWN_NAMES).reports) == ["ended", "facts"]
+    assert list(parse_program(text, PATH, own_names=EXEC_OWN_NAMES).values) == [
+        "signal",
+        "facts",
+    ]
     assert [path_text(found["path"]) for found in refused(text, PROGRAMS_OWN_NAMES).errors] == [
-        "reports.ended",
-        "reports.facts",
+        "values.signal",
+        "values.facts",
+    ]
+    # How a program ended is exec's own on both forms.
+    assert [path_text(found["path"]) for found in refused("values:\n  ended: {}\n").errors] == [
+        "values.ended"
     ]
 
 
 def test_a_manifest_over_the_size_is_refused_unread() -> None:
-    padded = b"reports: {}\n" + b"#" * MAX_MANIFEST
+    padded = b"values: {}\n" + b"#" * MAX_MANIFEST
 
     with pytest.raises(InvalidDefinition) as raised:
         parse_program(padded, "diff/program.yaml", own_names=EXEC_OWN_NAMES)
@@ -176,21 +223,21 @@ def test_a_manifest_over_the_size_is_refused_unread() -> None:
     assert raised.value.errors == [
         Problem(path=(), message="A program.yaml can be at most 256 KB. Make it smaller.")
     ]
-    fits = b"reports: {}\n" + b"#" * (MAX_MANIFEST - 12)
-    assert parse_program(fits, "diff/program.yaml", own_names=EXEC_OWN_NAMES).reports == {}
+    fits = b"values: {}\n" + b"#" * (MAX_MANIFEST - 12)
+    assert parse_program(fits, "diff/program.yaml", own_names=EXEC_OWN_NAMES).values == {}
 
 
 def test_every_problem_is_listed_together() -> None:
-    problem = refused("reports:\n  verdict: {}\n  note: {type: text, better: higher}\n")
+    problem = refused("values:\n  output: {}\n  note: {type: text, better: higher}\n")
 
     assert problem.errors == [
         Problem(
-            path=("reports", "verdict"),
-            message="verdict is a name the primitive running the program gives itself. "
-            "Report this under another name.",
+            path=("values", "output"),
+            message="output is a name the primitive running the program gives itself. "
+            "Give this value another name.",
         ),
         Problem(
-            path=("reports", "note", "better"),
+            path=("values", "note", "better"),
             message="note is text, and only a number says which way is better or its bounds. "
             "Remove this.",
         ),
@@ -201,12 +248,12 @@ def test_every_problem_is_listed_together() -> None:
     ("key", "shown"), [("1", "1"), ("true", "true"), ("2.5", "2.5"), ("null", "null")]
 )
 def test_a_name_that_is_not_text_is_one_problem_at_its_written_path(key: str, shown: str) -> None:
-    problem = refused(f"reports:\n  {key}: {{title: x}}\n  score: {{}}\n")
+    problem = refused(f"values:\n  {key}: {{title: x}}\n  score: {{}}\n")
 
     assert problem.errors == [
         Problem(
-            path=("reports", shown),
-            message=f"'{shown}' cannot be a report's name. Use at most 64 lower case letters, "
+            path=("values", shown),
+            message=f"'{shown}' cannot be a value's name. Use at most 64 lower case letters, "
             "digits and underscores (_), starting with a letter.",
         )
     ]
@@ -215,39 +262,38 @@ def test_a_name_that_is_not_text_is_one_problem_at_its_written_path(key: str, sh
 def test_the_name_rules_are_the_primitives_own(checker: tuple[ModuleType, frozenset[str]]) -> None:
     module, own = checker
 
-    assert module.REPORT_NAME.pattern == REPORT_NAME.pattern
-    reserved = module.PROGRAMS_OWN_NAMES if own == PROGRAMS_OWN_NAMES else module.OWN_NAMES
-    assert own == reserved
-    assert frozenset(Report.model_fields) == module.REPORT_KEYS
+    assert module.VALUE_NAME.pattern == REPORT_NAME.pattern
+    assert own == module.own_names(own == PROGRAMS_OWN_NAMES)
+    assert frozenset(Value.model_fields) == module.VALUE_KEYS
 
 
 @pytest.mark.parametrize(
     "text",
     [
         EVERY_KIND,
-        "reports: {}\n",
-        "reports:\n  share: {better: higher, at_least: 0.1, at_most: 1.0000000000000000001}\n",
-        "reports:\n  big: {at_least: -12345678901234567890123, at_most: 1e300}\n",
+        "values: {}\n",
+        "values:\n  share: {better: higher, at_least: 0.1, at_most: 1.0000000000000000001}\n",
+        "values:\n  big: {at_least: -12345678901234567890123, at_most: 1e300}\n",
     ],
 )
-def test_the_primitive_reads_the_json_as_the_forge_parsed_it(
+def test_the_primitive_reads_the_yaml_as_the_forge_parsed_it(
     checker: tuple[ModuleType, frozenset[str]], text: str, tmp_path: Path
 ) -> None:
     module, own = checker
     manifest = parse_program(text, PATH, own_names=own)
 
-    read = read_by(module, exact_json.dumps(load_yaml(text)).encode(), tmp_path)
+    read = read_by(module, text.encode(), tmp_path, own)
 
-    assert list(read) == list(manifest.reports)
-    for name, report in manifest.reports.items():
-        assert (read[name].kind, read[name].optional) == (report.type, report.optional)
-        assert (read[name].at_least, read[name].at_most) == (report.at_least, report.at_most)
+    assert list(read) == list(manifest.values)
+    for name, value in manifest.values.items():
+        assert (read[name].kind, read[name].optional) == (value.type, value.optional)
+        assert (read[name].at_least, read[name].at_most) == (value.at_least, value.at_most)
 
 
 @pytest.mark.parametrize(
-    "reports",
+    "values",
     [
-        {"verdict": {"type": "number"}},
+        {"outcome": {"type": "number"}},
         {"time_ms": {"type": "number"}},
         {"Bad": {"type": "number"}},
         {"score": {"type": "number", "title": "Score"}},
@@ -258,15 +304,15 @@ def test_the_primitive_reads_the_json_as_the_forge_parsed_it(
     ],
 )
 def test_what_the_forge_refuses_the_primitive_refuses_too(
-    checker: tuple[ModuleType, frozenset[str]], reports: dict[str, Any], tmp_path: Path
+    checker: tuple[ModuleType, frozenset[str]], values: dict[str, Any], tmp_path: Path
 ) -> None:
     """The forge refuses at the save what the primitive would refuse at the
     run, so no manifest it hands over is one the primitive refuses.
     """
     module, own = checker
-    manifest = exact_json.dumps({"reports": reports}).encode()
+    manifest = exact_json.dumps({"values": values}).encode()
 
     with pytest.raises(module.PrimitiveError):
-        read_by(module, manifest, tmp_path)
+        read_by(module, manifest, tmp_path, own)
     with pytest.raises(InvalidDefinition):
-        parse_program(exact_json.dumps({"reports": reports}), PATH, own_names=own)
+        parse_program(exact_json.dumps({"values": values}), PATH, own_names=own)

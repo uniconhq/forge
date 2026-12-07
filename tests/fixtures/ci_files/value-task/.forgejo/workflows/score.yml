@@ -31,39 +31,29 @@ jobs:
     - uses: actions/checkout@main
       with:
         path: step/in/task
-        token: ${{ secrets.UNICON_CHECKOUT }}
         lfs: true
         persist-credentials: false
         sparse-checkout-cone-mode: false
-        sparse-checkout: "/programs/mean/\n/programs/mean/program.yaml"
+        sparse-checkout: "/programs/mean/\n/programs/mean/program.yaml\n/lock.json"
     - uses: forgejo/download-artifact@main
       continue-on-error: true
       with:
         name: out-fetch
         path: step/in/art/out-fetch
-    - id: prep
-      run: unicon-step prepare
-      env:
-        RUN: ${{ inputs.run }}
-        MINUTES: ${{ fromJSON(inputs.run).minutes['exec-mean'] }}
-        CHECKOUT_SECONDS: '240'
-        TYPES: '{"environment": "file", "source": "folder", "language": "enum", "entry": "text", "stdin": "file", "files": "named_files", "loads": "named_files", "manifest": "file", "self_reported": "boolean", "args": "text", "time_limit": "number", "memory_limit": "number", "programs": {"source": "folder", "language": "enum", "entry": "text", "files": "named_files", "args": "text", "time_limit": "number", "memory_limit": "number", "manifest": "file", "stops_others": "boolean"}, "links": "links"}'
-        PORT_source: '{"task": "/programs/mean/"}'
-        PORT_language: '"python"'
-        PORT_files/runs.json: '{"runs": ["1704e1d77872"]}'
-        PORT_manifest: '{"task": "/programs/mean/program.yaml"}'
-        PORT_time_limit: '"2"'
-        PORT_memory_limit: '"256"'
-    - name: unicon/exec@v4
-      uses: docker://ghcr.io/uniconhq/primitive-exec@sha256:0000000000000000000000000000000000000000000000000000000000000000
-      if: steps.prep.outputs.skip != 'true'
+    - name: unicon/exec
+      run: /usr/local/bin/exec step
       continue-on-error: true
       env:
+        RUNS: ${{ toJSON(fromJSON(inputs.run).runs) }}
         UNICON_STEP_MEMORY_MB: ${{ fromJSON(inputs.run).memory['exec-mean'] }}
-      with:
-        entrypoint: timeout
-        args: -s KILL ${{ steps.prep.outputs.limit }} unicon-exec run ${{ github.workspace }}/step
-    - run: unicon-step seal
+        TYPES: '{"environment": "file", "program": "folder", "language": "enum", "entry": "text", "data": "named_files", "manifest": "file", "cpu_time_limit": "number", "wall_time_limit": "number", "memory_limit": "number", "programs": {"environment": "file", "program": "folder", "language": "enum", "entry": "text", "data": "named_files", "manifest": "file", "cpu_time_limit": "number", "wall_time_limit": "number", "memory_limit": "number", "stops_others": "boolean"}, "links": "links"}'
+        PORT_program/0: '{"task": "/programs/mean/"}'
+        PORT_language: '"python"'
+        PORT_data/runs.json: '{"runs": ["1704e1d77872"]}'
+        PORT_manifest: '{"task": "/programs/mean/program.yaml"}'
+        PORT_memory_limit: '"256"'
+        PORT_environment: '{"task": "/lock.json", "set": "task"}'
+    - run: find step -path step/in -prune -o -type d -o -type f -links 1 -o -print -exec false {} +
     - uses: forgejo/upload-artifact@main
       with:
         name: out-exec-mean

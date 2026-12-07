@@ -3,12 +3,11 @@
 import base64
 import hashlib
 import secrets
-from collections.abc import Sequence
 from dataclasses import replace
 from urllib.parse import parse_qs, urlencode, urlsplit
 
 from forge.adapters.git.fake.state import State
-from forge.domain.errors import Conflict, Forbidden, Rejected
+from forge.domain.errors import Conflict, Forbidden
 from forge.domain.identity import PLATFORM, Credential, User
 from forge.port.identity import SignedIn
 
@@ -124,20 +123,6 @@ class FakeIdentity:
         self._state.passwords[user.id] = password
         return user
 
-    async def mint_token(
-        self, username: str, password: str, *, name: str, scopes: Sequence[str]
-    ) -> str:
-        self._state.record(
-            "mint_token", PLATFORM, username=username, name=name, scopes=list(scopes)
-        )
-        self._state.check_up()
-        user = self._state.user_named(username)
-        if self._state.passwords.get(user.id) != password:
-            raise Forbidden(f"the forge did not accept the password of {username}")
-        token = secrets.token_urlsafe(16)
-        self._state.tokens[token] = user.id
-        return token
-
     async def deactivate_user(self, user_id: int) -> None:
         self._state.record("deactivate_user", PLATFORM, user_id=user_id)
         self._state.check_up()
@@ -153,19 +138,12 @@ class FakeIdentity:
         self._state.revoke_credentials(user_id)
 
     async def delete_user(self, user_id: int) -> None:
-        """Refused while the user is an org's service account in its place
-        there, as a real forge refuses to delete a member of a team.
-        """
         self._state.record("delete_user", PLATFORM, user_id=user_id)
         self._state.check_up()
         username = self._state.username(user_id)
-        if any(user_id in org.account_members for org in self._state.orgs.values()):
-            raise Rejected(f"{username} still has a place in an org")
         del self._state.users[user_id]
         self._state.passwords.pop(user_id, None)
         self._state.revoke_credentials(user_id)
-        for token in [token for token, owner in self._state.tokens.items() if owner == user_id]:
-            del self._state.tokens[token]
         for org in self._state.orgs.values():
             for members in org.roles.values():
                 members.discard(user_id)

@@ -12,7 +12,6 @@ in a fixed word that says what it is:
     <org>/<contest>.<owner>.desk
     <org>/<contest>.<task>.<owner>.sub
     <owner>/<name>.workflow
-    unicon/<name>.primitive
 
 The owner of a workspace is an entrant, `entrant.<id>`, its id as 32 hex
 digits, and is read back as everything between the second dot and the final
@@ -32,7 +31,6 @@ from dataclasses import dataclass
 from forge.domain.errors import NotFound
 from forge.domain.ids import (
     ContestId,
-    PrimitiveId,
     PublicationId,
     SubmissionId,
     TaskId,
@@ -51,7 +49,6 @@ TASK = "task"
 DESK = "desk"
 SUBMISSION = "sub"
 WORKFLOW = "workflow"
-PRIMITIVE = "primitive"
 
 PUBLISHED_PREFIX = "published/"
 SUBMISSION_PREFIX = "submission/"
@@ -253,10 +250,6 @@ def thread_pushed(kind: str, body: bytes) -> ThreadChange | None:
     except ValueError, KeyError, TypeError, AttributeError, MalformedId:
         return None
     return change if change.kind.value in labels else None
-
-
-def primitive_repo(value: PrimitiveId) -> str:
-    return f"{value}.{PRIMITIVE}"
 
 
 def publication_id(task: TaskRef, number: int) -> PublicationId:

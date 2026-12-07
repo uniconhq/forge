@@ -2,7 +2,7 @@
 them, and the identity a call through the port is made under.
 """
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 
 
@@ -34,8 +34,8 @@ class Credential:
 
 @dataclass(frozen=True, slots=True)
 class Platform:
-    """The platform's own service account, which provisions and creates
-    protected versions.
+    """The platform's own service account, which provisions, creates
+    protected versions, and starts and reads the gradings' runs.
     """
 
 
@@ -49,29 +49,6 @@ class AsUser:
     credential: Credential
 
 
-@dataclass(frozen=True, slots=True)
-class OrgAccountRef:
-    """The org account as the CI's implementation sets it up: its username
-    and id at the forge, and the password it was just given there, which is
-    never stored.
-    """
-
-    username: str
-    forge_user_id: int
-    password: str = field(repr=False)
-
-
-@dataclass(frozen=True, slots=True)
-class AsOrgAccount:
-    """A call made as the service account that starts the gradings of one
-    org. It carries the account's credential at the forge, the way `AsUser`
-    carries a person's; it is not printed.
-    """
-
-    org: str
-    forge_token: str = field(repr=False)
-
-
-Identity = Platform | AsUser | AsOrgAccount
+Identity = Platform | AsUser
 
 PLATFORM = Platform()

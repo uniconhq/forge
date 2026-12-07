@@ -2,7 +2,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
 
-from forge.domain.blocks.catalogue import ALL, EXEC, FIRST_NOT_PASSED
+from forge.domain.blocks.catalogue import EXEC
 from forge.domain.blocks.check import ValuesCheck
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import TaskCheck
@@ -52,6 +52,12 @@ class EntrantInput:
     parts: int | None = None
     part_details: tuple[tuple[str | None, int], ...] | None = None
 
+    @property
+    def offered(self) -> tuple[str, ...]:
+        """The options the task offers the entrant: its form's, or else
+        all of the enum's."""
+        return self.form.options if self.form.options is not None else (self.options or ())
+
 
 @dataclass(frozen=True, slots=True)
 class RunsFile:
@@ -80,15 +86,16 @@ class RunsFile:
 class ProgramValue:
     """A value its `exec` block's program works out (SIMPLER-CORE.md 14):
     the value, the folder the program and its `program.yaml` are in, the
-    language, the group whose runs it reads, its limits in seconds and
-    megabytes, and the one number report its `program.yaml` declares.
+    language, the group whose runs it reads, its limits in seconds, none
+    when it gives none, and megabytes, and the one number value its
+    `program.yaml` declares.
     """
 
     value: str
     folder: str
     language: str
     group: str
-    time_limit: int | Decimal
+    time_limit: int | Decimal | None
     memory_limit: int | Decimal
     report: str
     better: Better
@@ -105,8 +112,10 @@ class RunTask:
     entrant's inputs, the settings the task gives once, the columns
     self-reported with the entrant inputs that make them so, the id of
     every key it has had, each step's outputs a manifest the task gives
-    declares (`_Binder.manifest_outputs`), each value's program, and its
-    checks (`forge.domain.checks`).
+    declares (`_Binder.manifest_outputs`), each value's program, its
+    checks (`forge.domain.checks`), and whether the entrant's code runs in
+    the same box as a program given the organiser's manifest
+    (`shared_box`).
     """
 
     runs: tuple[Run, ...]
@@ -120,6 +129,7 @@ class RunTask:
     manifest_outputs: Mapping[str, Mapping[str, Port]] = field(default_factory=dict)
     programs: Mapping[str, ProgramValue] = field(default_factory=dict)
     checks: tuple[TaskCheck, ...] = ()
+    shared_box: bool = False
 
     @property
     def columns(self) -> frozenset[str]:
@@ -140,15 +150,14 @@ class RunTask:
 
     def early(self, *, released: bool = False) -> frozenset[str]:
         """The ids of the early runs: those whose results a run entry shows
-        during the contest, every run for `first_not_passed`, which may pick
-        any of them, and those a value shown then reads, directly or through
-        others. A run entry showing only the runs' inputs makes none early.
+        during the contest, and those a value shown then reads, directly or
+        through others. A run entry showing only the runs' inputs makes none early.
         """
         moments = self.during(released=released)
         groups: set[str] = set()
         for of, fields in picks(self.show, moments).items():
             if results(of, fields, self.columns):
-                groups.add(ALL if of == FIRST_NOT_PASSED else of)
+                groups.add(of)
         for name in listed(self.show, "values", moments):
             if name in self.values.reads:
                 groups |= self.values.through(name).groups
@@ -193,7 +202,7 @@ class RunTask:
                 continue
             for of, moments in shown.items():
                 sooner = moments - {AFTER_RELEASE}
-                runs = self.groups.get(ALL if of == FIRST_NOT_PASSED else of, ())
+                runs = self.groups.get(of, ())
                 if sooner and read & set(runs):
                     found.append(
                         f"{of}, shown {shown_when(sooner)}, holds runs {name} reads, so "
@@ -246,7 +255,8 @@ def self_reported_question(task: RunTask, previous: RunsFile | None) -> str | No
     could set is new, or set through other inputs than under `previous`, the
     latest publication's runs file (#504), or when a value reading such a
     column is new or newly listed in `show` (stage 4 open 74), so it asks
-    once per version that changes one; none otherwise.
+    once per version that changes one; none otherwise. When the entrant's
+    code shares a box with the organiser's files, it says so too.
     """
     then = previous.self_reported if previous is not None else {}
     moved = sorted(name for name, inputs in task.self_reported.items() if then.get(name) != inputs)
@@ -265,7 +275,7 @@ def self_reported_question(task: RunTask, previous: RunsFile | None) -> str | No
             f"{joined(fresh)} {'reads' if one else 'read'} {joined(columns)}, which what "
             f"the entrant gives as {joined(inputs)} could set, and {'is' if one else 'are'} "
             f"new or newly shown, so {'it is' if one else 'they are'} self-reported: entrants "
-            "could give themselves any result there. Confirm the task means it."
+            f"could give themselves any result there.{_shared(task)} Confirm the task means it."
         )
     if not moved:
         return None
@@ -280,4 +290,16 @@ def self_reported_question(task: RunTask, previous: RunsFile | None) -> str | No
             f", as {'is' if len(values) == 1 else 'are'} {joined(values)}, reading "
             f"{'it' if one else 'them'}"
         )
-    return f"{said}: entrants could give themselves any result there. Confirm the task means it."
+    return (
+        f"{said}: entrants could give themselves any result there.{_shared(task)} Confirm the "
+        "task means it."
+    )
+
+
+def _shared(task: RunTask) -> str:
+    if not task.shared_box:
+        return ""
+    return (
+        " The entrant's code runs in the same box as the organiser's files, so it can read "
+        "them and change the results."
+    )

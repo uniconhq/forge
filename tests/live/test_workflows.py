@@ -17,7 +17,7 @@ import httpx
 import pytest
 
 from forge.adapters.git.forgejo import ForgejoForge
-from forge.domain.errors import Conflict, Forbidden, NotFound, Unavailable
+from forge.domain.errors import Conflict, Forbidden, NotFound
 from forge.domain.identity import AsUser
 from forge.domain.ids import OrgId
 from forge.domain.roles import Role, Scope
@@ -83,22 +83,27 @@ def _repo(admin: httpx.Client, owner: str, name: str) -> dict[str, Any]:
 
 def _made_as_asked(admin: httpx.Client, owner: str, name: str, author: str) -> None:
     """The repository carries the workflow mark, is public, its every branch
-    is pushed to by the platform alone, every tag is the platform's, Actions
-    is off as the host makes every repo, and its first commit names the
-    person as author.
+    is pushed to by the platform alone (the owner's own push is refused in
+    `test_the_owner_of_a_workflow_neither_pushes_to_it_nor_moves_its_tags`),
+    every tag is the platform's, Actions is off as the host makes every
+    repo, and its first commit names the person as author.
     """
     path = f"/api/v1/repos/{owner}/{name}.workflow"
     assert TOPIC in admin.get(f"{path}/topics").json()["topics"]
     record = _repo(admin, owner, name)
     assert (record["private"], record["has_actions"]) == (False, False)
-    rules = admin.get(f"{path}/branch_protections").json()
-    assert sorted((rule["rule_name"], *rule["push_whitelist_usernames"]) for rule in rules) == [
-        ("**", platform_account(admin))
-    ]
-    tags = admin.get(f"{path}/tag_protections").json()
-    assert [(entry["name_pattern"], entry["whitelist_usernames"]) for entry in tags] == [
-        ("*", [platform_account(admin)])
-    ]
+    (rule,) = admin.get(f"{path}/branch_protections").json()
+    assert (rule["rule_name"], rule["enable_push_whitelist"], rule["apply_to_admins"]) == (
+        "**",
+        True,
+        True,
+    )
+    # Forgejo names only the repository's readers in these lists, so the
+    # platform, a site admin and no collaborator, is left out of a person's.
+    assert set(rule["push_whitelist_usernames"]) <= {platform_account(admin)}
+    (tags,) = admin.get(f"{path}/tag_protections").json()
+    assert tags["name_pattern"] == "*"
+    assert set(tags["whitelist_usernames"]) <= {platform_account(admin)}
     (first,) = admin.get(f"{path}/commits", params={"sha": "main"}).json()
     assert first["author"]["login"] == author
 
@@ -399,11 +404,10 @@ async def test_of_two_creates_filling_one_empty_repository_exactly_one_makes_it(
         return_exceptions=True,
     )
 
-    # The host refuses the later of two first commits at once, though as an
-    # error of its own rather than a conflict; one made before the other is
-    # Conflict, as the forgejo area tests show.
+    # The host refuses the later of two first commits at once, as a rejected
+    # push, which forge reads as Conflict.
     refused = [result for result in results if isinstance(result, BaseException)]
-    assert len(refused) == 1 and isinstance(refused[0], Conflict | Unavailable), results
+    assert len(refused) == 1 and isinstance(refused[0], Conflict), results
     winner = DEFINITION if not isinstance(results[0], BaseException) else other
     workflow = next(result for result in results if not isinstance(result, BaseException))
     _, draft = await forge.workflows.read_workflow_draft(

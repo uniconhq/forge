@@ -1,12 +1,11 @@
-"""Workflows and primitives as the port describes them. A workflow is an
-arrangement of grading steps owned by an org or a user, and public; a
-primitive is one grading step, defined by the platform alone.
+"""Workflows as the port describes them: an arrangement of grading steps
+owned by an org or a user, and public.
 """
 
 from dataclasses import dataclass
 from datetime import datetime
 
-from forge.domain.ids import PrimitiveId, WorkflowId
+from forge.domain.ids import WorkflowId
 
 MAX_DEPTH = 4
 """The most workflows a chain of calls below a workflow may hold: Forgejo
@@ -29,10 +28,3 @@ class Workflow:
     stars: int
     versions: tuple[str, ...]
     description: str = ""
-
-
-@dataclass(frozen=True, slots=True)
-class Primitive:
-    id: PrimitiveId
-    name: str
-    versions: tuple[str, ...]

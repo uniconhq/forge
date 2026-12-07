@@ -11,13 +11,14 @@ from typing import cast
 
 from forge.domain.environment import (
     PLATFORMS,
+    Asked,
     CondaPiece,
-    Environment,
     EnvironmentLock,
     LanguageLock,
     MavenJar,
     NpmPackage,
     Wheel,
+    locked_sets,
     pieces_fingerprint,
 )
 from forge.domain.environment.tools import SOURCES, TOOLS
@@ -41,101 +42,99 @@ NEWEST = {
 
 class FakePackages:
     def __init__(self) -> None:
-        self.calls: list[Environment] = []
+        self.calls: list[Asked] = []
 
     @asynccontextmanager
     async def prepare(
         self,
-        asked: Environment,
+        asked: Asked,
         *,
         cap: int,
         previous: EnvironmentLock | None = None,
         proceed: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[PreparedEnvironment]:
         self.calls.append(asked)
-        platforms: dict[str, dict[str, LanguageLock]] = {platform: {} for platform in PLATFORMS}
         files: dict[str, Path] = {}
         with TemporaryDirectory(prefix="unicon-test-packages-") as folder:
-            for language, entry in asked.requirements().items():
-                if proceed is not None:
-                    await proceed()
-                for platform in PLATFORMS:
-                    old = previous.platforms.get(platform, {}).get(language) if previous else None
-                    if old and old.conda and old.asked == entry:
-                        platforms[platform][language] = old
-                        continue
-                    version = str(entry.get("version", NEWEST[language]))
-                    digest, size = _kept(folder, files, platform, language, entry)
-                    piece = CondaPiece(
-                        name=TOOLS[language],
-                        version=version,
-                        build="test",
-                        subdir=platform,
-                        file_name=f"{TOOLS[language]}-{version}-test.conda",
-                        url=f"https://conda.anaconda.org/conda-forge/{platform}/test.conda",
-                        sha256=digest,
-                        size=size,
-                        record={},
-                    )
-                    conda: list[CondaPiece] = [piece]
-                    wheels: list[Wheel] = []
-                    jars: list[MavenJar] = []
-                    tree: list[NpmPackage] = []
-                    for each in cast(list[str], entry.get("packages", [])):
-                        digest, size = _kept(folder, files, platform, language, each)
-                        name = (
-                            each.split(":")[1]
-                            if ":" in each
-                            else re.split(r"(?<!^)[@=<>!~\[ ;]", each)[0]
-                        )
-                        source = SOURCES[language]
-                        if source == "r":
-                            conda.append(
-                                piece.model_copy(
-                                    update={"name": f"r-{name}", "sha256": digest, "size": size}
-                                )
-                            )
-                        elif source == "pypi":
-                            wheels.append(
-                                Wheel(
-                                    name=name,
-                                    version="1",
-                                    file_name=f"{name}-1-py3-none-any.whl",
-                                    sha256=digest,
-                                    size=size,
-                                )
-                            )
-                        elif source == "maven":
-                            jars.append(
-                                MavenJar(
-                                    coord=each,
-                                    file_name=f"{name}-1.jar",
-                                    url=f"https://repo1.maven.org/maven2/{name}-1.jar",
-                                    sha256=digest,
-                                    size=size,
-                                )
-                            )
-                        else:
-                            tree.append(
-                                NpmPackage(
-                                    path=f"node_modules/{name}",
-                                    name=name,
-                                    version="1.0.0",
-                                    url=f"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz",
-                                    sha256=digest,
-                                    size=size,
-                                )
-                            )
-                    platforms[platform][language] = LanguageLock(
-                        asked=entry,
-                        picked=f"{TOOLS[language]} {version}",
-                        fingerprint=pieces_fingerprint(conda, wheels, jars, tree),
-                        conda=conda,
-                        pypi=wheels,
-                        maven=jars,
-                        npm=tree,
-                    )
-            yield PreparedEnvironment(EnvironmentLock(platforms=platforms), files)
+
+            async def one(language: str, entry: dict[str, object]) -> dict[str, LanguageLock]:
+                return {
+                    platform: _locked(folder, files, platform, language, entry)
+                    for platform in PLATFORMS
+                }
+
+            lock = await locked_sets(asked, previous, one, proceed)
+            yield PreparedEnvironment(lock, files)
+
+
+def _locked(
+    folder: str, files: dict[str, Path], platform: str, language: str, entry: dict[str, object]
+) -> LanguageLock:
+    version = str(entry.get("version", NEWEST[language]))
+    digest, size = _kept(folder, files, platform, language, entry)
+    piece = CondaPiece(
+        name=TOOLS[language],
+        version=version,
+        build="test",
+        subdir=platform,
+        file_name=f"{TOOLS[language]}-{version}-test.conda",
+        url=f"https://conda.anaconda.org/conda-forge/{platform}/test.conda",
+        sha256=digest,
+        size=size,
+        record={},
+    )
+    conda: list[CondaPiece] = [piece]
+    wheels: list[Wheel] = []
+    jars: list[MavenJar] = []
+    tree: list[NpmPackage] = []
+    for each in cast(list[str], entry.get("packages", [])):
+        digest, size = _kept(folder, files, platform, language, each)
+        name = each.split(":")[1] if ":" in each else re.split(r"(?<!^)[@=<>!~\[ ;]", each)[0]
+        source = SOURCES[language]
+        if source == "r":
+            conda.append(
+                piece.model_copy(update={"name": f"r-{name}", "sha256": digest, "size": size})
+            )
+        elif source == "pypi":
+            wheels.append(
+                Wheel(
+                    name=name,
+                    version="1",
+                    file_name=f"{name}-1-py3-none-any.whl",
+                    sha256=digest,
+                    size=size,
+                )
+            )
+        elif source == "maven":
+            jars.append(
+                MavenJar(
+                    coord=each,
+                    file_name=f"{name}-1.jar",
+                    url=f"https://repo1.maven.org/maven2/{name}-1.jar",
+                    sha256=digest,
+                    size=size,
+                )
+            )
+        else:
+            tree.append(
+                NpmPackage(
+                    path=f"node_modules/{name}",
+                    name=name,
+                    version="1.0.0",
+                    url=f"https://registry.npmjs.org/{name}/-/{name}-1.0.0.tgz",
+                    sha256=digest,
+                    size=size,
+                )
+            )
+    return LanguageLock(
+        asked=entry,
+        picked=f"{TOOLS[language]} {version}",
+        fingerprint=pieces_fingerprint(conda, wheels, jars, tree),
+        conda=conda,
+        pypi=wheels,
+        maven=jars,
+        npm=tree,
+    )
 
 
 def _kept(folder: str, files: dict[str, Path], *parts: object) -> tuple[str, int]:

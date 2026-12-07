@@ -1,9 +1,8 @@
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
-from forge.domain.blocks.catalogue import ALL, EXEC, EXEC_MEMORY_LIMIT, EXEC_TIME_LIMIT, SHOWN_FACTS
+from forge.domain.blocks.catalogue import ALL, EXEC, EXEC_MEMORY_LIMIT, SHOWN_FACTS
 from forge.domain.blocks.check import ValuesCheck, check_names, check_values
 from forge.domain.blocks.evaluate import blocks_in
 from forge.domain.content import has_path
@@ -16,12 +15,11 @@ from forge.domain.definitions import (
     form_problems,
 )
 from forge.domain.grading import Machine
-from forge.domain.plan_basics import SECRET_NAME
 from forge.domain.port_values import scalar_to_text, type_in_words
 from forge.domain.primitives import PROGRAMS, Port
 from forge.domain.program_manifest import EXEC_OWN_NAMES, PROGRAM_FILE, parse_program
 from forge.domain.run_task.models import EntrantInput, ProgramValue, Run, RunsFile
-from forge.domain.run_task.records import MOST_RUNS, SECRETS_LATER
+from forge.domain.run_task.records import MOST_RUNS
 from forge.domain.run_task.show_rules import (
     ShowNames,
     _compiled_later,
@@ -37,16 +35,18 @@ from forge.domain.run_task.task_helpers import (
     _value_problem,
 )
 from forge.domain.run_workflow import (
+    COLUMN_TYPES,
     InputManifest,
     Program,
     ResolvedReport,
     ResolvedStep,
     RunWorkflowCheck,
-    report_ports,
+    TimeLimitOrder,
+    WallLimit,
+    value_ports,
 )
 from forge.domain.types import Type
 from forge.domain.workflow_definition import (
-    RUN_NAMES,
     BadReference,
     RunInput,
     RunWorkflow,
@@ -67,11 +67,6 @@ def manifest_inputs(checked: RunWorkflowCheck) -> set[str]:
     }
 
 
-@dataclass(frozen=True, slots=True)
-class _Secret:
-    name: str
-
-
 class _Binder:
     def __init__(
         self,
@@ -79,14 +74,12 @@ class _Binder:
         workflow: RunWorkflow,
         checked: RunWorkflowCheck,
         paths: Collection[str],
-        secrets: Collection[str],
         machine: Machine,
     ) -> None:
         self.task = definition
         self.workflow = workflow
         self.checked = checked
         self.paths = paths
-        self.secrets = secrets
         self.machine = machine
         self.problems: list[Problem] = []
         self.settings: dict[str, object] = {}
@@ -124,11 +117,9 @@ class _Binder:
                     "solution}}, or write entrant alone.",
                 )
                 continue
-            problem = self._setting_problem(wanted, given)
+            problem = _value_problem(wanted, given, self.paths)
             if problem is not None:
                 self.refuse(at, problem)
-            elif isinstance(given, dict):
-                self.settings[name] = _Secret(str(given["secret"]))
             else:
                 self.settings[name] = given
         self._per_run()
@@ -169,25 +160,6 @@ class _Binder:
             count or None,
             _part_details(details) if parts else None,
         )
-
-    def _setting_problem(self, wanted: RunInput, given: object) -> str | None:
-        if isinstance(given, dict) and "secret" in given:
-            secret = given.get("secret")
-            if (
-                set(given) != {"secret"}
-                or not isinstance(secret, str)
-                or not SECRET_NAME.match(secret)
-            ):
-                return "Give a secret as {secret: <name>}, a name the org holds it under."
-            if wanted.type is not Type.TEXT:
-                return (
-                    f"Only a text input can be a secret, and this one takes "
-                    f"{type_in_words(wanted.type)}."
-                )
-            if secret not in self.secrets:
-                return SECRETS_LATER
-            return None
-        return _value_problem(wanted, given, self.paths)
 
     def _per_run(self) -> None:
         """Each input set for each run: a task's value per run, checked as
@@ -352,26 +324,31 @@ class _Binder:
         scoring = self.task.scoring
         for path, message in check_names(scoring.groups, scoring.values):
             self.refuse(("scoring", *path), message)
-        columns, texts = self._columns(manifests)
+        columns, texts, words = self._columns(manifests)
         found = check_values(
             scoring.values,
             groups=[*scoring.groups],
             columns=columns,
             keys=self.repeated,
             texts=texts,
+            words=words,
         )
         for path, message in found.problems:
             self.refuse(("scoring", *path), message)
         return found
 
-    def _columns(self, manifests: Mapping[str, bytes]) -> tuple[dict[str, str | None], set[str]]:
+    def _columns(
+        self, manifests: Mapping[str, bytes]
+    ) -> tuple[dict[str, str | None], set[str], dict[str, tuple[str, ...]]]:
         """Each column of a run, none for a number a fold may read and the
-        reason for any other, and the columns that are text a formula may
-        read: `verdict` and the text of an input set for each run. A step's text output
-        is shown with the run and is not among them.
+        reason for any other; the columns that are text a formula may read:
+        the text of an input set for each run, and an outcome, read as its
+        word; and each outcome column's words. A step's text output is shown
+        with the run and is not among them.
         """
         columns: dict[str, str | None] = {}
         texts: set[str] = set()
+        words: dict[str, tuple[str, ...]] = {}
         for name in [*self.repeated, *(name for name, each in self.entrant.items() if each.parts)]:
             kind = self.workflow.inputs[name].type
             if kind is Type.NUMBER:
@@ -383,36 +360,39 @@ class _Binder:
                 columns[name] = f"{name} is {type_in_words(kind)}, and blocks read numbers only."
         for name, report in self.checked.reports.items():
             port = report.port or self._deferred_port(report, manifests)
-            if port is not None and port.type not in (Type.NUMBER, Type.TEXT):
+            if port is not None and port.type not in COLUMN_TYPES:
                 continue
             if port is None or port.type is Type.NUMBER:
                 columns[name] = None
+            elif port.type is Type.OUTCOME:
+                columns[name] = f"{name} is an outcome, a word, and this reads a number."
+                texts.add(name)
+                words[name] = tuple(port.outcomes or ())
             else:
                 columns[name] = (
-                    f"{name} is text, shown with its run, and a formula reads verdict "
-                    "and the text of an input set for each run."
+                    f"{name} is text, shown with its run, and a formula reads only the text "
+                    "of an input set for each run, or an outcome's word."
                 )
-        columns["verdict"] = "verdict is text, and this reads a number."
-        texts.add("verdict")
-        columns["passed"] = None
-        return columns, texts
+        return columns, texts, words
 
     def _deferred_port(self, report: ResolvedReport, manifests: Mapping[str, bytes]) -> Port | None:
-        """The type a report of a manifest the task gives has, in the first
-        file the task fills it with that reads and reports it; two files that
+        """The type a value of a manifest the task gives has, in the first
+        file the task fills it with that reads and declares it; two files that
         disagree are refused at `manifest_types`.
         """
         program = report.made_by
         if program is None or not isinstance(program.manifest, InputManifest):
             return None
-        types: dict[str, str] = {}
+        found: dict[str, tuple[str, Port]] = {}
         for path in self._filled_with(program.manifest.input):
             read = _read_manifest(path, manifests, program)
-            if read is not None and report.output in read.reports:
-                types.setdefault(read.reports[report.output].type, path)
-        if not types:
+            if read is not None and report.output in read.values:
+                value = read.values[report.output]
+                port = Port.model_validate({"type": value.type, "outcomes": value.outcomes})
+                found.setdefault(value.type, (path, port))
+        if not found:
             return None
-        return Port.model_validate({"type": min(types, key=lambda each: types[each])})
+        return min(found.values(), key=lambda each: each[0])[1]
 
     def programs(
         self,
@@ -422,7 +402,7 @@ class _Binder:
     ) -> dict[str, ProgramValue]:
         """Each value's `exec` program, its blocks checked (`values`): its
         folder one of the task's, holding a `program.yaml` that declares
-        one report, a number that is never left out, with which way is
+        one value, a number that is never left out, with which way is
         better; and its group holding runs. A value whose blocks were
         refused is left out, so each mistake is said once.
         """
@@ -456,7 +436,7 @@ class _Binder:
                 self.refuse(
                     (*at, "program"),
                     f"{folder} holds no {PROGRAM_FILE}, which declares the one number the "
-                    "program reports.",
+                    "program writes.",
                 )
                 continue
             try:
@@ -464,29 +444,30 @@ class _Binder:
             except InvalidDefinition as invalid:
                 self.refuse((*at, "program"), f"{path} does not read: {invalid.detail}")
                 continue
-            if len(read.reports) != 1:
+            if len(read.values) != 1:
                 self.refuse(
                     (*at, "program"),
-                    f"{path} declares {len(read.reports)} reports, and a value's program "
-                    "reports one number, the value's.",
+                    f"{path} declares {len(read.values)} values, and a value's program "
+                    "writes one number, the value's.",
                 )
                 continue
-            [(report, declared)] = read.reports.items()
+            [(report, declared)] = read.values.items()
             if declared.type != "number" or declared.optional or declared.better is None:
                 self.refuse(
                     (*at, "program"),
                     f"{path} declares {report} as {declared.type}"
                     f"{', optional' if declared.optional else ''}"
                     f"{'' if declared.better is not None else ', with no better'}. A value's "
-                    "program reports one number, never left out, saying which way is better.",
+                    "program writes one number, never left out, saying which way is better.",
                 )
                 continue
-            limits = [node.get("time_limit"), node.get("memory_limit")]
-            time_limit, memory_limit = (
-                given if is_number(given) and not isinstance(given, bool) else default
-                for given, default in zip(limits, (EXEC_TIME_LIMIT, EXEC_MEMORY_LIMIT), strict=True)
-            )
-            assert isinstance(time_limit, int | Decimal) and isinstance(memory_limit, int | Decimal)
+            time_limit, memory_limit = node.get("time_limit"), node.get("memory_limit")
+            if not is_number(time_limit):
+                time_limit = None
+            if not is_number(memory_limit):
+                memory_limit = EXEC_MEMORY_LIMIT
+            assert isinstance(time_limit, int | Decimal | None)
+            assert isinstance(memory_limit, int | Decimal)
             found[name] = ProgramValue(
                 name, folder, language, group, time_limit, memory_limit, report, declared.better
             )
@@ -510,21 +491,18 @@ class _Binder:
         outputs: dict[str, bool | None] = {}
         for name, report in self.checked.reports.items():
             port = report.port or self._deferred_port(report, manifests)
-            outputs[name] = None if port is None else port.type in (Type.NUMBER, Type.TEXT)
+            outputs[name] = None if port is None else port.type in COLUMN_TYPES
         scoring = self.task.scoring
         return ShowNames(
             values=frozenset(scoring.values),
             groups=frozenset(scoring.groups),
             settings=frozenset(self.settings),
-            secrets=frozenset(
-                name for name, value in self.settings.items() if isinstance(value, _Secret)
-            ),
             entrant=frozenset(self.entrant),
             columns=frozenset(self.repeated),
             outputs=outputs,
         )
 
-    # 8.1, kept: limits, secrets, manifests
+    # 8.1, kept: limits, manifests
 
     def limits(self, runs: Sequence[Run]) -> None:
         for name, uses in self.checked.uses.items():
@@ -535,63 +513,44 @@ class _Binder:
                 self.refuse(
                     at, "This value raises a limit, so the task must give it, not the entrant."
                 )
-            if isinstance(self.settings.get(name), _Secret):
-                for use in uses:
-                    if not use.port.secret or use.port.type is not Type.TEXT:
-                        self.refuse(
-                            at,
-                            f"{name} is a secret, and the workflow gives it at "
-                            f"{path_text(use.path)}, to a port that could pass it on to the "
-                            "entrant's program.",
-                        )
         if self.problems:
             return
         for order in self.checked.time_limits:
-            self._time_order(
-                order.longer,
-                order.longer_limit,
-                order.shorter,
-                order.shorter_limit,
-                order.step,
-                runs,
-            )
+            self._time_order(order, runs)
         for step in self.workflow.steps:
             resolved = self.checked.steps.get(step.id)
             if resolved is not None:
                 self._fit(resolved, step.with_, runs)
 
-    def _time_order(
-        self,
-        longer: str,
-        longer_limit: object,
-        shorter: str,
-        shorter_limit: object,
-        step: str,
-        runs: Sequence[Run],
-    ) -> None:
+    def _time_order(self, order: TimeLimitOrder, runs: Sequence[Run]) -> None:
         for run in runs:
-            first, second = self._limit(longer_limit, run), self._limit(shorter_limit, run)
+            first, second = (
+                self._wall(order.longer_limit, run),
+                self._wall(order.shorter_limit, run),
+            )
             if first is None or second is None or first[0] > second[0]:
                 continue
             blamed = next((origin for origin in (first[1], second[1]) if origin is not None), None)
             at = self.where.get(blamed, ("inputs",)) if blamed is not None else ("inputs",)
             self.refuse(
                 at,
-                f"In the step {step}, {longer} is given a manifest, so it judges, and needs a "
-                f"longer time limit than {shorter}: {scalar_to_text(first[0])} is not more than "
-                f"{scalar_to_text(second[0])}. Each program's wall clock is twice its time limit "
-                "and "
-                f"a second, and {shorter}'s should run out first.",
+                f"In the step {order.step}, {order.longer} is given a manifest, so it judges, "
+                f"and needs a longer wall time limit than {order.shorter}: "
+                f"{scalar_to_text(first[0])} seconds is not more than "
+                f"{scalar_to_text(second[0])}. A wall time limit left out is twice the CPU "
+                f"limit and a second, and {order.shorter}'s should run out first.",
             )
             return
 
-    def _limit(self, limit: object, run: Run) -> tuple[int | Decimal, str | None] | None:
-        """A time limit a `TimeLimitOrder` holds, a number or an input's id,
-        as the number it is in `run`, and the input it comes from.
+    def _wall(self, limit: WallLimit, run: Run) -> tuple[int | Decimal, str | None] | None:
+        """The wall time limit `limit` is in `run`, and the input it comes
+        from.
         """
-        if isinstance(limit, str):
-            return self._input_number(limit, run)
-        return self._number(limit, run)
+        if isinstance(limit.limit, str):
+            found = self._input_number(limit.limit, run)
+        else:
+            found = limit.limit, None
+        return None if found is None else (limit.seconds(found[0]), found[1])
 
     def _number(self, raw: object, run: Run) -> tuple[int | Decimal, str | None] | None:
         """A number a port is given in `run`, and the input it comes from;
@@ -619,12 +578,6 @@ class _Binder:
 
     def _fit(self, step: ResolvedStep, given: Mapping[str, Any], runs: Sequence[Run]) -> None:
         declaration = step.declaration
-        if declaration.network and not self.machine.network:
-            self.refuse(
-                ("workflow",),
-                f"The step {step.id} uses {step.use}, which needs the network, but no machine "
-                "this task may run on gives a step the network.",
-            )
         told: set[str] = set()
         for run in runs:
             numbers: dict[str, int | Decimal] = {}
@@ -668,7 +621,7 @@ class _Binder:
 
     def manifests(self, runs: Sequence[Run], manifests: Mapping[str, bytes]) -> None:
         """A manifest the task gives: never the entrant's, each file there
-        and reading, and each report the workflow reads of it declared, of
+        and reading, and each value the workflow reads of it declared, of
         a type its port takes.
         """
         entrant = sorted(manifest_inputs(self.checked) & set(self.entrant))
@@ -676,7 +629,7 @@ class _Binder:
             self.refuse(
                 self.where[name],
                 f"{name} is a program's manifest, which the save reads to check what reads "
-                "its reports, so the task must give it, not the entrant.",
+                "its values, so the task must give it, not the entrant.",
             )
         if entrant:
             return
@@ -694,43 +647,62 @@ class _Binder:
                 if read is None:
                     self._unread(at, path, manifests, program)
                     continue
-                report = read.reports.get(deferred.report)
-                if report is None:
+                value = read.values.get(deferred.value)
+                if value is None:
                     self.refuse(
                         at,
-                        f"{path} reports no {deferred.report}, which the workflow reads at "
+                        f"{path} declares no {deferred.value}, which the workflow reads at "
                         f"{path_text(deferred.path)}.",
                     )
                     continue
-                optional = report.optional or deferred.program is not None
+                optional = value.optional or deferred.program is not None
                 if deferred.port is None:
-                    if deferred.unit and report.type != "number":
+                    if deferred.unit and value.type != "number":
                         self.refuse(
                             at,
-                            f"{path} reports {deferred.report} as text, and the workflow "
-                            f"gives it a unit at {path_text(deferred.path)}, which only a "
-                            "number takes.",
+                            f"{path} declares {deferred.value} as "
+                            f"{type_in_words(Type(value.type))}, and the workflow gives it a "
+                            f"unit at {path_text(deferred.path)}, which only a number takes.",
                         )
                     continue
                 wanted = deferred.port.type
-                if wanted is Type.NUMBER and report.type != "number":
+                options = deferred.port.options or ()
+                extra = sorted(set(value.outcomes or ()) - set(options))
+                if wanted is Type.ENUM and value.type != "outcome":
                     self.refuse(
                         at,
-                        f"{path} reports {deferred.report} as text, and the workflow gives it at "
-                        f"{path_text(deferred.path)} to a port that takes a number.",
+                        f"{path} declares {deferred.value} as {type_in_words(Type(value.type))}, "
+                        f"and the workflow gives it at {path_text(deferred.path)} to a port "
+                        f"that takes one of {', '.join(options)}, which only an outcome can be.",
+                    )
+                elif wanted is Type.ENUM and extra:
+                    self.refuse(
+                        at,
+                        f"{path} lets {deferred.value} be {', '.join(extra)}, and the workflow "
+                        f"gives it at {path_text(deferred.path)} to a port that takes one of "
+                        f"{', '.join(options)}.",
+                    )
+                elif wanted is not Type.ENUM and (
+                    value.type == "outcome" or (wanted is Type.NUMBER and value.type != "number")
+                ):
+                    self.refuse(
+                        at,
+                        f"{path} declares {deferred.value} as {type_in_words(Type(value.type))}, "
+                        f"and the workflow gives it at {path_text(deferred.path)} to a port "
+                        f"that takes {type_in_words(wanted)}.",
                     )
                 elif optional and not deferred.port.optional:
                     self.refuse(
                         at,
-                        f"{path} reports {deferred.report} as optional, so it may be missing, "
+                        f"{path} declares {deferred.value} as optional, so it may be missing, "
                         f"and the workflow gives it at {path_text(deferred.path)} to a port that "
                         "must have it.",
                     )
 
     def manifest_types(self, manifests: Mapping[str, bytes]) -> None:
-        """Every report of the files the task fills one manifest with has one
+        """Every value of the files the task fills one manifest with has one
         type in all of them, whether or not the workflow reads it: the step
-        declares each report once, as one output of every run.
+        declares each value once, as one output of every run.
         """
         for step in self.checked.steps.values():
             for program in [step.program, *step.programs.values()]:
@@ -739,56 +711,70 @@ class _Binder:
                 name = program.manifest.input
                 types: dict[str, dict[str, str]] = {}
                 bounds: dict[str, dict[tuple[str | None, object, object], str]] = {}
+                words: dict[str, dict[tuple[tuple[str, str], ...], str]] = {}
                 for path in self._filled_with(name):
                     read = _read_manifest(path, manifests, program)
-                    for report, each in (read.reports if read is not None else {}).items():
-                        types.setdefault(report, {}).setdefault(each.type, path)
+                    for value, each in (read.values if read is not None else {}).items():
+                        types.setdefault(value, {}).setdefault(each.type, path)
                         if each.type == "number":
                             bound = (each.better, each.at_least, each.at_most)
-                            bounds.setdefault(report, {}).setdefault(bound, path)
-                for report, seen in sorted(types.items()):
+                            bounds.setdefault(value, {}).setdefault(bound, path)
+                        if each.outcomes is not None:
+                            listed = tuple(each.outcomes.items())
+                            words.setdefault(value, {}).setdefault(listed, path)
+                for value, seen in sorted(types.items()):
                     if len(seen) < 2:
                         continue
                     (one, first), (other, second) = sorted(seen.items(), key=lambda x: x[1])[:2]
                     self.refuse(
                         self.where.get(name, ("inputs", name)),
-                        f"{first} reports {report} as {type_in_words(Type(one))} and {second} as "
-                        f"{type_in_words(Type(other))}, but step {step.id} writes {report} as one "
+                        f"{first} declares {value} as {type_in_words(Type(one))} and {second} as "
+                        f"{type_in_words(Type(other))}, but step {step.id} writes {value} as one "
                         "output of every run. Give it one type in every file.",
                     )
-                for report, seen_bounds in sorted(bounds.items()):
+                for value, seen_words in sorted(words.items()):
+                    if len(seen_words) < 2:
+                        continue
+                    first, second = sorted(seen_words.values())[:2]
+                    self.refuse(
+                        self.where.get(name, ("inputs", name)),
+                        f"{first} and {second} list other words or colours for {value}, but "
+                        f"step {step.id} writes {value} as one output of every run. Give it "
+                        "the same outcomes in every file.",
+                    )
+                for value, seen_bounds in sorted(bounds.items()):
                     if len(seen_bounds) < 2:
                         continue
                     (one_bound, first), (other_bound, second) = sorted(
                         seen_bounds.items(), key=lambda entry: entry[1]
                     )[:2]
 
-                    def words(bound: tuple[str | None, object, object]) -> str:
+                    def in_words(bound: tuple[str | None, object, object]) -> str:
                         labels = ("better", "at least", "at most")
                         return (
                             ", ".join(
-                                f"{label} {value}"
-                                for label, value in zip(labels, bound, strict=True)
-                                if value is not None
+                                f"{label} {each}"
+                                for label, each in zip(labels, bound, strict=True)
+                                if each is not None
                             )
                             or "no bounds"
                         )
 
                     self.refuse(
                         self.where.get(name, ("inputs", name)),
-                        f"{first} gives {report} the bounds {words(one_bound)}, and {second} "
-                        f"gives it {words(other_bound)}, but step {step.id} writes {report} as "
+                        f"{first} gives {value} the bounds {in_words(one_bound)}, and {second} "
+                        f"gives it {in_words(other_bound)}, but step {step.id} writes {value} as "
                         "one output of every run. Give it the same bounds in every file.",
                     )
 
     def manifest_outputs(self, manifests: Mapping[str, bytes]) -> dict[str, dict[str, Port]]:
         """Each step's outputs that a manifest the task gives declares, keyed
-        as the step writes them, `<program>.<report>` for one of its
-        programs: every report of every file the task fills the manifest
-        with, of the one type `manifest_types` holds them to. A report is
+        as the step writes them, `<program>.<value>` for one of its
+        programs: every value of every file the task fills the manifest
+        with, of the one type `manifest_types` holds them to. A value is
         optional where the file says so or one of those files leaves it
-        out, and every report of one of the step's programs, whose step is
-        accepted whatever the program says, as a manifest of the workflow's
+        out, and every value of one of the step's programs, read however
+        the program ended, as a manifest of the workflow's
         makes them (`run_workflow._outputs`); the step's own program's are
         not.
         """
@@ -803,11 +789,11 @@ class _Binder:
                 ]
                 files = [each for each in read if each is not None]
                 for each in files:
-                    ports = report_ports(each, every_optional=name is not None)
-                    for report, port in ports.items():
-                        if not all(report in other.reports for other in files):
+                    ports = value_ports(each, every_optional=name is not None)
+                    for value, port in ports.items():
+                        if not all(value in other.values for other in files):
                             port = port.model_copy(update={"optional": True})
-                        key = f"{name}.{report}" if name is not None else report
+                        key = f"{name}.{value}" if name is not None else value
                         found.setdefault(step.id, {}).setdefault(key, port)
         return found
 
@@ -837,29 +823,11 @@ class _Binder:
 
     def self_reported(self) -> dict[str, frozenset[str]]:
         """Each column the entrant could set, with the entrant inputs that
-        let them; and a refusal where an entrant input reaches a program
-        given a manifest that its primitive cannot mark as the entrant's.
-        """
+        let them."""
         entrant = frozenset(self.entrant)
-        for step in self.checked.steps.values():
-            for program in (step.program, *step.programs.values()):
-                reached = program.controlled_by & entrant
-                if program.manifest is None or program.self_reportable or not reached:
-                    continue
-                name = sorted(reached)[0]
-                which = f"the program {program.name} of " if program.name else ""
-                self.refuse(
-                    self.where[name],
-                    f"{name} is the entrant's, and reaches {which}the step {step.id}, which is "
-                    f"given a manifest. {step.use} cannot mark what such a program reports as "
-                    f"the entrant's own, so the task must give {name} itself.",
-                )
         marks: dict[str, frozenset[str]] = {}
         for name, report in self.checked.reports.items():
             if reached := report.self_reported_by & entrant:
-                marks[name] = reached
-        if reached := self.checked.verdict_self_reported_by & entrant:
-            for name in RUN_NAMES:
                 marks[name] = reached
         for name, each in self.entrant.items():
             # A number given in parts is a column of its own, which the
@@ -867,6 +835,16 @@ class _Binder:
             if each.parts and each.type is Type.NUMBER:
                 marks[name] = frozenset({name})
         return marks
+
+    def shared_box(self) -> bool:
+        """Whether the entrant's code runs in the same box as a program
+        given the organiser's manifest, such as a harness."""
+        entrant = frozenset(self.entrant)
+        return any(
+            program.manifest is not None and bool(program.controlled_by & entrant)
+            for step in self.checked.steps.values()
+            for program in (step.program, *step.programs.values())
+        )
 
     # 8.1, kept: the entrant's inputs once anyone has submitted
 

@@ -58,7 +58,7 @@ from forge.adapters.fakes import FakeForge
 from forge.db.migrations import upgrade_to_head
 from forge.db.tables import Entrant, EntrantMember, Grading, Name, metadata
 from forge.domain import exact_json
-from forge.domain.ci_files.jobs import PORT_ENV
+from forge.domain.ci_files.jobs import PORT_ENV, TYPES_ENV
 from forge.domain.ci_files.main_file import MAIN_FILE, MainFacts, Use, read_request
 from forge.domain.ci_files.main_file import workflow_files as built_files
 from forge.domain.ci_files.task_file import TaskFacts, build_task
@@ -87,8 +87,6 @@ __all__ = [
     "CLASSIC",
     "CLASSIC_REQUEST",
     "FORGE_URL",
-    "PLACEHOLDER_DIGEST",
-    "PRIMITIVES",
     "RUN_WORKFLOWS",
     "AsUser",
     "FakeClock",
@@ -108,7 +106,6 @@ __all__ = [
     "request_text",
     "save_task",
     "seed_classic",
-    "seed_primitives",
     "start_classic",
     "workflow_files",
 ]
@@ -128,41 +125,16 @@ CLASSIC_REQUEST = load_mapping("the workflow", (_CLASSIC / "request.yaml").read_
 `devseed/workflows/judgekit/classic/v1`."""
 
 
-PLACEHOLDER_DIGEST = "sha256:" + "0" * 64
-"""The digest the fake's primitives name. Bootstrap writes each primitive's
-real digest from the release manifest; nothing in a test runs an image."""
-
-
-def _declared(name: str) -> bytes:
-    """A primitive's declaration under the platform's org, its image named by
-    the placeholder digest on the first line, where bootstrap writes it.
-    """
-    image = f"image: ghcr.io/uniconhq/primitive-{name}@{PLACEHOLDER_DIGEST}\n".encode()
-    return image + (_TESTING_DATA / f"{name}.yaml").read_bytes()
-
-
-PRIMITIVES: dict[str, bytes] = {
-    "unicon/exec@v4": _declared("exec"),
-}
-"""The declaration of the primitive the classic workflow uses, by its
-reference: the primitive repo's own `primitive.yaml`, copied under
-`forge/testing_data/`, with the `image` line deploy's bootstrap writes at
-its top, carrying a placeholder digest in place of the image's own. The
-package's own tests check the copy against its repo when that is checked
-out beside this one."""
-
-
 def workflow_files(request: bytes | str | dict[str, Any], **files: bytes) -> dict[str, bytes]:
     """A workflow's files for the fake: `main.yml` and the values file built
-    from the request, given as YAML or values, with only `PRIMITIVES`
-    resolved, beside `files` by their paths."""
-    from forge.domain.primitives import parse_primitive
+    from the request, given as YAML or values, with only exec resolved,
+    beside `files` by their paths."""
+    from forge.domain.primitives import exec_declaration
+    from forge.domain.run_plan.records import EXEC_USE
     from forge.services.workflow_boxes import primitive_use
 
     given = request if isinstance(request, dict) else load_mapping("the workflow", request)
-    uses: dict[str, Use] = {
-        use: primitive_use(parse_primitive(declaration)) for use, declaration in PRIMITIVES.items()
-    }
+    uses: dict[str, Use] = {EXEC_USE: primitive_use(exec_declaration())}
     return {**built_files(given, MainFacts("", uses)), **files}
 
 
@@ -187,21 +159,11 @@ reads, under deploy's top, for a test that reads one from deploy's
 checkout."""
 
 
-async def seed_primitives(fake: FakeForge) -> None:
-    """`unicon/exec@v4` at the fake, from `PRIMITIVES`, as bootstrap mirrors
-    it into a real forge.
-    """
-    for reference, declaration in PRIMITIVES.items():
-        name, version = reference.removeprefix("unicon/").split("@")
-        fake.primitives.add(name, {version: declaration})
-
-
 async def seed_classic(fake: FakeForge) -> None:
-    """`unicon/classic@v6` public at the fake, and the primitive it uses,
-    as bootstrap makes them at a real forge, so a task's first save finds a
-    workflow its organiser can read and every step's image.
+    """`unicon/classic@v6` public at the fake, as bootstrap makes it at a
+    real forge, so a task's first save finds a workflow its organiser can
+    read.
     """
-    await seed_primitives(fake)
     workflow = await fake.workflows.create_workflow(PLATFORM, "unicon", "classic", CLASSIC)
     await fake.workflows.create_workflow_version(PLATFORM, workflow, "v6")
 
@@ -220,21 +182,21 @@ scoring:
     score:
       block: div
       of:
-        - {block: sum, over: {runs: all}, of: {run: [all, passed]}}
+        - {block: sum, over: {runs: all}, of: {run: [all, score]}}
         - {block: count, over: {runs: all}}
   show:
     always:
       values: [score]
       runs:
-        - {of: all, fields: [verdict, passed]}
+        - {of: all, fields: [verdict, score]}
 """
 
 
 def classic_task(name: str) -> tuple[dict[str, Any], dict[str, bytes]]:
     """A task titled `name` that runs the entrant's Python with
     `unicon/classic@v6` on one test, `1.in`, `1 2`, whose answer, `1.ans`,
-    is `3`, scored by the share of its tests accepted and shown at once,
-    each run with its verdict; and its files, those two and a placeholder
+    is `3`, scored by its runs' mean score and shown at once, each run
+    with its verdict and score; and its files, those two and a placeholder
     statement, so its first save publishes."""
     request = load_mapping(TASK_FILE, f"name: {exact_json.dumps(name)}\n{CLASSIC_TASK}")
     files = {STATEMENT_FILE: STARTER_STATEMENT, "1.in": b"1 2\n", "1.ans": b"3\n"}
@@ -681,10 +643,10 @@ async def job_ports(
     content = (await setup.forge.content.read_file(PLATFORM, task, path, at=at)).content
     jobs = load_mapping(path, content)["jobs"]
     [job] = [job for job in jobs.values() if job.get("name") == step]
-    [prep] = [each for each in job["steps"] if each.get("id") == "prep"]
+    [primitive] = [each for each in job["steps"] if TYPES_ENV in each.get("env", {})]
     return {
         name.removeprefix(PORT_ENV): exact_json.loads(value)
-        for name, value in prep["env"].items()
+        for name, value in primitive["env"].items()
         if name.startswith(PORT_ENV)
     }
 

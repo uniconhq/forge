@@ -1,6 +1,6 @@
 """The facts of a task's files, worked out from its plan with the
 planner's rules: the value of each workflow input in each call, the
-task's own jobs with their images and the locked environment. No plan is
+task's own jobs and the locked environment. No plan is
 stored: forge plans a publication again from its files when it reads it."""
 
 import math
@@ -10,8 +10,8 @@ from typing import Any
 from forge.domain import exact_json
 from forge.domain.checks import TaskCheck
 from forge.domain.ci_files.jobs import FILES_TOO_LARGE, VALUE_MAX, VALUE_TOO_LARGE
-from forge.domain.ci_files.main_file import ENVIRONMENT, NO_USE, PrimitiveUse, WorkflowUse
-from forge.domain.ci_files.task_file import Call, CopyUse, OwnJob, TaskFacts
+from forge.domain.ci_files.main_file import ENVIRONMENT, PrimitiveUse, WorkflowUse, lock_pointer
+from forge.domain.ci_files.task_file import Call, OwnJob, TaskFacts
 from forge.domain.definitions import Part, TaskDefinition
 from forge.domain.environment import EnvironmentLock
 from forge.domain.grading import CHECKOUT_ALLOWANCE, wall_of
@@ -99,16 +99,20 @@ def _own_value(value: Mapping[str, Any]) -> str:
         return exact_json.dumps({"workflow": f"/{value['workflow']}", "pin": value.get("pin", 0)})
     if "runs" in value:
         return exact_json.dumps({"runs": list(value["runs"])})
+    if ENVIRONMENT in value:
+        (key,) = value[ENVIRONMENT]["sets"]
+        return lock_pointer(key)
     return exact_json.dumps(scalar_to_text(value["value"]))
 
 
 def _own_ports(inputs: Mapping[str, Any]) -> dict[str, str]:
     found: dict[str, str] = {}
     for port, value in inputs.items():
-        if port == ENVIRONMENT:
-            continue
         if "files" in value:
             found |= {f"{port}/{name}": _own_value(each) for name, each in value["files"].items()}
+        elif "items" in value:
+            items = enumerate(value["items"])
+            found |= {f"{port}/{index}": _own_value(each) for index, each in items}
         else:
             found[port] = _own_value(value)
     return found
@@ -118,16 +122,16 @@ def task_facts(
     plan: RunPlan,
     task: RunTask,
     *,
-    workflow: WorkflowUse | CopyUse,
+    workflow: WorkflowUse,
     declarations: Mapping[str, Any],
     pins: tuple[WorkflowUse, ...],
-    uses: Mapping[str, PrimitiveUse],
+    exec_use: PrimitiveUse,
     lock: EnvironmentLock | None,
     results_origin: str,
 ) -> TaskFacts:
     """The facts of a planned task's files. `declarations` is the
-    workflow's inputs as declared, `uses` what each primitive the plan's
-    steps use resolved to, `pins` the workflows a build step may read, the
+    workflow's inputs as declared, `exec_use` exec as the task's own jobs
+    run it, `pins` the workflows a build step may read, the
     task's own first, and `results_origin` the origin of the store's
     links."""
     builds: list[OwnJob] = []
@@ -136,13 +140,7 @@ def task_facts(
         for name in held_steps(plan, kind):
             step = plan.steps[name]
             if kind == "score" or (kind == "save" and step.check is None):
-                own = OwnJob(
-                    step_path(name),
-                    step.primitive,
-                    uses.get(step.primitive, NO_USE),
-                    step.image,
-                    _own_ports(step.inputs or {}),
-                )
+                own = OwnJob(step_path(name), exec_use, _own_ports(step.inputs or {}))
                 (builds if kind == "save" else scores).append(own)
     return TaskFacts(
         workflow=workflow,

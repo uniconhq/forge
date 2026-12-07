@@ -50,6 +50,15 @@ def test_a_text_is_named_by_its_output_or_a_programs(name: str, kept: bool) -> N
     assert (violation(example, "result", "result_v6") is None) is kept
 
 
+def test_a_results_outcome_is_an_outcome_word_as_the_primitive_contract_says() -> None:
+    example = json.loads(sibling("runner", "examples", "result-v6.json").read_text("utf-8"))
+    example["once"]["outcomes"]["solution"] = "Finished"
+    assert violation(example, "result", "result_v6") == (
+        "at once/outcomes/solution: 'Finished' does not match '^[a-z][a-z_]*$'"
+    )
+    assert violation(example, "result") is not None
+
+
 def test_a_document_that_breaks_a_contract_says_where() -> None:
     assert violation({"schema_version": 6}, "result") == (
         "at the top: 'runs' is a required property"

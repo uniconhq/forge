@@ -20,7 +20,7 @@ forge/
   services/   actions and their building blocks; the only layer that writes the database
   db/         tables, engine and Alembic migrations
   adapters/   one implementation per service behind the port, plus in-memory fakes
-  testing_data/  the exec primitive's declaration and a classic workflow, for the test fakes
+  testing_data/  a classic workflow, for the test fakes
 ```
 
 `forge/testing.py` is a pytest plugin that dependants load too. `forge/cli.py`
@@ -58,8 +58,8 @@ To migrate a database:
 UNICON_DATABASE_URL=postgresql+psycopg://... uv run unicon-forge migrate
 ```
 
-The live tests in `tests/live/` need a real Forgejo and Garage.
-Deploy's CI runs them against its dev stack:
+The live tests in `tests/live/` need a real Forgejo and Garage. CI here
+and deploy's CI run them against deploy's dev stack:
 
 ```sh
 uv run pytest -m live -rs tests/live
@@ -85,8 +85,9 @@ attaches the wheel and sdist to a GitHub release. There is no image.
 - `forge.api` is the public surface. Anything the backend needs goes there.
 - Log through `forge.log.get_logger` with an event name and fields. Never
   print.
-- `forge/domain/schemas/` and `forge/testing_data/` are copies from runner,
-  deploy's dev seed and exec. Change them with their originals.
+- `forge/domain/schemas/`, `forge/domain/exec.yaml` and `forge/testing_data/`
+  are copies from runner, exec and deploy's dev seed. Change them with their
+  originals. `exec.yaml` is the `primitive.yaml` of the exec deploy runs.
 - What each adapter must provide is in
   [forge/adapters/README.md](forge/adapters/README.md).
 

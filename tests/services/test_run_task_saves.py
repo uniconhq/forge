@@ -89,6 +89,7 @@ ISLANDS_DATA = {
     "tests/4.ans": b"4\n",
 }
 TOUR_DATA = {"parts/1.in": b"5 cities\n", "parts/2.in": b"9 cities\n"}
+CARTPOLE_DATA = {"cartpole": b"wind: 0\n", "cartpole-wind": b"wind: 1\n"}
 
 
 def _workflow_files(held: Mapping[str, bytes]) -> dict[str, bytes]:
@@ -106,7 +107,7 @@ TASKS: dict[str, tuple[str, Mapping[str, bytes], Mapping[str, bytes]]] = {
     "cartpole": (
         CARTPOLE_TASK.replace("cs2109s/cartpole@v1", "unicon/cartpole@v1"),
         _workflow_files(CARTPOLE_FILES),
-        {},
+        CARTPOLE_DATA,
     ),
     "tour": (
         TOUR_TASK.replace("acme/tour@v1", "unicon/tour@v1"),
@@ -406,33 +407,47 @@ async def test_a_self_reported_report_asks_once_and_is_refused_until_confirmed(
     text = await _ready(acme, "cartpole")
 
     with pytest.raises(ConfirmationRequired) as asked:
-        await _save(setup, acme, sum_task, {"task.yaml": text.encode()})
+        await _save(setup, acme, sum_task, {"task.yaml": text.encode(), **CARTPOLE_DATA})
     with pytest.raises(ConfirmationRequired):
-        await _save(setup, acme, sum_task, {"task.yaml": text.encode()}, confirm=True, asked="x")
+        await _save(
+            setup,
+            acme,
+            sum_task,
+            {"task.yaml": text.encode(), **CARTPOLE_DATA},
+            confirm=True,
+            asked="x",
+        )
     # A bare confirmation, or one to the running contest's question alone,
     # does not answer what was asked.
     with pytest.raises(ConfirmationRequired):
-        await _save(setup, acme, sum_task, {"task.yaml": text.encode()}, confirm=True)
+        await _save(
+            setup, acme, sum_task, {"task.yaml": text.encode(), **CARTPOLE_DATA}, confirm=True
+        )
     basis = asked.value.extra["asked"].rsplit(":", 1)[0]
     with pytest.raises(ConfirmationRequired):
-        await _save(setup, acme, sum_task, {"task.yaml": text.encode()}, confirm=True, asked=basis)
+        await _save(
+            setup,
+            acme,
+            sum_task,
+            {"task.yaml": text.encode(), **CARTPOLE_DATA},
+            confirm=True,
+            asked=basis,
+        )
 
     assert acme.fake.calls_to("publish") == []
     assert asked.value.detail == (
-        "What the entrant gives as weights could set passed, reward and verdict, so they are "
-        "self-reported, as are reward and windy, reading them: entrants could give themselves "
-        "any result there. Confirm the task means it. Publish it, or keep it as a draft."
+        "What the entrant gives as weights could set reward, so it is self-reported, as are "
+        "reward and windy, reading it: entrants could give themselves any result there. "
+        "The entrant's code runs in the same box as the organiser's files, so it can read "
+        "them and change the results. Confirm the task means it. Publish it, or keep it as a "
+        "draft."
     )
-    assert asked.value.extra["self_reported"] == {
-        "passed": ["weights"],
-        "reward": ["weights"],
-        "verdict": ["weights"],
-    }
+    assert asked.value.extra["self_reported"] == {"reward": ["weights"]}
     confirmed = await _save(
         setup,
         acme,
         sum_task,
-        {"task.yaml": text.encode()},
+        {"task.yaml": text.encode(), **CARTPOLE_DATA},
         confirm=True,
         asked=asked.value.extra["asked"],
     )
@@ -452,7 +467,7 @@ async def test_a_running_contest_and_a_self_reported_report_ask_as_one_question(
             setup,
             acme,
             sum_task,
-            {"task.yaml": text.encode(), "statement.md": b"Balance the pole.\n"},
+            {"task.yaml": text.encode(), "statement.md": b"Balance the pole.\n", **CARTPOLE_DATA},
         )
 
     assert asked.value.detail.startswith(
@@ -478,8 +493,8 @@ async def test_what_was_shown_under_a_graded_publication_is_not_hidden_again(
         "values: [st1, st2, total]", "values: [sample_time, st1, st2, total]"
     )
     dropped = text.replace(
-        "fields: [input, answer, verdict, passed, score, time_ms]",
-        "fields: [input, verdict, passed, score, time_ms]",
+        "fields: [input, answer, verdict, score, time_ms]",
+        "fields: [input, verdict, score, time_ms]",
     )
 
     for text_after, named in ((later, "sample_time"), (dropped, "answer of 2 runs")):
@@ -503,9 +518,8 @@ async def test_what_was_shown_under_a_graded_publication_is_not_hidden_again(
         )
     # The same field shown by another run entry shows as much.
     each = text.replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: sample_tests, fields: [input, verdict, passed, score, time_ms]}, "
-        "{of: all, fields: [answer]}",
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}",
+        "{of: sample_tests, fields: [input, verdict, score, time_ms]}, {of: all, fields: [answer]}",
     )
     listed = await _save(setup, acme, sum_task, {"task.yaml": each.encode()}, confirm=True)
     assert isinstance(listed, Published)
@@ -516,8 +530,8 @@ async def test_only_public_files_are_served_beside_the_statement_whatever_show_l
 ) -> None:
     # Every run's input is shown after the deadline, the samples' always.
     text = TASKS["islands"][0].replace(
-        "{of: all, fields: [verdict, passed, score, time_ms]}",
-        "{of: all, fields: [input, verdict, passed, score, time_ms]}",
+        "{of: all, fields: [verdict, score, time_ms]}",
+        "{of: all, fields: [input, verdict, score, time_ms]}",
     )
     await _published(setup, acme, sum_task, "islands", RUNNING.format(visibility="everyone"), text)
     await _save(setup, acme, sum_task, {"public/figure.png": b"figure"}, keep_as_draft=True)

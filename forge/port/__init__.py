@@ -27,7 +27,6 @@ from forge.port.mail import MailPort
 from forge.port.objects import ObjectStore
 from forge.port.orgs import OrgPort
 from forge.port.packages import PackageResolver
-from forge.port.primitives import PrimitivePort
 from forge.port.threads import ThreadPort
 from forge.port.uploads import UploadPort
 from forge.port.workflows import WorkflowPort
@@ -43,7 +42,6 @@ __all__ = [
     "MailPort",
     "ObjectStore",
     "OrgPort",
-    "PrimitivePort",
     "SignedIn",
     "ThreadPort",
     "UploadPort",
@@ -75,9 +73,6 @@ class GitHost(Protocol):
 
     @property
     def workflows(self) -> WorkflowPort: ...
-
-    @property
-    def primitives(self) -> PrimitivePort: ...
 
     @property
     def uploads(self) -> UploadPort: ...
@@ -126,9 +121,6 @@ class Forge(Protocol):
 
     @property
     def workflows(self) -> WorkflowPort: ...
-
-    @property
-    def primitives(self) -> PrimitivePort: ...
 
     @property
     def grading(self) -> GradingPort: ...

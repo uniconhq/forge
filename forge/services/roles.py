@@ -22,9 +22,6 @@ so a refusal leaves nothing half made:
   that is pending or approved, and a role at an org to one in any of its
   contests, with `ContestantConflict`. `holds_role_in_contest` is the other
   direction, for registering and joining an entrant to ask.
-- An org's service account is not a person. It is never listed, and it is
-  neither granted a role nor removed from one. It is known by its id in
-  `org_accounts`, never by its name.
 
 A role is granted or revoked only at a contest or task that is there, asked
 of the forge as the platform, so nobody makes the roles of a contest that
@@ -66,7 +63,7 @@ from forge.domain.roles import (
 from forge.log import get_logger
 from forge.runtime.actions import action
 from forge.runtime.context import Context
-from forge.services import names, org_accounts
+from forge.services import names
 from forge.services.access import Organiser, require
 
 log = get_logger(__name__)
@@ -107,7 +104,6 @@ async def holders(ctx: Context, organiser: Organiser, scope: Scope) -> tuple[Hol
     here, not above. Needs the observer role at the scope.
     """
     require(organiser, scope, Role.OBSERVER)
-    accounts = await org_accounts.service_account_ids(ctx)
     lineage = scope.lineage()
     named = await names.scopes_named(ctx, lineage)
     found: dict[int, Holder] = {}
@@ -115,7 +111,7 @@ async def holders(ctx: Context, organiser: Organiser, scope: Scope) -> tuple[Hol
         for role in Role:
             for user in await ctx.forge.orgs.holders_of(at, role):
                 held = found.get(user.id)
-                if user.id not in accounts and (held is None or RANK[role] > RANK[held.role]):
+                if held is None or RANK[role] > RANK[held.role]:
                     found[user.id] = Holder(
                         user=user,
                         role=role,
@@ -144,7 +140,6 @@ async def grant(
     await one_change_at_a_time(ctx, scope.org)
     await require_scope(ctx, scope)
     user = await person_named(ctx, username)
-    await refuse_service_account(ctx, user.id)
     held = _direct(await ctx.forge.orgs.roles_of_user(user.id), scope)
     if held == {role}:
         return
@@ -169,7 +164,6 @@ async def revoke(ctx: Context, organiser: Organiser, scope: Scope, user_id: int)
     require(organiser, scope, Role.MANAGER)
     await one_change_at_a_time(ctx, scope.org)
     await require_scope(ctx, scope)
-    await refuse_service_account(ctx, user_id)
     held = _direct(await ctx.forge.orgs.roles_of_user(user_id), scope)
     if Role.ADMIN in held:
         _require_admin(organiser, scope, "remove an admin")
@@ -193,7 +187,6 @@ async def grant_invited(
         ctx, inviter_id, scope, Role.ADMIN if role is Role.ADMIN else Role.MANAGER
     )
     await require_scope(ctx, scope)
-    await refuse_service_account(ctx, user.id)
     grants = await ctx.forge.orgs.roles_of_user(user.id)
     direct = _direct(grants, scope)
     if holds(grants, scope, role) and role not in direct:
@@ -264,17 +257,16 @@ def reaches(grants: Iterable[RoleGrant], scope: Scope) -> bool:
 
 
 async def admins_of(ctx: Context, scope: Scope, *, leaving: int | None = None) -> set[int]:
-    """Every admin of a scope, counting admins of broader scopes and leaving
-    out service accounts. With `leaving`, the admins there would be once that
-    user no longer held admin directly at the scope itself.
+    """Every admin of a scope, counting admins of broader scopes. With
+    `leaving`, the admins there would be once that user no longer held admin
+    directly at the scope itself.
     """
-    accounts = await org_accounts.service_account_ids(ctx)
     admins: set[int] = set()
     for at in scope.lineage():
         admins.update(
             user.id
             for user in await ctx.forge.orgs.holders_of(at, Role.ADMIN)
-            if user.id not in accounts and not (at == scope and user.id == leaving)
+            if not (at == scope and user.id == leaving)
         )
     return admins
 
@@ -303,11 +295,6 @@ async def person_named(ctx: Context, username: str) -> User:
         return await ctx.forge.identity.find_user_by_username(username)
     except NotFound as exc:
         raise NotFound(f"There is no user called {username!r}.") from exc
-
-
-async def refuse_service_account(ctx: Context, user_id: int) -> None:
-    if user_id in await org_accounts.service_account_ids(ctx):
-        raise Forbidden("That is an org's service account, which cannot be given a role.")
 
 
 def _direct(grants: tuple[RoleGrant, ...], scope: Scope) -> set[Role]:

@@ -1,7 +1,7 @@
 """A task's gradings as runs of its workflows (SIMPLER-CORE.md 11.3, 11.7,
 11.8), against the fake CI: islands' grading is one run of grade.yml on a
 machine its size, holding every run, the shown ones first, compiled within
-their batch; a compile error gives every run its verdict and `compiled` 0;
+their batch; a compile error ends every run and gives `compiled` 0;
 a `system_error` is retried once, a lost retry settled by the sweep; a
 fault on a hidden run alone is told only once its runs show, the
 submission reading as graded until then (#657); islands' values are worked
@@ -12,11 +12,10 @@ their result shows, by where it shows them, never told the output; a staff
 retry takes nothing away while it runs, and a retry runs every step again;
 a task with nothing shown during the contest is told as submitted once
 graded until the reveal, and `compiled` waits for every reader until the
-row has run; a step whose image the platform withdrew ends its start
-saying so and is refused at a save, and a grading no machine holds is not
-started; a save is checked by a run of its own before it takes over,
-compared with the publication entrants are graded on, and one whose
-checker does not build is refused while the old version keeps grading,
+row has run; a grading no machine holds is not started; a save is checked
+by a run of its own before it takes over, compared with the publication
+entrants are graded on, and one whose checker does not build is refused
+while the old version keeps grading,
 the build's log kept, shown so to its organisers and checked again by a
 save of the same files; a save that fails, or is cut off by a restart,
 once its publication is made leaves it held back until a save of the same
@@ -24,13 +23,13 @@ files checks it; a lost save row is settled by the sweep and tried again;
 a take-over whose work never ran is finished by the next read; a save's
 checks are graded by its own run, and one that does not get what it
 expects refuses the save, saying why; a read of a leaderboard starts no
-retry; and a task's regrade is summed up by each value and verdict it
-changed, for a manager of the task, a save moving the pin asking first.
+retry; and a task's regrade is summed up by each value it changed, for
+a manager of the task, a save moving the pin asking first.
 """
 
 import json
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from fractions import Fraction
 from typing import Any
@@ -61,7 +60,7 @@ from forge.domain.keys import key_from_name
 from forge.domain.leaderboards import Counted
 from forge.domain.live import Audience, Nudge, NudgeKind, hears
 from forge.domain.names import EntrantOwner
-from forge.domain.regrades import ValueChange, VerdictChange
+from forge.domain.regrades import ValueChange
 from forge.domain.roles import Role, RoleGrant, Scope, task_scope
 from forge.domain.run_plan import PipelineKind
 from forge.domain.run_showing import TextAt
@@ -75,7 +74,6 @@ from forge.services import (
     gradings,
     leaderboards,
     pipelines,
-    primitives,
     regrades,
     run_read,
     submissions,
@@ -86,7 +84,7 @@ from forge.services import (
 from forge.services.access import Organiser
 from forge.services.gradings.following import stop as stop_row
 from forge.services.gradings.lookups import finish as end_row
-from forge.services.task_save import Draft, Published
+from forge.services.task_save import Published
 from forge.settings import Settings
 from forge.testing import APP_URL, CALLBACK_PATH, FORGE_URL, FakeClock, register_entrant, save_task
 from tests.services.conftest import RUNNING, SPRING, Acme, organiser, signed_in, upload
@@ -108,24 +106,36 @@ from tests.services.test_run_read import (
     _stored,
     _to_run,
 )
-from tests.services.test_run_task_saves import TASKS
-from tests.test_run_task import ISLANDS_AFTER, ISLANDS_ALWAYS
+from tests.services.test_run_task_saves import TASKS, _workflow_files
+from tests.test_run_task import ISLANDS_AFTER, ISLANDS_ALWAYS, deployed
 
 LIVE = RUNNING.format(visibility="everyone") + "  - id: islands\n"
 ISLANDS = Scope("acme", "spring", "islands")
 NOTHING_EARLY = TASKS["islands"][0].replace(
     ISLANDS_ALWAYS, "    always:\n      runs: [{of: sample_tests, fields: [input, answer]}]\n"
 )
-LOG_SHOWN = (
-    TASKS["islands"][0]
-    .replace(
-        "values: [sample_score, sample_time]\n",
-        "values: [sample_score, sample_time]\n      outputs: [log, compiled]\n",
-    )
-    .replace("verdict, passed, score, time_ms]}", "verdict, passed, score, time_ms, message]}")
+LOG_SHOWN = TASKS["islands"][0].replace(
+    "values: [sample_score, sample_time]\n",
+    "values: [sample_score, sample_time]\n      outputs: [log, compiled]\n",
 )
 """islands showing the compile log, a report solution gives once for its
-batch, and `compiled`, with its runs, each with its message."""
+batch, and `compiled`."""
+_CLASSIC_FILES = deployed("unicon/classic@v6")[1]
+DETAILED = _workflow_files(
+    {
+        **_CLASSIC_FILES,
+        "request.yaml": _CLASSIC_FILES["request.yaml"]
+        + b'  detail: {from: "${{ steps.compare.detail }}", title: Detail}\n',
+        "diff/program.yaml": _CLASSIC_FILES["diff/program.yaml"] + b"  detail: {type: text}\n",
+    }
+)
+"""islands' workflow with its checker saying how it judged each run in a
+text, `detail`."""
+DETAIL_SHOWN = LOG_SHOWN.replace(
+    "fields: [input, answer, verdict, score, time_ms]",
+    "fields: [input, answer, verdict, detail, score, time_ms]",
+).replace("fields: [verdict, score, time_ms]", "fields: [verdict, detail, score, time_ms]")
+"""LOG_SHOWN showing each run's detail beside its verdict."""
 
 
 @pytest.fixture
@@ -157,11 +167,15 @@ async def _v2(acme: Acme, islands: Islands) -> str:
 
 
 async def _checked(
-    setup: Setup, acme: Acme, text: str = TASKS["islands"][0], contest: str = LIVE
+    setup: Setup,
+    acme: Acme,
+    text: str = TASKS["islands"][0],
+    contest: str = LIVE,
+    workflow_files: Mapping[str, bytes] | None = None,
 ) -> Islands:
     """islands published in a running contest, its save pipeline run and
     reported, so its publication has taken over."""
-    islands = await _islands(setup, acme, text=text, contest=contest)
+    islands = await _islands(setup, acme, text=text, contest=contest, workflow_files=workflow_files)
     [save] = await _rows(setup, "save")
     await _step(setup, acme, save.id, "save", "build-compare", _built())
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
@@ -208,11 +222,19 @@ EVERY = (R1, R2, R3, R4)
 """Every run of islands, in the order its grading runs them."""
 
 
-async def _graded(setup: Setup, acme: Acme, row: uuid.UUID, compare: Any = None) -> GradingStatus:
-    """The row's pipeline run to its report, each run accepted but those
-    the compare step's `compare` outcomes name."""
+async def _graded(
+    setup: Setup,
+    acme: Acme,
+    row: uuid.UUID,
+    wrong: Collection[str] = (),
+    detail: bool = False,
+) -> GradingStatus:
+    """The row's pipeline run to its report, each run right but those
+    `wrong` names, the checker saying so in a text too with `detail`."""
     await _step(setup, acme, row, "grading", "solution", _batch())
-    await _step(setup, acme, row, "grading", "compare", _batch(compare, score=True))
+    await _step(
+        setup, acme, row, "grading", "compare", _batch(score=True, wrong=wrong, detail=detail)
+    )
     status = await _report(setup, row, "grading")
     await setup.settle()
     return status
@@ -226,9 +248,12 @@ async def _fault(setup: Setup, acme: Acme, row: uuid.UUID, pipeline: PipelineKin
     await setup.settle()
 
 
-def _verdicts(row: Grading) -> list[tuple[str, str]]:
+def _ends(row: Grading) -> list[tuple[str, str | None, Any]]:
+    """Each run of the row's result: its id, its state and its score."""
     assert row.result is not None
-    return [(run["id"], run["verdict"]) for run in row.result["runs"]]
+    return [
+        (run["id"], run.get("state"), run["reports"].get("score")) for run in row.result["runs"]
+    ]
 
 
 async def _seen(setup: Setup, session: Any, islands: Islands) -> list[Any]:
@@ -260,7 +285,7 @@ async def test_islands_runs_one_run_of_its_grade_workflow_on_a_machine_its_size(
 
     assert await _graded(setup, acme, row.id) is GradingStatus.DONE
 
-    assert _verdicts(await _row(setup, row.id)) == [(run, "accepted") for run in EVERY]
+    assert _ends(await _row(setup, row.id)) == [(run, None, 1) for run in EVERY]
     assert await _seen(setup, session, islands) == [(1, SubmissionState.GRADED)]
 
 
@@ -270,8 +295,16 @@ async def _grading(setup: Setup, session: Any, islands: Any) -> submissions.Resu
     return found.grading
 
 
-def _runs_seen(grading: submissions.Result) -> list[tuple[str, int, str]]:
-    return [(run["group"], run["place"], run["verdict"]) for run in grading.runs]
+def _runs_seen(grading: submissions.Result) -> list[tuple[str, int, Any]]:
+    """Each run shown: its group, its place and its score, if shown."""
+    return [
+        (
+            run["group"],
+            run["place"],
+            next((each["number"] for each in run["reports"] if each["title"] == "score"), None),
+        )
+        for run in grading.runs
+    ]
 
 
 BEFORE_CLOSE = datetime(2026, 9, 26, 14, 50, tzinfo=UTC)
@@ -288,14 +321,19 @@ async def _checked_again(setup: Setup, acme: Acme) -> None:
 
 
 async def _graded_submission(
-    setup: Setup, acme: Acme, text: str = TASKS["islands"][0], contest: str = LIVE
+    setup: Setup,
+    acme: Acme,
+    text: str = TASKS["islands"][0],
+    contest: str = LIVE,
+    workflow_files: Mapping[str, bytes] | None = None,
 ) -> Any:
     """islands as `text` has it in the contest `contest`, one submission
     graded before the close; the entrant's session."""
-    islands = await _checked(setup, acme, text, contest)
+    islands = await _checked(setup, acme, text, contest, workflow_files)
     session = await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    assert await _graded(setup, acme, row.id) is GradingStatus.DONE
+    detail = workflow_files is not None
+    assert await _graded(setup, acme, row.id, detail=detail) is GradingStatus.DONE
     return islands, session
 
 
@@ -310,16 +348,12 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
 
     grading = await _grading(setup, session, islands)
     assert grading.status == SubmissionState.GRADED
-    assert _runs_seen(grading) == [("sample_tests", 1, "accepted"), ("sample_tests", 2, "accepted")]
-    assert set(grading.runs[0]) == {
-        "group",
-        "place",
-        "key",
-        "verdict",
-        "passed",
-        "reports",
-        "texts",
-    }
+    assert _runs_seen(grading) == [("sample_tests", 1, 1), ("sample_tests", 2, 1)]
+    assert set(grading.runs[0]) == {"group", "place", "key", "reports", "outcomes", "texts"}
+    assert grading.runs[0]["outcomes"] == [
+        {"title": "verdict", "word": "accepted", "colour": "green"}
+    ]
+    assert grading.runs[0]["texts"] == {}
     assert grading.runs[0]["key"] == {
         "input": {"file": "samples/1.in"},
         "answer": {"file": "samples/1.ans"},
@@ -338,12 +372,12 @@ async def test_the_entrant_reads_the_runs_shown_always_and_after_the_deadline(
     assert grading.status == SubmissionState.GRADED
     assert grading.reveal_at is None
     assert _runs_seen(grading) == [
-        ("sample_tests", 1, "accepted"),
-        ("sample_tests", 2, "accepted"),
-        ("all", 1, "accepted"),
-        ("all", 2, "accepted"),
-        ("all", 3, "accepted"),
-        ("all", 4, "accepted"),
+        ("sample_tests", 1, 1),
+        ("sample_tests", 2, 1),
+        ("all", 1, 1),
+        ("all", 2, 1),
+        ("all", 3, 1),
+        ("all", 4, 1),
     ]
     # No run entry lists the input of all, so a run's key never names its files.
     assert [run["key"] for run in grading.runs[4:]] == [
@@ -383,9 +417,9 @@ async def test_a_group_moved_to_always_shows_its_hidden_runs_at_once(
     clock.set(BEFORE_CLOSE)
     islands, session = await _graded_submission(setup, acme)
     text = TASKS["islands"][0].replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}, "
-        "{of: st2_tests, fields: [input, verdict, passed, score, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}, "
+        "{of: st2_tests, fields: [input, verdict, score, time_ms]}",
     )
     await _save(setup, acme, islands.task, {"task.yaml": text.encode()})
     await setup.settle()
@@ -393,10 +427,10 @@ async def test_a_group_moved_to_always_shows_its_hidden_runs_at_once(
 
     grading = await _grading(setup, session, islands)
     assert _runs_seen(grading) == [
-        ("sample_tests", 1, "accepted"),
-        ("sample_tests", 2, "accepted"),
-        ("st2_tests", 1, "accepted"),
-        ("st2_tests", 2, "accepted"),
+        ("sample_tests", 1, 1),
+        ("sample_tests", 2, 1),
+        ("st2_tests", 1, 1),
+        ("st2_tests", 2, 1),
     ]
     # The run entry shows the input of each of its runs.
     assert [run["key"] for run in grading.runs[2:]] == [
@@ -488,7 +522,7 @@ async def test_islands_values_are_worked_out_from_the_row_as_show_lists_them(
     islands = await _checked(setup, acme, LOG_SHOWN)
     session = await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    assert await _graded(setup, acme, row.id, {R4: "wrong_answer"}) is GradingStatus.DONE
+    assert await _graded(setup, acme, row.id, wrong={R4}) is GradingStatus.DONE
 
     grading = await _grading(setup, session, islands)
     assert _values(grading) == {"sample_score": 1, "sample_time": 12}
@@ -497,7 +531,7 @@ async def test_islands_values_are_worked_out_from_the_row_as_show_lists_them(
 
     clock.set(AFTER_CLOSE)
     grading = await _grading(setup, session, islands)
-    # R4's wrong answer counts as score's worst bound, 0.
+    # R4's checker scored it 0.
     assert _values(grading) == {
         "sample_score": 1,
         "sample_time": 12,
@@ -516,7 +550,7 @@ async def test_organisers_read_every_value_at_once_with_what_it_read_and_the_fac
     islands = await _checked(setup, acme, contest=due)
     await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    await _graded(setup, acme, row.id, {R4: "wrong_answer"})
+    await _graded(setup, acme, row.id, wrong={R4})
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     async with setup.unit_of_work() as ctx:
         entrant = await ctx.db.scalar(select(Entrant.id))
@@ -569,61 +603,44 @@ async def test_an_early_fault_is_told_being_checked_with_its_runs(
     grading = await _grading(setup, session, islands)
     assert grading.status == SubmissionState.DELAYED
     assert _values(grading) == {"sample_score": "waiting", "sample_time": "waiting"}
-    assert _runs_seen(grading) == [
-        ("sample_tests", 1, "system_error"),
-        ("sample_tests", 2, "system_error"),
-    ]
+    assert _runs_seen(grading) == [("sample_tests", 1, None), ("sample_tests", 2, None)]
 
 
-def _alone(*, score: bool = False) -> Callable[..., Any]:
-    """An exec item run as a step of its own, accepted with an output, and
-    with a score when `score`."""
+def _without(run: str, write: Callable[..., Any]) -> Callable[..., Any]:
+    """`write`'s batch giving nothing for `run`."""
 
-    def write(job: Mapping[str, Any]) -> Any:
-        outputs: dict[str, Any] = {
-            "outcome": "accepted",
-            "log": "built",
-            "output": {"file": "out/output"},
-            "memory_kb": 1500,
-            "time_ms": 12,
-        } | ({"score": 1, "message": "Right."} if score else {})
-        document = {"schema_version": 6, "outputs": outputs}
-        return {"outputs.json": json.dumps(document).encode(), "out/output": b"once\n"}
+    def without(job: Mapping[str, Any]) -> Any:
+        written = dict(write(job))
+        document = json.loads(written["outputs.json"])
+        document["batch"] = [entry for entry in document["batch"] if entry["run"] != run]
+        written["outputs.json"] = json.dumps(document).encode()
+        return written
 
-    return write
+    return without
 
 
 async def test_a_fault_on_a_hidden_run_alone_is_told_only_once_its_runs_are_shown(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
-    # #657 (a): with exec run as a step per run, compare.R4 gives nothing
-    # in both attempts, so the row fails on R4 alone. Until the reveal, the
-    # submission is judged by its shown runs and the steps done once alone,
-    # so it reads as graded.
-    repo = acme.fake.state.repos[("unicon", "exec.primitive")]
-    declaration = acme.fake.state.version_files(repo, "v4")["primitive.yaml"]
-    unbatched = declaration.replace(b"batch: true\n", b"batch: false\n")
-    assert unbatched != declaration
-    acme.fake.state.commit(repo, {"primitive.yaml": unbatched}, "Run per run", None)
-    repo.versions["v4"] = repo.head
+    # #657 (a): compare gives nothing for R4 in both attempts, so the row
+    # fails on R4 alone. Until the reveal, the submission is judged by its
+    # shown runs and the steps done once alone, so it reads as graded.
     clock.set(BEFORE_CLOSE)
     islands = await _checked(setup, acme)
     other = await _submit(setup, acme, islands)
     for attempt in (1, 2):
         row = (await _rows(setup, "grading"))[-1]
         assert row.attempt == attempt
-        for run in EVERY:
-            await _step(setup, acme, row.id, "grading", f"solution.{run}", _alone())
-            if run != R4:
-                await _step(setup, acme, row.id, "grading", f"compare.{run}", _alone(score=True))
+        await _step(setup, acme, row.id, "grading", "solution", _batch())
+        await _step(setup, acme, row.id, "grading", "compare", _without(R4, _batch(score=True)))
         assert await _report(setup, row.id, "grading") is GradingStatus.SYSTEM_ERROR
         await setup.settle()
     [*_, failed] = await _rows(setup, "grading")
-    assert _verdicts(failed) == [
-        (R1, "accepted"),
-        (R2, "accepted"),
-        (R3, "accepted"),
-        (R4, "system_error"),
+    assert _ends(failed) == [
+        (R1, None, 1),
+        (R2, None, 1),
+        (R3, None, 1),
+        (R4, "system_error", None),
     ]
     found = await _grading(setup, other, islands)
     assert (found.status, _values(found)) == (
@@ -646,26 +663,27 @@ async def test_an_entrant_reads_only_the_texts_their_result_shows_them_by_where(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     clock.set(BEFORE_CLOSE)
-    islands, session = await _graded_submission(setup, acme, LOG_SHOWN)
+    islands, session = await _graded_submission(setup, acme, DETAIL_SHOWN, LIVE, DETAILED)
     grading = await _grading(setup, session, islands)
     # No stored output's id reaches the entrant: a text is read by where it is shown.
-    assert (grading.runs[0]["message"], grading.once["texts"]) == ({}, {"log": {}})
+    assert (grading.runs[0]["texts"], grading.once["texts"]) == ({"detail": {}}, {"log": {}})
     assert "output" not in repr((grading.runs, grading.once))
     [row] = await _rows(setup, "grading")
     assert row.result is not None
-    hidden = row.result["runs"][2]["message"]
-    late_message = TextAt("all", 3, "message", None)
+    hidden = row.result["runs"][2]["texts"]["detail"]
+    late_verdict = TextAt("all", 3, "detail")
 
     read = await submissions.read_text(
-        setup, session, islands.task, 1, TextAt("sample_tests", 1, "message", None)
+        setup, session, islands.task, 1, TextAt("sample_tests", 1, "detail")
     )
-    assert read == "Right."
-    log = TextAt(None, None, "texts", "log")
+    assert read == "accepted"
+    log = TextAt(None, None, "log")
     assert await submissions.read_text(setup, session, islands.task, 1, log) == "built"
     for at in (
-        late_message,
-        TextAt("sample_tests", 1, "texts", "score"),
-        TextAt("sample_tests", 9, "message", None),
+        late_verdict,
+        TextAt("sample_tests", 1, "score"),
+        TextAt("sample_tests", 1, "verdict"),
+        TextAt("sample_tests", 9, "detail"),
     ):
         with pytest.raises(NotFound, match="no such text"):
             await submissions.read_text(setup, session, islands.task, 1, at)
@@ -674,15 +692,15 @@ async def test_an_entrant_reads_only_the_texts_their_result_shows_them_by_where(
         entrant = await ctx.db.scalar(select(Entrant.id))
     assert entrant is not None
     organised = await submissions.read_organised_text(
-        setup, manager, islands.task, EntrantOwner(entrant), 1, hidden["output"], "message"
+        setup, manager, islands.task, EntrantOwner(entrant), 1, hidden["output"], "detail"
     )
-    assert organised == "Right."
+    assert organised == "accepted"
     with pytest.raises(NotFound, match="no such text"):
         await submissions.read_organised_text(
             setup, manager, islands.task, EntrantOwner(entrant), 1, hidden["output"], "score"
         )
     clock.set(AFTER_CLOSE)
-    assert await submissions.read_text(setup, session, islands.task, 1, late_message) == "Right."
+    assert await submissions.read_text(setup, session, islands.task, 1, late_verdict) == "accepted"
 
 
 async def test_a_report_of_a_step_done_once_reaches_an_entrant_only_when_show_lists_it(
@@ -690,16 +708,17 @@ async def test_a_report_of_a_step_done_once_reaches_an_entrant_only_when_show_li
 ) -> None:
     clock.set(BEFORE_CLOSE)
     islands, session = await _graded_submission(setup, acme)
-    log = TextAt(None, None, "texts", "log")
+    log = TextAt(None, None, "log")
 
     grading = await _grading(setup, session, islands)
     # Nor is compiled shown where show does not list it.
     assert grading.runs and grading.compiled is None
-    assert grading.once == {"reports": {}, "texts": {}}
+    nothing: dict[str, dict[str, object]] = {"reports": {}, "outcomes": {}, "texts": {}}
+    assert grading.once == nothing
     with pytest.raises(NotFound, match="no such text"):
         await submissions.read_text(setup, session, islands.task, 1, log)
     clock.set(AFTER_CLOSE)
-    assert (await _grading(setup, session, islands)).once == {"reports": {}, "texts": {}}
+    assert (await _grading(setup, session, islands)).once == nothing
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     async with setup.unit_of_work() as ctx:
         entrant = await ctx.db.scalar(select(Entrant.id))
@@ -725,9 +744,7 @@ async def test_a_staff_retry_takes_nothing_away_while_it_runs(
     assert _values(grading)["total"] == 100
 
 
-async def test_a_compile_error_gives_every_run_its_verdict(
-    setup: Setup, acme: Acme, spring: str
-) -> None:
+async def test_a_compile_error_ends_every_run(setup: Setup, acme: Acme, spring: str) -> None:
     islands = await _checked(setup, acme)
     await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
@@ -740,9 +757,9 @@ async def test_a_compile_error_gives_every_run_its_verdict(
     await setup.settle()
 
     [done] = await _rows(setup, "grading")
-    assert _verdicts(done) == [(run, "compile_error") for run in EVERY]
+    assert _ends(done) == [(run, None, None) for run in EVERY]
     assert done.result is not None
-    assert done.result["once"]["outcomes"]["solution"] == "compile_error"
+    assert done.result["once"]["steps"]["solution"] == "compile_error"
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     async with setup.unit_of_work() as ctx:
         entrant = await ctx.db.scalar(select(Entrant.id))
@@ -872,51 +889,6 @@ async def test_compiled_waits_for_every_reader_until_the_row_that_compiles_has_r
     assert await read() == (1, 1, 1, (), 1)
 
 
-async def test_a_withdrawn_image_ends_a_start_saying_so_and_refuses_a_save(
-    setup: Setup, acme: Acme, spring: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Withdrawn by its digest, though under another registry's name and
-    with a tag beside it: every step whose image has that digest is. The
-    start plans the publication again, as a new process does."""
-    islands = await _checked(setup, acme)
-    await _submit(setup, acme, islands)
-    [first] = await _rows(setup, "grading")
-    async with setup.unit_of_work() as ctx:
-        plan, _ = await run_read.plan_of(ctx, first)
-    image = plan.steps["solution"].image
-    renamed = "mirror.example/exec:v1@" + image.partition("@")[2]
-    monkeypatch.setattr(
-        setup,
-        "_settings",
-        setup.settings.model_copy(update={"withdrawn_images": frozenset({renamed})}),
-    )
-    monkeypatch.setattr(setup, "_memo", Memo(setup.clock))
-
-    await _submit(setup, acme, islands, user=9)
-
-    [other] = [row for row in await _rows(setup, "grading") if row.id != first.id]
-    assert (other.status, other.run_id) == (GradingStatus.SYSTEM_ERROR, None)
-    assert other.error == gradings.WITHDRAWN.format(image=image)
-    head = await acme.fake.content.list_files(PLATFORM, islands.task)
-    saved = await save_task(
-        setup,
-        acme.ada,
-        islands.task,
-        {"statement.md": Edit(b"# Islands, again\n", head.tokens.get("statement.md"))},
-        confirm=True,
-    )
-    assert isinstance(saved, Draft)
-    messages = [problem["message"] for problem in saved.errors]
-    assert messages[0] == (
-        "In the workflow unicon/islands@v1, the step solution cannot run: "
-        + primitives.WITHDRAWN.format(use=plan.steps["solution"].primitive)
-    )
-    same = {step.primitive for step in plan.steps.values() if step.image.endswith(image[-64:])}
-    assert {
-        message.partition("The primitive ")[2].partition(" ")[0] for message in messages
-    } == same
-
-
 BROKEN_LOG = "diff.py:52: SyntaxError: '(' was never closed"
 """What the build of a broken checker prints."""
 
@@ -947,12 +919,11 @@ async def test_a_save_whose_checker_does_not_compile_is_refused_and_the_old_vers
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
 
-    # The build's compile error is every run's verdict, and its log is kept
-    # with what the step gave.
+    # The build's compile error is told once, and its log is kept with
+    # what the step gave.
     refused = await _row(setup, save.id)
-    assert {verdict for _, verdict in _verdicts(refused)} == {"compile_error"}
     assert refused.result is not None
-    assert refused.result["once"]["outcomes"] == {"build-compare": "compile_error"}
+    assert refused.result["once"]["steps"] == {"build-compare": "compile_error"}
     [built] = await _stored(setup, grading_id=save.id, step="build-compare")
     assert built.outputs["log"] == BROKEN_LOG
     async with setup.unit_of_work() as ctx:
@@ -1209,9 +1180,9 @@ async def test_a_grading_no_machine_holds_ends_saying_so(
 CHECKS = """\
 checks:
   - submit: {code: checks/good}
-    expect: {verdict: accepted, total: 100}
+    expect: {total: 100}
   - submit: {code: checks/empty}
-    expect: {verdict: wrong_answer}
+    expect: {total: 0}
   - submit: {code: checks/slow}
     expect: {st1: 1, st2: 0}
 """
@@ -1237,17 +1208,17 @@ async def _checks_run(
     setup: Setup,
     acme: Acme,
     save: uuid.UUID,
-    good: dict[str, str] | None = None,
+    wrong: Collection[str] = (),
 ) -> dict[str, dict[str, Any]]:
     """A save row's build of the checker, which no save reuses (#625), and
-    its three checks' copies run as a machine would: the good one accepted
-    on every run but those `good` names, the empty one a wrong answer on
-    every run, and the slow one out of time on R4; each step's job. Each
-    check's steps write files of their own."""
+    its three checks' copies run as a machine would: the good one right on
+    every run but those `wrong` names, the empty one wrong on every run,
+    and the slow one out of time on R4; each step's job. Each check's
+    steps write files of their own."""
     jobs = {"build-compare": await _step(setup, acme, save, "save", "build-compare", _built())}
     compare = {
-        1: _batch(good, score=True),
-        2: _batch(dict.fromkeys(EVERY, "wrong_answer"), score=True),
+        1: _batch(score=True, wrong=wrong),
+        2: _batch(score=True, wrong=EVERY),
         3: _batch(score=True),
     }
     solution = {1: _batch(), 2: _batch(), 3: _batch({R4: "time_limit"})}
@@ -1307,7 +1278,7 @@ async def test_a_check_that_does_not_get_what_it_expects_refuses_its_save_saying
 
     monkeypatch.setattr(Context, "nudge", heard)
 
-    await _checks_run(setup, acme, save.id, good={R4: "wrong_answer"})
+    await _checks_run(setup, acme, save.id, wrong={R4})
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()
     [checks] = [each for each in told if each.kind is NudgeKind.CHECKS]
@@ -1320,12 +1291,11 @@ async def test_a_check_that_does_not_get_what_it_expects_refuses_its_save_saying
     listed = await task_save.list_publications(setup, manager, islands.task)
     assert [each.check for each in listed] == [None, "refused"]
     [failed] = listed[1].failed_checks
-    assert (failed.index, failed.failing) == (
-        1,
-        (f"The run {R4} got wrong_answer, not accepted.", "total is 40, not 100."),
-    )
-    assert [(run.id, run.verdict) for run in failed.runs][-1] == (R4, "wrong_answer")
-    assert failed.outcomes == {"solution": "accepted", "compare": "accepted"}
+    assert (failed.index, failed.failing) == (1, ("total is 40, not 100.",))
+    assert [(run.id, run.state, run.reports["score"]) for run in failed.runs][-1] == (R4, None, 0)
+    # Each outcome comes with the colour the publication's plan lists.
+    assert failed.runs[-1].outcomes["verdict"] == {"word": "wrong_answer", "colour": "red"}
+    assert failed.steps == {"solution": "finished", "compare": "finished"}
     assert failed.error is None
     state = await tasks.state(setup, manager, islands.task)
     assert state.latest is not None and state.latest.failed_checks == listed[1].failed_checks
@@ -1417,13 +1387,12 @@ async def test_a_check_that_faults_ends_the_save_row_a_system_error_and_it_is_tr
     # checks pass the save takes over.
     [_, again] = await _rows(setup, "save")
     assert again.attempt == 2
-    wrong = dict.fromkeys(EVERY, "wrong_answer")
     await _step(setup, acme, again.id, "save", "build-compare", _built())
     for step, write in (
         ("c1-solution", _batch()),
         ("c1-compare", _batch(score=True)),
         ("c2-solution", _batch()),
-        ("c2-compare", _batch(wrong, score=True)),
+        ("c2-compare", _batch(score=True, wrong=EVERY)),
         ("c3-solution", _batch({R4: "time_limit"})),
         ("c3-compare", _batch(score=True)),
     ):
@@ -1473,35 +1442,30 @@ RUNS = {
 }
 
 
-def _result(runs: dict[str, str], compiled: str = "accepted") -> dict[str, Any]:
-    """A result version 6 holding `runs`, each with its verdict, an accepted
-    run scoring 1, and the outcome solution gave once for its batch, which
-    compiles."""
+def _result(scores: Mapping[str, int | None], compiled: str = "finished") -> dict[str, Any]:
+    """A result version 6 holding a run for each of `scores`, with its
+    score, none when it did not get one, and the outcome solution gave
+    once for its batch."""
     return {
         "schema_version": 6,
-        "once": {"texts": {}, "reports": {}, "outcomes": {"solution": compiled}},
+        "once": {"reports": {}, "outcomes": {}, "texts": {}, "steps": {"solution": compiled}},
         "runs": [
             {
                 "id": run,
                 "key": RUNS[run],
                 "texts": {},
-                "passed": int(verdict == "accepted"),
-                "reports": {"score": 1, "time_ms": 12, "memory_kb": 1500}
-                if verdict == "accepted"
-                else {},
-                "verdict": verdict,
+                "reports": {} if score is None else {"score": score, "time_ms": 12},
             }
-            for run, verdict in runs.items()
+            for run, score in scores.items()
         ],
         "error": None,
-        "staff": [],
         "run_log": None,
     }
 
 
-ACCEPTED = _result(dict.fromkeys(RUNS, "accepted"))
-ONE_WRONG = _result({**dict.fromkeys(RUNS, "accepted"), R4: "wrong_answer"})
-"""Every run accepted but R4, a wrong answer."""
+ALL_RIGHT = _result(dict.fromkeys(RUNS, 1))
+ONE_WRONG = _result({**dict.fromkeys(RUNS, 1), R4: 0})
+"""Every run right but R4."""
 
 
 async def _ended(setup: Setup, row: Grading, result: dict[str, Any]) -> None:
@@ -1530,14 +1494,14 @@ submission, ranked by its total."""
 async def _regraded(
     setup: Setup, acme: Acme, count: int, contest: str = LIVE
 ) -> tuple[Islands, uuid.UUID, list[Grading]]:
-    """islands with `count` submissions each graded every run accepted, then
+    """islands with `count` submissions each graded every run right, then
     rejudged; the regrade and its rows, still to run."""
     islands = await _checked(setup, acme, contest=contest)
     for user in range(20, 20 + count):
         acme.fake.add_user(user, f"entrant{user}")
         await _submit(setup, acme, islands, user=user)
     for row in await _rows(setup, "grading"):
-        await _ended(setup, row, ACCEPTED)
+        await _ended(setup, row, ALL_RIGHT)
     manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
     rejudged = await gradings.rejudge(setup, manager, islands.task)
     assert rejudged.regrade is not None and rejudged.queued == count
@@ -1563,9 +1527,10 @@ async def test_staff_read_every_row_of_a_staff_leaderboard_and_nobody_else_reads
 ) -> None:
     islands = await _checked(setup, acme, contest=GRADEBOOK)
     entrant = await _submit(setup, acme, islands)
+    acme.fake.add_user(9, "carol")
     await _submit(setup, acme, islands, user=9)
     first, waiting = await _rows(setup, "grading")
-    await _ended(setup, first, ACCEPTED)
+    await _ended(setup, first, ALL_RIGHT)
     staff = await _staff(setup, acme)
 
     [leaderboard] = await leaderboards.seen(setup, staff, SPRING)
@@ -1629,7 +1594,7 @@ async def test_staff_read_a_rows_earlier_result_while_its_newest_submission_grad
     islands = await _checked(setup, acme, contest=GRADEBOOK)
     session = await _submit(setup, acme, islands)
     [first] = await _rows(setup, "grading")
-    await _ended(setup, first, ACCEPTED)
+    await _ended(setup, first, ALL_RIGHT)
     clock.advance(timedelta(minutes=1))
     made = await upload(setup, acme.fake, session, islands.task, CODE, input="code")
     await submissions.submit(
@@ -1685,7 +1650,7 @@ async def test_a_regrade_lists_each_submission_whose_values_it_changed_old_to_ne
 ) -> None:
     islands, regrade, rows = await _regraded(setup, acme, 5, GRADEBOOK)
     for index, row in enumerate(rows):
-        await _ended(setup, row, ONE_WRONG if index < 4 else ACCEPTED)
+        await _ended(setup, row, ONE_WRONG if index < 4 else ALL_RIGHT)
 
     summary = await regrades.run_summary(setup, acme.ada, islands.task, regrade)
 
@@ -1697,7 +1662,6 @@ async def test_a_regrade_lists_each_submission_whose_values_it_changed_old_to_ne
             ValueChange("st2", Fraction(1), Fraction(0)),
             ValueChange("total", Fraction(100), Fraction(40)),
         )
-        assert each.verdicts == (VerdictChange(R4, "accepted", "wrong_answer"),)
     # The contest's manager reads every row of the leaderboard reading islands,
     # its places and cells before and after.
     assert summary.leaderboards is not None
@@ -1728,7 +1692,7 @@ async def test_the_leaderboard_diff_reads_the_result_before_while_a_regrade_runs
 ) -> None:
     islands, regrade, rows = await _regraded(setup, acme, 3, GRADEBOOK)
     # One regrade attempt done unchanged, one still queued, one cancelled.
-    await _ended(setup, rows[0], ACCEPTED)
+    await _ended(setup, rows[0], ALL_RIGHT)
     async with setup.unit_of_work() as ctx:
         cancelled = await ctx.db.get(Grading, rows[2].id)
         assert cancelled is not None
@@ -1776,14 +1740,14 @@ async def test_the_leaderboard_diff_covers_a_leaderboard_reading_the_task_throug
 ) -> None:
     islands, regrade, rows = await _regraded(setup, acme, 2, MIRRORED)
     await _ended(setup, rows[0], ONE_WRONG)
-    await _ended(setup, rows[1], ACCEPTED)
+    await _ended(setup, rows[1], ALL_RIGHT)
     # A submission made after the regrade began has no result that counted
     # then, nor one of the regrade's, so it is on neither side.
     clock.advance(timedelta(minutes=1))
     acme.fake.add_user(30, "entrant30")
     await _submit(setup, acme, islands, user=30)
     newest = (await _rows(setup, "grading"))[-1]
-    await _ended(setup, newest, ACCEPTED)
+    await _ended(setup, newest, ALL_RIGHT)
 
     summary = await regrades.run_summary(setup, acme.ada, islands.task, regrade)
 
@@ -1852,19 +1816,17 @@ async def test_a_regrade_whose_earlier_publication_no_longer_reads_gives_leaderb
     )
 
 
-async def test_a_regrade_that_makes_a_submission_fail_to_compile_lists_its_verdicts(
+async def test_a_regrade_that_makes_a_submission_fail_to_compile_lists_its_values(
     setup: Setup, acme: Acme, spring: str
 ) -> None:
     islands, regrade, [row, _] = await _regraded(setup, acme, 2)
-    await _ended(setup, row, _result(dict.fromkeys(RUNS, "compile_error"), "compile_error"))
+    await _ended(setup, row, _result(dict.fromkeys(RUNS), "compile_error"))
 
     summary = await regrades.run_summary(setup, acme.ada, islands.task, regrade)
 
     assert (summary.total, summary.running) == (2, 1)
     [changed] = summary.changed
     assert changed.grading == row.id
-    # Every run changed alike, so one line says so.
-    assert changed.verdicts == (VerdictChange(None, "accepted", "compile_error", 4),)
     assert ValueChange("total", Fraction(100), Fraction(0)) in changed.values
 
 
@@ -1921,7 +1883,7 @@ async def test_a_save_moving_the_pin_asks_first_and_its_regrade_is_summed_up(
     islands = await _checked(setup, acme)
     await _submit(setup, acme, islands)
     [row] = await _rows(setup, "grading")
-    await _ended(setup, row, ACCEPTED)
+    await _ended(setup, row, ALL_RIGHT)
     text = await _v2(acme, islands)
     head = await acme.fake.content.list_files(PLATFORM, islands.task)
     edits = {"task.yaml": Edit(text.encode(), head.tokens.get("task.yaml"))}
@@ -1950,11 +1912,11 @@ async def test_a_save_moving_the_pin_asks_first_and_its_regrade_is_summed_up(
 
 
 TAKE_OVER_CASES: list[dict[str, Any]] = [
-    {"runs": [{"verdict": "accepted"}, {"verdict": "skipped"}]},
-    {"runs": [{"verdict": "accepted"}], "once": {"outcomes": {"build-mean": "accepted"}}},
-    {"runs": [{"verdict": "accepted"}], "once": {"outcomes": {"build-mean": "compile_error"}}},
-    {"runs": [{"verdict": "wrong_answer"}]},
-    {"runs": [{"id": R1}]},
+    {"runs": [{"id": R1}, {"id": R2, "state": "skipped"}]},
+    {"runs": [{"id": R1}], "once": {"steps": {"build-mean": "finished"}}},
+    {"runs": [{"id": R1}], "once": {"steps": {"build-mean": "compile_error"}}},
+    {"runs": [{"id": R1, "state": "system_error"}]},
+    {"runs": [{"id": R1, "reports": {"score": 0}}]},
     {"runs": [], "checks": [{"passed": True}]},
     {"runs": [], "checks": [{"passed": False}]},
     {"runs": [], "checks": [{"failing": []}]},
@@ -1963,7 +1925,7 @@ TAKE_OVER_CASES: list[dict[str, Any]] = [
 ]
 
 
-async def test_the_take_over_in_sql_is_all_accepted_exactly(
+async def test_the_take_over_in_sql_is_all_passed_exactly(
     setup: Setup, acme: Acme, spring: str
 ) -> None:
     async with setup.unit_of_work() as ctx:
@@ -1981,15 +1943,13 @@ async def test_the_take_over_in_sql_is_all_accepted_exactly(
         await ctx.db.flush()
         passed = set(await ctx.db.scalars(select(Grading.id).where(PASSED)))
 
-    assert [row.id in passed for row in rows] == [
-        step_data.all_accepted(row.result) for row in rows
-    ]
+    assert [row.id in passed for row in rows] == [step_data.all_passed(row.result) for row in rows]
     assert [row.id in passed for row in rows] == [
         True,
         True,
         False,
         False,
-        False,
+        True,
         True,
         False,
         False,

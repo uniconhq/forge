@@ -1,13 +1,13 @@
 """A workflow as its request defines it (SIMPLER-CORE.md 7,
 `RunWorkflow`): the inputs one run takes, the steps it runs in order, and
-the outputs it gives beside the verdict every run has. It describes one
+the outputs it gives. It describes one
 run: the task says who gives each input and what is set for each run. Its `outputs`
 add only a title and a unit, since what a number means is the primitive's
 or the program's that made it. A number or a text output is a column of
 the run; a file output is not. The request has no name and no version: the
-repo is the name and the tag the version. A reference to a workflow or a
-primitive is `owner/name@version`, and is the one way a task or a step
-names one.
+repo is the name and the tag the version. A reference to a workflow is
+`owner/name@version`, and the one primitive is `unicon/exec`; these are
+the one way a task or a step names one.
 
 What this module checks needs nothing but the request: ids and names unique and
 well formed, and each declaration's keys fitting its type. What needs the
@@ -30,6 +30,7 @@ from pydantic import BeforeValidator, Field, PlainValidator, field_validator, mo
 from pydantic_core import PydanticCustomError
 
 from forge.domain.content import in_ci_folder, path_problem
+from forge.domain.environment import Environment
 from forge.domain.errors import InvalidName
 from forge.domain.names import validate_name
 from forge.domain.types import VALUE_TYPES, Type, declared
@@ -71,22 +72,17 @@ leading zero. A tag already at the forge under another name is still read
 by the wider `VERSION`, and is never newer than a numbered one."""
 HANDLE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,39}$")
 REPORT_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-"""A report's or a run input's name, a column of the run, and a report's in a
+"""A report's or a run input's name, a column of the run, and a value's in a
 `program.yaml`, as `exec` takes it on either form: one rule for both."""
 RESERVED_NAMES = ("outcome",)
-RUN_NAMES = ("verdict", "passed")
-"""What Unicon gives every run itself: its verdict, and `passed`, 1 when the
-verdict is `accepted`, else 0 (SIMPLER-CORE.md 7.3). A workflow names no
-input or output with one, nor with one of `RESERVED_NAMES`."""
-FORGE_INPUTS = ("workflow_sha", "prefix", "run", "environment", "results")
+"""What a workflow names no input or output with: how a step ended."""
+FORGE_INPUTS = ("workflow_sha", "prefix", "run", "results")
 """The inputs forge passes or dispatches itself (6.2, 6.3). A workflow input
 of one of these names would be given forge's value, or overridden by a
 dispatch input of the same name (Forgejo issue #12997)."""
 TASK_FOLDERS = ("public",)
 """A task's folders with a meaning of their own. An input's files are kept in
 a folder of its name, so no input takes one of these."""
-TEXT_OUTPUTS = ("label", "message")
-"""The texts a run's steps may give to be shown with its verdict."""
 MAX_USES = 32
 """The most distinct `use:` references one definition holds; each costs a
 read at every check."""
@@ -96,9 +92,10 @@ _REF_EXAMPLE = "such as unicon/classic@v6"
 
 @dataclass(frozen=True, slots=True)
 class WorkflowRef:
-    """A workflow or a primitive at one version: `owner/name@version`. The
-    owner and the name follow the name rules; the version is a tag, letters,
-    digits, dots, hyphens and underscores.
+    """A workflow at one version, `owner/name@version`, or exec,
+    `unicon/exec` with no version (`EXEC`). The owner and the name follow
+    the name rules; the version is a tag, letters, digits, dots, hyphens
+    and underscores.
     """
 
     owner: str
@@ -106,7 +103,12 @@ class WorkflowRef:
     version: str
 
     def __str__(self) -> str:
-        return f"{self.owner}/{self.name}@{self.version}"
+        return f"{self.owner}/{self.name}" + (f"@{self.version}" if self.version else "")
+
+
+EXEC = WorkflowRef("unicon", "exec", "")
+"""The one primitive. Its version is the one forge ships with, so no step
+names one."""
 
 
 def _validate_version(version: str) -> str:
@@ -146,9 +148,11 @@ def _owner_and_name(text: str) -> tuple[str, str]:
 
 
 def parse_workflow_ref(text: str) -> WorkflowRef:
-    """`owner/name@version` as a `WorkflowRef`. Raises `InvalidName` naming
-    what is wrong.
+    """`owner/name@version`, or `unicon/exec`, as a `WorkflowRef`. Raises
+    `InvalidName` naming what is wrong.
     """
+    if text == str(EXEC):
+        return EXEC
     head, at, version = text.partition("@")
     if not at or not version:
         raise InvalidName(f"{text!r} must end in @ and a version, {_REF_EXAMPLE}.")
@@ -168,7 +172,7 @@ def _ref(value: object) -> WorkflowRef:
 
 
 Ref = Annotated[WorkflowRef, PlainValidator(_ref)]
-"""A reference written as `owner/name@version`."""
+"""A reference written as `owner/name@version`, or `unicon/exec`."""
 
 Flag = Annotated[bool, Field(strict=True)]
 
@@ -216,17 +220,10 @@ _ONLY_ENUM = "Only an enum has options. Remove them."
 
 
 def reserved_message(name: str) -> str:
-    """Why a value cannot be called `name`, one of `RESERVED_NAMES` or
-    `RUN_NAMES`.
-    """
-    if name in RUN_NAMES:
-        return (
-            f"{name} is a name Unicon uses itself, for what it gives every run. Report this "
-            "value under another name."
-        )
+    """Why a value cannot be called `name`, one of `RESERVED_NAMES`."""
     return (
-        f"{name} is a name Unicon uses itself, for the verdict a step reports. Report this "
-        "value under another name."
+        f"{name} is a name Unicon uses itself, for how a step ended. Report this value under "
+        "another name."
     )
 
 
@@ -428,24 +425,18 @@ PIPELINE_STEPS = ("fetch",)
 workflow's step ids may not take, since a step's job and its artifact are
 named by its id: `fetch`, whose artifact holds the runs file a value's
 program reads."""
-SELF_REPORTED = "self_reported"
-"""The port a primitive is told on that the program it runs given a manifest
-runs the entrant's code, which Unicon sets from the task, never a workflow."""
-SELF_REPORTED_GIVEN = (
-    "Unicon gives this itself, from which inputs the task makes the entrant's, once the "
-    "organiser confirms the reports as self-reported. Remove it."
-)
 
 
 class RunWorkflow(Model):
     """A workflow request: what it does in a `description` for the pages that
-    show it, one run's inputs, its steps, at least one, and the outputs it
-    gives beside the `verdict` and `passed` every run has. Output names and
-    input names are one set of columns. A number or a text output is a
+    show it, the packages its own programs use (`environment`), one run's
+    inputs, its steps, at least one, and the outputs it gives. Output names
+    and input names are one set of columns. A number or a text output is a
     column; a file output is not, and a box may still wire it on.
     """
 
     description: Text | None = None
+    environment: Environment | None = None
     inputs: dict[str, RunDeclared] = Field(default_factory=dict)
     steps: tuple[RunStep, ...]
     outputs: dict[str, _RunOutputEntry] = Field(default_factory=dict)
@@ -468,7 +459,7 @@ class RunWorkflow(Model):
                     "underscores (_), starting with a letter, since a formula names it as a "
                     "column of the run.",
                 )
-            elif key in RESERVED_NAMES or key in RUN_NAMES:
+            elif key in RESERVED_NAMES:
                 problems.add(("inputs", key), reserved_message(key))
             elif key in FORGE_INPUTS:
                 problems.add(
@@ -486,7 +477,8 @@ class RunWorkflow(Model):
         if len({str(step.use) for step in self.steps}) > MAX_USES:
             problems.add(
                 ("steps",),
-                f"A workflow can use at most {MAX_USES} different primitive versions. Use fewer.",
+                f"A workflow can use at most {MAX_USES} different workflow versions and "
+                "primitives. Use fewer.",
             )
         for index, step in enumerate(self.steps):
             if step.id in PIPELINE_STEPS:
@@ -495,8 +487,6 @@ class RunWorkflow(Model):
                     f"{step.id} is the name of a step Unicon adds to a grading beside the "
                     "workflow's own, so a workflow step cannot take it. Choose another id.",
                 )
-            if SELF_REPORTED in step.with_:
-                problems.add(("steps", index, "with", SELF_REPORTED), SELF_REPORTED_GIVEN)
         for name in self.outputs:
             at = ("outputs", name)
             if not REPORT_NAME.fullmatch(name):
@@ -505,7 +495,7 @@ class RunWorkflow(Model):
                     "An output's name may use at most 64 lower case letters, digits and "
                     "underscores (_), starting with a letter.",
                 )
-            elif name in RESERVED_NAMES or name in RUN_NAMES:
+            elif name in RESERVED_NAMES:
                 problems.add(at, reserved_message(name))
             elif name in self.inputs:
                 problems.add(
@@ -528,12 +518,10 @@ def run_workflow_of(request: Mapping[str, Any]) -> RunWorkflow:
 
 
 __all__ = [
+    "EXEC",
     "FORGE_INPUTS",
     "REFERENCE_ALONE",
     "RESERVED_NAMES",
-    "RUN_NAMES",
-    "SELF_REPORTED",
-    "SELF_REPORTED_GIVEN",
     "BadReference",
     "Reference",
     "RunInput",

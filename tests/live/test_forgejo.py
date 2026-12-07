@@ -57,10 +57,10 @@ def org(admin: httpx.Client, stamp: str) -> Iterator[str]:
 
 @pytest.fixture(scope="module")
 def account_name(admin: httpx.Client, org: str) -> Iterator[str]:
-    """The org's service account's username; the tests make the account and
-    this removes it afterwards.
+    """A username the tests make an account under; this removes it
+    afterwards.
     """
-    name = f"unicon-ci-{org}"
+    name = f"{org}-made"
     yield name
     admin.delete(f"/api/v1/admin/users/{name}", params={"purge": "true"})
 
@@ -453,8 +453,8 @@ async def test_an_org_gets_one_event_push_however_often_it_is_asked(
     assert admin.delete(f"/api/v1/orgs/{org}/hooks/{hook['id']}").status_code == 204
 
 
-async def test_the_service_account_is_made_placed_and_given_a_token(
-    forge: ForgejoForge, org: str, admin: httpx.Client, account_name: str
+async def test_an_account_is_made_once_and_found_by_its_name(
+    forge: ForgejoForge, org: str, account_name: str
 ) -> None:
     await _org_exists(forge, org)
     password = "live-" + secrets.token_urlsafe(12)
@@ -470,36 +470,11 @@ async def test_the_service_account_is_made_placed_and_given_a_token(
             account_name, f"{account_name}@unicon.invalid", password, must_change_password=False
         )
     assert await forge.identity.find_user_by_username(account_name) == account
-    assert await forge.orgs.ensure_account_membership(OrgId(org), account.id) is True
-    assert await forge.orgs.ensure_account_membership(OrgId(org), account.id) is False
-    token = await forge.identity.mint_token(
-        account_name, password, name="unicon", scopes=["read:user", "read:organization"]
-    )
-    again = await forge.identity.mint_token(
-        account_name, password, name="unicon", scopes=["read:user"]
-    )
-
     assert account.username == account_name
-    teams = admin.get(f"/api/v1/orgs/{org}/teams", params={"limit": 50}).json()
-    ci_team = next(team for team in teams if team["name"] == f"{org}-ci")
-    members = admin.get(f"/api/v1/teams/{ci_team['id']}/members").json()
-    assert [member["login"] for member in members] == [account_name]
-    assert ci_team["permission"] == "admin"
-    assert token != again
-    named = httpx.get(
-        f"{admin.base_url}/api/v1/users/{account_name}/tokens", auth=(account_name, password)
-    ).json()
-    assert [entry["name"] for entry in named] == ["unicon"]
-    me = httpx.get(f"{admin.base_url}/api/v1/user", headers={"Authorization": f"token {again}"})
-    assert me.json()["login"] == account_name
-    with pytest.raises(Forbidden):
-        await forge.identity.mint_token(account_name, "wrong", name="unicon", scopes=["read:user"])
 
     await forge.orgs.grant_role(account.id, Scope(org), Role.OBSERVER)
     await forge.orgs.revoke_role(account.id, Scope(org), Role.OBSERVER)
     assert RoleGrant(Scope(org), Role.OBSERVER) not in await forge.orgs.roles_of_user(account.id)
-    members = admin.get(f"/api/v1/teams/{ci_team['id']}/members").json()
-    assert [member["login"] for member in members] == [account_name]
 
 
 async def test_a_role_team_made_a_repository_admin_is_given_write_back(
@@ -525,7 +500,7 @@ async def test_a_role_team_made_a_repository_admin_is_given_write_back(
         assert after[f"{org}-admin"]["permission"] == "write"
         assert after[f"{org}-manager"]["permission"] == "write"
         assert after[f"{org}-observer"]["permission"] == "read"
-        assert after[f"{org}-ci"]["permission"] == "admin"
+        assert f"{org}-ci" not in after
     finally:
         delete_org(admin, org)
 

@@ -20,11 +20,11 @@ from forge.domain.ci_files.main_file import (
     Use,
     WorkflowUse,
     called,
-    pinned_images,
     read_request,
     steps_of,
     workflow_repo,
 )
+from forge.domain.environment import Environment
 from forge.domain.errors import Forbidden, InvalidName, NotFound, Rejected
 from forge.domain.identity import Identity
 from forge.domain.ids import VersionId, WorkflowId
@@ -53,12 +53,14 @@ _CANNOT_OPEN = "Unicon cannot open {use}: there is no such primitive or workflow
 @dataclass(frozen=True, slots=True)
 class PinnedUse:
     """One inner workflow version, in pin order from 1: the `use:` text, the
-    workflow and commit it was read at, and the forge's own key for it."""
+    workflow and commit it was read at, the forge's own key for it, and the
+    packages its own programs use."""
 
     use: str
     workflow: WorkflowId
     at: VersionId
     key: str
+    environment: Environment | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,9 +69,8 @@ class Expanded:
     would hold itself, nests workflows too deep, the expansion uses more than
     32 versions, or the flat list itself is refused. `primitives` is every
     primitive `use:` that did read, by its text. `inner_files` is each pin's files, from pin 1, and
-    `pins` the workflow each of those pins was read from, in order,
-    `requests` each inner workflow's request by its `use:`, and `images`
-    each flat step's image as the `main.yml` holding it pins it.
+    `pins` the workflow each of those pins was read from, in order, and
+    `requests` each inner workflow's request by its `use:`.
     """
 
     flat: FlatWorkflow | None
@@ -78,7 +79,6 @@ class Expanded:
     problems: list[Problem]
     pins: tuple[PinnedUse, ...] = ()
     requests: dict[str, dict[str, Any]] = field(default_factory=dict)
-    images: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,19 +97,9 @@ async def request_at(
 ) -> dict[str, Any]:
     """A workflow version's request, read back from its `main.yml` and
     values file. `ValueError` for files not of forge's shape."""
-    return (await version_at(ctx, as_, workflow, at))[0]
-
-
-async def version_at(
-    ctx: Context, as_: Identity, workflow: WorkflowId, at: VersionId
-) -> tuple[dict[str, Any], dict[str, str]]:
-    """A workflow version's request and each primitive step's image its
-    `main.yml` pins, by step id. `ValueError` for files not of forge's
-    shape."""
     main = await ctx.forge.workflows.read_workflow_at(as_, workflow, at, MAIN_FILE)
     values = await ctx.forge.workflows.read_workflow_at(as_, workflow, at, VALUES_FILE)
-    request = await read_files(ctx, as_, main.content, values.content)
-    return request, pinned_images(main.content)
+    return await read_files(ctx, as_, main.content, values.content)
 
 
 async def read_files(ctx: Context, as_: Identity, main: bytes, values: bytes) -> dict[str, Any]:
@@ -184,20 +174,15 @@ async def expand(
     workflow: RunWorkflow,
     *,
     own: WorkflowId | None,
-    own_images: Mapping[str, str] | None = None,
-    reading: bool = False,
 ) -> Expanded:
     """`workflow` expanded into primitive steps, read as `as_`. `own`, when
     a version is being made or a text is checked as a named workflow, is
     the first workflow on the path, so a box that uses it at any version
-    is refused. `own_images` is what a version's `main.yml` pins, when
-    `workflow` is a saved version's, and `reading` whether a publication is
-    read back (`primitives.declaration`).
+    is refused.
     """
     found: dict[str, PrimitiveDeclaration] = {}
     inners: dict[str, RunWorkflow] = {}
     requests: dict[str, dict[str, Any]] = {}
-    images: dict[str, dict[str, str]] = {}
     pins: dict[str, int] = {}
     inner_files: dict[int, WorkflowFiles] = {}
     held: list[PinnedUse] = []
@@ -211,9 +196,7 @@ async def expand(
         use = str(ref)
         if use in seen:
             return seen[use]
-        declaration, problem = await primitives.declaration(
-            ctx, as_, ref, workflows=True, reading=reading
-        )
+        declaration, problem = await primitives.declaration(ctx, as_, ref, workflows=True)
         if declaration is not None:
             found[use] = declaration
             opened = _Use("primitive")
@@ -229,7 +212,7 @@ async def expand(
         try:
             workflow_id = await names.workflow_id(ctx, ref)
             at = await ctx.forge.workflows.workflow_version(as_, workflow_id, ref.version)
-            request, images[use] = await version_at(ctx, as_, workflow_id, at)
+            request = await request_at(ctx, as_, workflow_id, at)
             key = await ctx.forge.workflows.workflow_key(workflow_id)
         except NotFound, Forbidden, ValueError:
             return _Use("bad", _CANNOT_OPEN.format(use=use))
@@ -239,7 +222,7 @@ async def expand(
         pins[use] = pin
         inners[use] = definition
         inner_files[pin] = await files_at(ctx, as_, workflow_id, at, definition)
-        held.append(PinnedUse(use, workflow_id, at, key))
+        held.append(PinnedUse(use, workflow_id, at, key, definition.environment))
         return _Use("workflow", key=key)
 
     async def descend(
@@ -314,32 +297,22 @@ async def expand(
     flat = flatten(workflow, inners, pins)
     if isinstance(flat, list):
         return Expanded(None, found, inner_files, [*problems, *flat], tuple(held), requests)
-    pinned: dict[str, str] = {}
-    if own_images is not None:
-        for step in flat.workflow.steps:
-            *boxes, last = step.id.split("/")
-            held_by, pinning = workflow, own_images
-            for box in boxes:
-                use = str(next(each.use for each in held_by.steps if each.id == box))
-                held_by, pinning = inners[use], images[use]
-            pinned[step.id] = pinning[last]
-    return Expanded(flat, found, inner_files, problems, tuple(held), requests, pinned)
+    return Expanded(flat, found, inner_files, problems, tuple(held), requests)
 
 
 def primitive_use(declaration: PrimitiveDeclaration) -> PrimitiveUse:
     """What a primitive version gives its job; it runs code in boxes, so on
-    an exec machine, when it declares limits. Its forms' ports are one set:
-    a port has the same type in every form that has it."""
-    boxed = declaration.limits is not None or bool(declaration.forms)
+    an exec machine. Its forms' ports are one set: a port has the same type
+    in every form that has it."""
     ports: dict[str, Any] = {}
-    for inputs in (declaration.inputs, *(form.inputs for form in declaration.forms.values())):
-        for name, port in inputs.items():
+    for form in declaration.forms.values():
+        for name, port in form.inputs.items():
             ports[name] = (
                 {inner: each.type.value for inner, each in (port.inputs or {}).items()}
                 if port.type is Type.PROGRAMS
                 else port.type.value
             )
-    return PrimitiveUse(declaration.image, declaration.command, declaration.cache, boxed, ports)
+    return PrimitiveUse(declaration.command, declaration.cache, True, ports)
 
 
 async def main_facts(

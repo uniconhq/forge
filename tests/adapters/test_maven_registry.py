@@ -11,7 +11,7 @@ import pytest
 
 from forge.adapters.registries import EnvironmentResolver, watch
 from forge.adapters.registries.maven import MavenResolver
-from forge.domain.environment import PLATFORMS, Environment, pieces_fingerprint
+from forge.domain.environment import PLATFORMS, TASK_SET, Environment, pieces_fingerprint
 from forge.domain.errors import Rejected, TooLarge, Unavailable
 from tests.adapters.test_package_resolver import Registry
 
@@ -248,16 +248,19 @@ async def test_a_kotlin_lock_gives_both_platforms_the_same_jars_in_its_fingerpri
     monkeypatch.setattr(asyncio, "create_subprocess_exec", Fetch())
     resolver = EnvironmentResolver(tmp_path, registry=Registry(tool="kotlin"))
     async with (
-        resolver.prepare(Environment.model_validate({"kotlin": {}}), cap=1024 * 1024) as bare,
         resolver.prepare(
-            Environment.model_validate({"kotlin": {"packages": [JUNIT]}}), cap=1024 * 1024
+            {TASK_SET: Environment.model_validate({"kotlin": {}})}, cap=1024 * 1024
+        ) as bare,
+        resolver.prepare(
+            {TASK_SET: Environment.model_validate({"kotlin": {"packages": [JUNIT]}})},
+            cap=1024 * 1024,
         ) as tested,
     ):
-        locks = [tested.lock.platforms[platform]["kotlin"] for platform in PLATFORMS]
+        locks = [tested.lock.sets[TASK_SET][platform]["kotlin"] for platform in PLATFORMS]
         assert locks[0].maven == locks[1].maven and len(locks[0].maven) == len(RECORDED)
         assert locks[0].asked == {"packages": [JUNIT]}
         assert {jar.sha256 for jar in locks[0].maven} <= tested.files.keys()
-        assert locks[0].fingerprint != bare.lock.platforms[PLATFORMS[0]]["kotlin"].fingerprint
+        assert locks[0].fingerprint != bare.lock.sets[TASK_SET][PLATFORMS[0]]["kotlin"].fingerprint
     renamed = [jar.model_copy(update={"file_name": f"x-{jar.file_name}"}) for jar in locks[0].maven]
     conda = locks[0].conda
     assert pieces_fingerprint(conda, maven=renamed) != pieces_fingerprint(

@@ -27,8 +27,8 @@ from forge.domain.blocks.check import (
     Found,
     check_names,
     check_values,
-    text_values_of,
     tree_size,
+    values_given,
 )
 from forge.domain.blocks.evaluate import (
     MOST_BITS,
@@ -57,7 +57,6 @@ CHECKED_COLUMNS: dict[str, str | None] = {
     "score": None,
     "time_ms": None,
     "loss": None,
-    "passed": None,
 }
 
 
@@ -84,13 +83,11 @@ def fact(name: str) -> dict[str, str]:
     return {"fact": name}
 
 
-def run(
-    id: str, verdict: str = "accepted", seed: int | None = None, **reports: object
-) -> RunResult:
+def run(id: str, state: str | None = None, seed: int | None = None, **reports: object) -> RunResult:
     key: dict[str, object] = {"input": f"tests/{id.removeprefix('r')}.in"}
     if seed is not None:
         key["seed"] = seed
-    return RunResult(id, verdict, key, reports)
+    return RunResult(id, state, key, reports)
 
 
 def worked(
@@ -237,40 +234,40 @@ FIRST_FAILED = {
                 {
                     "block": "first",
                     "from": {"runs": "all"},
-                    "where": {"block": "eq", "of": [{"run": ["all", "passed"]}, 0]},
+                    "where": {"block": "lt", "of": [{"run": ["all", "score"]}, 1]},
                 },
-                "verdict",
+                "input",
             ]
         },
         {"text": "none"},
     ],
 }
-"""islands' first failed run: its verdict, or "none" when every run passed."""
+"""The first run that scored under 1: its input, or "none" when none did."""
 
 
 def _text_columns() -> dict[str, str | None]:
-    return {**CHECKED_COLUMNS, "verdict": "verdict is text, and this reads a number."}
+    return {**CHECKED_COLUMNS, "input": "input is text, and this reads a number."}
 
 
-def test_first_failed_is_the_first_failed_runs_verdict_or_none() -> None:
+def test_first_failed_is_the_first_failed_runs_input_or_none() -> None:
     found = check_values(
         {"first_failed": FIRST_FAILED},
         groups=[],
         columns=_text_columns(),
         keys={},
-        texts={"verdict"},
+        texts={"input"},
     )
     assert not found.problems, found.problems
     assert found.kinds["first_failed"] is Kind.TEXT
 
     failed = worked(
         {"first_failed": FIRST_FAILED},
-        [run("r1"), run("r2", "wrong_answer"), run("r3", "time_limit")],
+        [run("r1", score=1), run("r2", score=0), run("r3")],
     )
-    assert failed["first_failed"].text == "wrong_answer"
+    assert failed["first_failed"].text == "tests/2.in"
     assert failed["first_failed"].missing is False
 
-    none = worked({"first_failed": FIRST_FAILED}, [run("r1"), run("r2")])
+    none = worked({"first_failed": FIRST_FAILED}, [run("r1", score=1), run("r2", score=1)])
     assert none["first_failed"].text == "none"
 
 
@@ -283,7 +280,7 @@ def test_adding_to_a_text_value_is_refused_at_its_path() -> None:
         groups=[],
         columns=_text_columns(),
         keys={},
-        texts={"verdict"},
+        texts={"input"},
     )
     refused = [problem for problem in found.problems if problem[0] == ("values", "total", "of", 0)]
     assert refused
@@ -292,31 +289,157 @@ def test_adding_to_a_text_value_is_refused_at_its_path() -> None:
 
 def test_a_check_may_expect_the_text_a_value_gives() -> None:
     values = {"first_failed": FIRST_FAILED}
-    kinds = check_values(
-        values, groups=[], columns=_text_columns(), keys={}, texts={"verdict"}
-    ).kinds
+    kinds = check_values(values, groups=[], columns=_text_columns(), keys={}, texts={"input"}).kinds
     problems, checks = check_checks(
-        [Check.model_validate({"submit": {}, "expect": {"first_failed": "wrong_answer"}})],
+        [Check.model_validate({"submit": {}, "expect": {"first_failed": "b.in"}})],
         {},
         [],
         values,
         kinds,
     )
     assert not problems
-    assert checks[0].values["first_failed"] == "wrong_answer"
+    assert checks[0].values["first_failed"] == "b.in"
 
     scoring = Scoring(values=values)
-    runs = (Run("r1", {}, True), Run("r2", {}, True))
+    runs = (Run("r1", {"input": "a.in"}, True), Run("r2", {"input": "b.in"}, True))
     result = {
         "runs": [
-            {"id": "r1", "verdict": "accepted", "reports": {}},
-            {"id": "r2", "verdict": "wrong_answer", "reports": {}},
+            {"id": "r1", "reports": {"score": 1}},
+            {"id": "r2", "reports": {}},
         ],
         "once": {"reports": {}, "outcomes": {}},
     }
-    assert check_failing(scoring, runs, {}, [], result, {"first_failed": "wrong_answer"}) == []
-    missed = check_failing(scoring, runs, {}, [], result, {"first_failed": "accepted"})
-    assert missed and "wrong_answer" in missed[0]
+    assert check_failing(scoring, runs, COLUMNS, [], result, {"first_failed": "b.in"}) == []
+    missed = check_failing(scoring, runs, COLUMNS, [], result, {"first_failed": "none"})
+    assert missed and "b.in" in missed[0]
+
+
+def test_a_check_says_why_a_values_program_gave_no_number() -> None:
+    scoring = Scoring(values={"mean": program()})
+    runs = (Run("r1", {"input": "a.in"}, True),)
+    result = {
+        "runs": [{"id": "r1", "reports": {"score": 1}}],
+        "once": {"reports": {}, "outcomes": {}},
+        "missing": {"mean": "The program of mean wrote no score."},
+    }
+
+    assert check_failing(scoring, runs, COLUMNS, [], result, {"mean": 1}) == [
+        "mean has no number, where 1 is expected. The program of mean wrote no score."
+    ]
+
+
+def test_a_formula_reads_an_outcome_column_as_its_word() -> None:
+    words = {"verdict": ("accepted", "wrong_answer")}
+    columns = {
+        **CHECKED_COLUMNS,
+        "verdict": "verdict is an outcome, a word, and this reads a number.",
+    }
+    values = {
+        "accepted": {
+            "block": "sum",
+            "over": {"runs": "all"},
+            "of": {"block": "eq", "of": [{"run": ["all", "verdict"]}, {"text": "accepted"}]},
+        },
+        "first": {"run": [{"block": "first", "from": {"runs": "all"}}, "verdict"]},
+    }
+
+    found = check_values(
+        values, groups=[], columns=columns, keys={}, texts={"verdict"}, words=words
+    )
+    assert not found.problems, found.problems
+    assert found.kinds["first"] is Kind.TEXT
+    assert dict(found.words) == {"first": ("accepted", "wrong_answer")}
+    summed = check_values(
+        {"v": fold("sum", "all", "verdict")},
+        groups=[],
+        columns=columns,
+        keys={},
+        texts={"verdict"},
+        words=words,
+    )
+    assert [message for _, message in summed.problems] == [
+        "verdict is an outcome, a word, and this reads a number."
+    ]
+
+    runs = [
+        run("r1", verdict="accepted"),
+        run("r2", verdict="wrong_answer"),
+        run("r3", verdict="accepted"),
+    ]
+    outcome = Column(None, None, None, {"accepted": "green", "wrong_answer": "red"})
+    worked_out = evaluate(
+        values,
+        {"all": runs},
+        {"seconds_late": 0, "seconds": 0, "compiled": 1},
+        {**COLUMNS, "verdict": outcome},
+    )
+    assert worked_out["accepted"].number == 2
+    assert worked_out["first"].text == "accepted"
+
+    problems, checks = check_checks(
+        [Check.model_validate({"submit": {}, "expect": {"first": "maybe"}})],
+        {},
+        [],
+        values,
+        found.kinds,
+        found.words,
+    )
+    assert problems == [
+        {
+            "path": ("checks", 0, "expect", "first"),
+            "message": "first is an outcome, so expect one of its words: accepted, wrong_answer.",
+        }
+    ]
+    problems, checks = check_checks(
+        [Check.model_validate({"submit": {}, "expect": {"first": "accepted"}})],
+        {},
+        [],
+        values,
+        found.kinds,
+        found.words,
+    )
+    assert not problems and checks[0].values["first"] == "accepted"
+
+
+def test_a_word_an_outcome_never_gives_and_a_number_for_a_missing_one_are_refused() -> None:
+    words = {"verdict": ("accepted", "wrong_answer")}
+    columns = {
+        **CHECKED_COLUMNS,
+        "verdict": "verdict is an outcome, a word, and this reads a number.",
+    }
+    accepted = {"block": "eq", "of": [{"run": ["all", "verdict"]}, {"text": "acepted"}]}
+    first = {"run": [{"block": "first", "from": {"runs": "all"}}, "verdict"]}
+    values = {
+        "accepted": {"block": "count", "over": {"runs": "all"}, "where": accepted, "missing": 0},
+        "first": first,
+        "first_ok": {"block": "ne", "of": [{"text": "fine"}, {"value": "first"}]},
+        "skipped": {
+            "block": "count",
+            "over": {"runs": "all"},
+            "where": {**accepted, "of": [{"run": ["all", "verdict"]}, {"text": "accepted"}]},
+            "missing": "skip",
+        },
+    }
+
+    found = check_values(
+        values, groups=[], columns=columns, keys={}, texts={"verdict"}, words=words
+    )
+
+    assert found.problems == [
+        (
+            ("values", "accepted", "where", "of", 1),
+            "verdict is never acepted: its words are accepted, wrong_answer.",
+        ),
+        (
+            ("values", "accepted", "missing"),
+            "verdict is an outcome, a word, so a missing one cannot count as a number. "
+            "Give skip to leave the run out, or leave missing out.",
+        ),
+        (
+            ("values", "first_ok", "of", 0),
+            "verdict is never fine: its words are accepted, wrong_answer.",
+        ),
+    ]
 
 
 def test_thirds_add_up_to_one_and_1200_over_1500_is_four_fifths() -> None:
@@ -399,12 +522,13 @@ def test_and_and_or_read_every_input_so_missing_spreads_through_them() -> None:
 
 GRADED = [
     run("r1", score=1, time_ms=10, seed=1),
-    run("r2", "wrong_answer", score=1, time_ms=20, seed=2),
+    run("r2", seed=2),
     run("r3", score=Decimal("0.5"), time_ms=40, seed=3),
 ]
+"""Three runs, the second one that gave no reports, as when it did not finish."""
 
 
-def test_a_wrong_answers_score_counts_as_its_worst_bound() -> None:
+def test_a_missing_score_counts_as_its_worst_bound() -> None:
     values = {"v": fold("min", "all", "score"), "sum": fold("sum", "all", "score")}
 
     outcomes = worked(values, runs=GRADED)
@@ -413,7 +537,7 @@ def test_a_wrong_answers_score_counts_as_its_worst_bound() -> None:
     assert outcomes["sum"].number == Fraction(3, 2)
 
 
-def test_a_wrong_answers_time_makes_the_fold_missing_with_no_bound_on_its_worse_side() -> None:
+def test_a_missing_time_makes_the_fold_missing_with_no_bound_on_its_worse_side() -> None:
     assert number({"v": fold("max", "all", "time_ms")}, runs=GRADED) is None
     assert number({"v": fold("max", "all", "time_ms")}, runs=[GRADED[0], GRADED[2]]) == 40
 
@@ -436,7 +560,7 @@ def test_a_folds_missing_skips_the_run_or_counts_a_number() -> None:
 
 
 def test_where_keeps_the_runs_that_meet_it() -> None:
-    passing = many("eq", {"run": ["all", "passed"]}, 1)
+    passing = many("ne", {"run": ["all", "seed"]}, 2)
     fast = many("le", {"run": ["all", "time_ms"]}, 20)
 
     assert number({"v": fold("count", "all", where=passing)}, runs=GRADED) == 2
@@ -468,8 +592,7 @@ def test_a_weighted_mean_is_a_sum_over_a_count() -> None:
     assert number({"v": mean}, runs=GRADED) == Fraction(1, 2)
 
 
-def test_passed_and_a_keys_number_read_like_reports() -> None:
-    assert number({"v": fold("sum", "all", "passed")}, runs=GRADED) == 2
+def test_a_keys_number_reads_like_a_report() -> None:
     assert number({"v": fold("sum", "all", "seed")}, runs=GRADED) == 6
 
 
@@ -900,7 +1023,7 @@ def test_a_name_a_formula_would_not_read_as_a_name_is_refused() -> None:
     assert check_names(["index", "total_in", "n_ot"], ["main"]) == []
 
 
-def test_a_value_gives_text_from_a_text_a_text_column_or_another_value_not_an_output() -> None:
+def test_a_value_gives_text_from_a_text_a_text_or_outcome_column_or_another_value() -> None:
     document = {
         "runs": [{"name": "a", "seed": 1}],
         "scoring": {
@@ -910,13 +1033,6 @@ def test_a_value_gives_text_from_a_text_a_text_column_or_another_value_not_an_ou
                     "over": {"runs": "all"},
                     "of": {"run": ["all", "time_ms"]},
                 },
-                "first_failed": {
-                    "block": "otherwise",
-                    "of": [
-                        {"run": [{"block": "first", "from": {"runs": "all"}}, "verdict"]},
-                        {"text": "none"},
-                    ],
-                },
                 "medal": {
                     "block": "if",
                     "test": {"value": "total"},
@@ -925,19 +1041,21 @@ def test_a_value_gives_text_from_a_text_a_text_column_or_another_value_not_an_ou
                 },
                 "badge": {"value": "medal"},
                 "first_name": {"run": [{"block": "first", "from": {"runs": "all"}}, "name"]},
+                "first_verdict": {"run": [{"block": "first", "from": {"runs": "all"}}, "verdict"]},
+                "again": {"value": "first_verdict"},
             }
         },
     }
+    verdict = {"verdict": ("accepted", "wrong_answer")}
 
-    assert text_values_of(document, {"name": "text", "seed": "number"}) == (
-        "first_failed",
-        "medal",
-        "badge",
-        "first_name",
+    assert values_given(document, {"name": "text", "seed": "number"}, verdict) == (
+        ("medal", "badge", "first_name", "first_verdict", "again"),
+        {"first_verdict": ("accepted", "wrong_answer"), "again": ("accepted", "wrong_answer")},
     )
-    # A workflow output stays a number, so reading time_ms does not give text.
-    assert text_values_of(document, {}) == ("first_failed", "medal", "badge")
-    assert text_values_of({}, {}) == ()
+    # A workflow output stays a number unless it is an outcome, so reading
+    # time_ms does not give text.
+    assert values_given(document, {}, {}) == (("medal", "badge"), {})
+    assert values_given({}, {}, {}) == ((), {})
 
 
 def test_a_blocks_words_name_each_of_its_inputs_in_backticks() -> None:

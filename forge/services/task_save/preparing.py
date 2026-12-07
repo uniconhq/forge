@@ -11,7 +11,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from forge.db.tables import EnvironmentPreparation
-from forge.domain.environment import Environment, EnvironmentLock, PreparationStatus
+from forge.domain.environment import Asked, EnvironmentLock, PreparationStatus
 from forge.domain.errors import NotFound, PortError, Rejected, TooLarge
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId, VersionId
@@ -91,7 +91,7 @@ async def start(
     organiser: Organiser,
     task: TaskId,
     version: VersionId,
-    asked: Environment,
+    asked: Asked,
     publish: Callable[[Context, EnvironmentLock, VersionId], Awaitable[Published]],
     *,
     previous: EnvironmentLock | None = None,

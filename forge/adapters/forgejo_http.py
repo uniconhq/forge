@@ -6,7 +6,7 @@ hands it to both.
 
 from forge.adapters import http
 from forge.domain.errors import Forbidden
-from forge.domain.identity import AsOrgAccount, AsUser, Identity, Platform
+from forge.domain.identity import AsUser, Identity, Platform
 
 Http = http.Http[Identity]
 
@@ -21,6 +21,4 @@ class ForgejoAuth:
                 return f"token {self._admin_token}"
             case AsUser(credential=credential):
                 return f"Bearer {credential.access}"
-            case AsOrgAccount(forge_token=token):
-                return f"token {token}"
         raise Forbidden("unknown identity")

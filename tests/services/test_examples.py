@@ -51,7 +51,7 @@ from tests.services.test_pipelines import (
     _staff,
 )
 from tests.services.test_run_read import CODE, _report, _save
-from tests.services.test_run_task_saves import ISLANDS_DATA, TASKS
+from tests.services.test_run_task_saves import CARTPOLE_DATA, ISLANDS_DATA, TASKS
 from tests.test_leaderboards import GRADEBOOK, ICPC, OLYMPIAD
 
 CONTEST = Scope("acme", "spring")
@@ -65,13 +65,13 @@ inputs:
   answers: file
 steps:
   - id: score
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ workflow.scorer/ }}
+      program: ["${{ workflow.scorer/ }}"]
       language: python
       manifest: ${{ workflow.scorer/program.yaml }}
-      files: {predictions: "${{ inputs.predictions }}", answers: "${{ inputs.answers }}"}
-      time_limit: 60
+      data: {predictions: "${{ inputs.predictions }}", answers: "${{ inputs.answers }}"}
+      cpu_time_limit: 60
       memory_limit: 1024
 outputs:
   rmse: ${{ steps.score.rmse }}
@@ -83,7 +83,7 @@ KAGGLE_FILES = workflow_files(
     KAGGLE,
     **{
         "scorer/score.py": b"print(0.1)\n",
-        "scorer/program.yaml": b"reports:\n  rmse: {better: lower, at_least: 0}\n",
+        "scorer/program.yaml": b"values:\n  rmse: {better: lower, at_least: 0}\n",
     },
 )
 HOUSE_PRICES = """\
@@ -205,9 +205,7 @@ FINAL = _judged("Final", SCORED, "    always:\n      values: [score]\n", "submis
 SEARCH = _judged(
     "Search",
     "    score: {block: entered, at_least: 0, at_most: 1}\n",
-    "    always:\n"
-    "      values: [score]\n"
-    "      runs: [{of: all, fields: [verdict, passed, score]}]\n",
+    "    always:\n      values: [score]\n      runs: [{of: all, fields: [verdict, score]}]\n",
 )
 """A search assignment marked by hand: its score a mark from 0 to 1 staff
 enter, its tests shown with it."""
@@ -291,68 +289,50 @@ async def _submit(
 
 
 def _result(
-    runs: Mapping[str, tuple[str, Mapping[str, Any]]], outcomes: Mapping[str, str] | None = None
+    runs: Mapping[str, Mapping[str, Any]], steps: Mapping[str, str] | None = None
 ) -> dict[str, Any]:
-    """A result version 6 holding `runs`, each with its verdict and
-    reports, and the outcomes of the steps done once."""
+    """A result version 6 holding `runs`, each with its reports, and the
+    outcomes of the steps done once."""
     return {
         "schema_version": 6,
-        "once": {"texts": {}, "reports": {}, "outcomes": dict(outcomes or {})},
+        "once": {"texts": {}, "reports": {}, "outcomes": {}, "steps": dict(steps or {})},
         "runs": [
-            {
-                "id": run,
-                "key": {},
-                "texts": {},
-                "passed": int(verdict == "accepted"),
-                "reports": dict(reports),
-                "verdict": verdict,
-            }
-            for run, (verdict, reports) in runs.items()
+            {"id": run, "key": {}, "texts": {}, "outcomes": {}, "reports": dict(reports)}
+            for run, reports in runs.items()
         ],
         "error": None,
-        "staff": [],
         "run_log": None,
     }
 
 
-ONCE_ACCEPTED = {"solution": "accepted", "compare": "accepted"}
+ONCE_FINISHED = {"solution": "finished", "compare": "finished"}
 """What islands' steps give once when the entrant's code and the checker
 both compile."""
 
 
-def _tests(accepted: int, *, compiled: bool = True) -> dict[str, Any]:
+def _islands(scores: Mapping[str, int]) -> dict[str, Any]:
+    """A result of islands' runs, each with its score, and the once
+    outcomes of its steps."""
+    runs = {
+        run: {"score": score, "time_ms": 12, "memory_kb": 1500} for run, score in scores.items()
+    }
+    return _result(runs, ONCE_FINISHED)
+
+
+def _tests(right: int, *, compiled: bool = True) -> dict[str, Any]:
     """A result of the four tests of a task over the islands workflow: the
-    first `accepted` accepted, each scoring 1, the rest wrong answers; or,
-    not `compiled`, a compile error, every test's verdict."""
+    first `right` scoring 1, the rest 0; or, not `compiled`, a compile
+    error, no test getting a score."""
     if not compiled:
-        failed: tuple[str, Mapping[str, Any]] = ("compile_error", {})
-        return _result({f"r{n}": failed for n in range(1, 5)}, {"solution": "compile_error"})
-    runs = {
-        f"r{n}": ("accepted", {"score": 1, "time_ms": 12, "memory_kb": 1500})
-        if n <= accepted
-        else ("wrong_answer", {})
-        for n in range(1, 5)
-    }
-    return _result(runs, ONCE_ACCEPTED)
-
-
-def _islands(verdicts: Mapping[str, str]) -> dict[str, Any]:
-    """A result of islands' runs, each with its verdict, an accepted one
-    scoring 1, and the once outcomes of its steps."""
-    runs = {
-        run: ("accepted", {"score": 1, "time_ms": 12, "memory_kb": 1500})
-        if verdict == "accepted"
-        else (verdict, {})
-        for run, verdict in verdicts.items()
-    }
-    return _result(runs, ONCE_ACCEPTED)
+        return _result({f"r{n}": {} for n in range(1, 5)}, {"solution": "compile_error"})
+    return _islands({f"r{n}": int(n <= right) for n in range(1, 5)})
 
 
 def _kaggle(public: float | None, private: float | None) -> dict[str, Any]:
     """A result of both splits' runs, r1 the public and r2 the private:
-    each its RMSE, or, for a malformed file, a wrong answer with none."""
+    each its RMSE, or, for a malformed file, none."""
     found = {
-        run: ("accepted", {"rmse": rmse}) if rmse is not None else ("wrong_answer", {})
+        run: {"rmse": rmse} if rmse is not None else {}
         for run, rmse in (("r1", public), ("r2", private))
     }
     return _result(found)
@@ -360,7 +340,7 @@ def _kaggle(public: float | None, private: float | None) -> dict[str, Any]:
 
 def _cartpole(reward: int) -> dict[str, Any]:
     """A result of cartpole's six episodes, each with `reward`."""
-    return _result({f"r{n}": ("accepted", {"reward": reward}) for n in range(1, 7)})
+    return _result({f"r{n}": {"reward": reward} for n in range(1, 7)})
 
 
 def _numbers(row: LeaderboardViewRow) -> dict[str, Fraction | None]:
@@ -469,15 +449,13 @@ async def test_islands_with_its_checks_ranks_on_the_olympiad_leaderboard_by_the_
     ana = await _entrant(setup, acme, 20, "ana")
     ben = await _entrant(setup, acme, 21, "ben")
 
-    samples = {"r1": "accepted", "r2": "accepted"}
+    samples = {"r1": 1, "r2": 1}
     clock.set(at(11, 0))
-    one_wrong = _islands({**samples, "r3": "accepted", "r4": "wrong"})
+    one_wrong = _islands({**samples, "r3": 1, "r4": 0})
     await _submit(setup, acme, ana, islands, one_wrong)
     await _submit(setup, acme, ben, islands, one_wrong)
     clock.set(at(12, 0))
-    await _submit(
-        setup, acme, ana, islands, _islands({**samples, "r3": "accepted", "r4": "accepted"})
-    )
+    await _submit(setup, acme, ana, islands, _islands({**samples, "r3": 1, "r4": 1}))
     staff = await _staff(setup, acme)
 
     # Before the reveal the total, st1 and st2 are shown to no entrant, so
@@ -509,7 +487,7 @@ async def test_the_course_gradebook_reads_cartpole_and_the_search_mark_entered_f
     course = GRADEBOOK.replace("  - id: search\n", "  - {id: search, marks: 1}\n")
     await write_contest(acme.fake, BASE + course)
     search = await _task(setup, acme, "search", SEARCH)
-    cartpole = await _task(setup, acme, "cartpole", CARTPOLE_TEXT, {})
+    cartpole = await _task(setup, acme, "cartpole", CARTPOLE_TEXT, CARTPOLE_DATA)
     ana = await _entrant(setup, acme, 20, "ana")
     ben = await _entrant(setup, acme, 21, "ben")
 
@@ -632,8 +610,8 @@ async def test_a_course_keeps_the_best_two_homework_and_a_final_takes_one_submis
     ana = await _entrant(setup, acme, 20, "ana")
 
     clock.set(at(11, 0))
-    for task, accepted in zip(homework, (4, 1, 3), strict=True):
-        await _submit(setup, acme, ana, task, _tests(accepted))
+    for task, right in zip(homework, (4, 1, 3), strict=True):
+        await _submit(setup, acme, ana, task, _tests(right))
     [before] = (await _leaderboard(setup, ana, "grades")).rows
     await _submit(setup, acme, ana, final, _tests(2))
     with pytest.raises(SubmissionLimit):

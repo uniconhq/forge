@@ -261,6 +261,7 @@ def flatten(
     if problems:
         return problems
     flat = RunWorkflow.model_construct(
+        environment=outer.environment,
         inputs=outer.inputs,
         steps=tuple(steps),
         outputs=outputs,
@@ -425,7 +426,7 @@ def over_cap(count: int) -> Problem | None:
     return Problem(
         path=("steps",),
         message=(
-            f"Expanded, this workflow uses {count} different primitive and workflow "
-            f"versions, and at most {MAX_USES} are allowed. Use fewer."
+            f"Expanded, this workflow uses {count} different workflow versions and "
+            f"primitives, and at most {MAX_USES} are allowed. Use fewer."
         ),
     )

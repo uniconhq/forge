@@ -244,16 +244,17 @@ class Http[C]:
             except httpx.HTTPError as exc:
                 if attempt == self._retries or not _may_resend(method, exc):
                     raise Unavailable(f"no answer from {path}: {type(exc).__name__}") from exc
-                await self._pause(attempt)
+                await self.pause(attempt)
                 continue
             if response.status_code < SERVER_ERROR:
                 return response
             if attempt == self._retries or method in CREATES:
-                raise Unavailable(f"{path} answered {response.status_code}")
-            await self._pause(attempt)
+                raise Unavailable(f"{path} answered {response.status_code}: {message_of(response)}")
+            await self.pause(attempt)
         raise Unavailable(f"no answer from {path}")
 
-    async def _pause(self, attempt: int) -> None:
+    async def pause(self, attempt: int) -> None:
+        """The wait before try `attempt` + 2 of something, doubling each time."""
         log.debug("http.retry", attempt=attempt + 1)
         await asyncio.sleep(self._backoff * (2**attempt))
 

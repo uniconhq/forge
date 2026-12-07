@@ -1,17 +1,16 @@
 """Roles at Forgejo are teams: one per role per scope, named
-`<org>-admin`, `<org>.<contest>-manager` and so on, plus the org account's
-team `<org>-ci`. An org-level team covers every repository in the org;
-contest and task teams are attached to the repositories of their scope, and
-a contest's teams to its tasks' repositories too, which is how a role at a
-contest reaches its tasks at the forge.
+`<org>-admin`, `<org>.<contest>-manager` and so on. An org-level team
+covers every repository in the org; contest and task teams are attached to
+the repositories of their scope, and a contest's teams to its tasks'
+repositories too, which is how a role at a contest reaches its tasks at the
+forge.
 
 No organiser's team is a repository admin at the forge. A repository admin
 may edit and delete the repository's protected tags and branches (measured
 on Forgejo 15.0.8), which would let them make a publication or rewrite
 history, so the admin and manager roles are both `write` there and the
-platform holds the difference between them. Only the org account's team,
-whose account dispatches the gradings, is an admin. A team found with any
-other permission is put back.
+platform holds the difference between them. A team found with any other
+permission is put back.
 
 `write` is not what lets an organiser change a contest's or a task's files:
 the platform alone writes those (#443). A team's one permission covers
@@ -33,19 +32,13 @@ from forge.domain.errors import NotFound
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.roles import Role, Scope, ScopeKind
 
-CI_TEAM_SUFFIX = "ci"
 TEAM_PERMISSIONS = {Role.ADMIN: "write", Role.MANAGER: "write", Role.OBSERVER: "read"}
-CI_TEAM_PERMISSION = "admin"
 UNITS = ["repo.code", "repo.issues", "repo.releases"]
 SEARCH_LIMIT = 50
 
 
 def team_name(scope: Scope, role: Role) -> str:
     return f"{_segment(scope)}-{role.value}"
-
-
-def ci_team_name(org: str) -> str:
-    return f"{org}-{CI_TEAM_SUFFIX}"
 
 
 def scope_of_team(org: str, name: str) -> tuple[Scope, Role] | None:
@@ -67,17 +60,11 @@ class Teams:
         self._http = http
 
     async def ensure_role_teams(self, org: str) -> None:
-        """The three org-level role teams and the org account's team, each
-        made only if it is not there and given back its permission if that
-        has changed.
+        """The three org-level role teams, each made only if it is not there
+        and given back its permission if that has changed.
         """
         for role in Role:
             await self.ensure(Scope(org), role)
-        team = await self.find(org, ci_team_name(org))
-        if team is None:
-            await self._create(org, ci_team_name(org), CI_TEAM_PERMISSION, all_repos=True)
-        elif team.get("permission") != CI_TEAM_PERMISSION:
-            await self._set_permission(team, CI_TEAM_PERMISSION)
 
     async def ensure(self, scope: Scope, role: Role) -> dict[str, Any]:
         """The role's team at the scope, made if it is not there and given

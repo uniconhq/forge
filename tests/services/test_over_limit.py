@@ -47,9 +47,7 @@ GRADED: dict[str, Any] = {
             {
                 "id": SUM_RUN,
                 "key": {"input": "1.in", "answer": "1.ans"},
-                "verdict": "accepted",
-                "passed": 1,
-                "reports": {},
+                "reports": {"score": 1},
                 "texts": {},
             }
         ],

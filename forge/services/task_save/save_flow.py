@@ -10,7 +10,7 @@ from forge.domain.definitions import (
     TaskDefinition,
     request_shape_problems,
 )
-from forge.domain.environment import Environment, EnvironmentLock
+from forge.domain.environment import EnvironmentLock
 from forge.domain.errors import Conflict, Rejected
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import TaskId, VersionId
@@ -24,7 +24,7 @@ from forge.domain.run_plan import (
     scores_only,
     steps_run_again,
 )
-from forge.domain.run_plan.environment_plan import languages_of
+from forge.domain.run_plan.environment_plan import asked_of
 from forge.domain.run_task import self_reported_question
 from forge.domain.save_effect import ReadChanges
 from forge.domain.workflow_definition import typed_code
@@ -133,10 +133,12 @@ async def save(
         return _draft(organiser, task, version, checked.errors, ())
     assert checked.definition is not None and checked.facts is not None
     assert checked.run_plan is not None and checked.run_task is not None
-    environment = (checked.definition.environment or Environment()).covering(
-        languages_of(checked.run_plan, checked.run_task.entrant)
+    environment = asked_of(
+        checked.run_plan, checked.definition.environment, checked.run_task.entrant
     )
-    needs_preparation = bool(environment.requirements()) and checked.facts.lock is None
+    needs_preparation = (
+        any(each.requirements() for each in environment.values()) and checked.facts.lock is None
+    )
 
     # A publication still checked, or refused, is not the task's,
     # so a save says what it changes against the one entrants are graded on.

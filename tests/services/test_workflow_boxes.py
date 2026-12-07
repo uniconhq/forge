@@ -16,10 +16,10 @@ from forge.domain.workflow_boxes import placed
 from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
 from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.runtime.setup import Setup
-from forge.services import primitives, sessions, workflows
+from forge.services import sessions, workflows
 from forge.services.workflow_boxes import Expanded, expand
 from forge.services.workflows import Box, BoxInput, BoxOutput
-from forge.testing import PLACEHOLDER_DIGEST, workflow_files
+from forge.testing import workflow_files
 from tests.conftest import sibling
 from tests.services.conftest import Acme, signed_in
 
@@ -31,9 +31,9 @@ inputs:
   language: {type: enum, options: [c, cpp, java, python]}
 steps:
   - id: compile
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
 outputs:
   log: ${{ steps.compile.log }}
@@ -48,15 +48,17 @@ inputs:
   memory_limit: {type: number}
 steps:
   - id: solution
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
-      stdin: ${{ inputs.input }}
-      time_limit: ${{ inputs.time_limit }}
+      data:
+        input: ${{ inputs.input }}
+      cpu_time_limit: ${{ inputs.time_limit }}
       memory_limit: ${{ inputs.memory_limit }}
 outputs:
   output: ${{ steps.solution.output }}
+  ended: ${{ steps.solution.ended }}
   time_ms: ${{ steps.solution.time_ms }}
   memory_kb: ${{ steps.solution.memory_kb }}
   log: ${{ steps.solution.log }}
@@ -64,21 +66,22 @@ outputs:
 
 JUDGE = """\
 inputs:
-  output: {type: file}
+  output: {type: folder}
   answer: {type: file}
 steps:
   - id: compare
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ workflow.diff/ }}
+      program: ["${{ workflow.diff/ }}"]
       language: python
       manifest: ${{ workflow.diff/program.yaml }}
-      time_limit: 3
+      cpu_time_limit: 3
       memory_limit: 256
-      files:
+      data:
         output: ${{ inputs.output }}
         answer: ${{ inputs.answer }}
 outputs:
+  verdict: ${{ steps.compare.verdict }}
   score: ${{ steps.compare.score }}
 """
 
@@ -105,7 +108,9 @@ steps:
       output: ${{ steps.solve.output }}
       answer: ${{ inputs.answer }}
 outputs:
+  verdict: ${{ steps.judge.verdict }}
   score: ${{ steps.judge.score }}
+  ended: {from: "${{ steps.solve.ended }}", title: How it ended}
   time_ms: {from: "${{ steps.solve.time_ms }}", title: Run time, unit: ms}
   memory_kb: {from: "${{ steps.solve.memory_kb }}", title: Memory used, unit: KB}
   log: {from: "${{ steps.solve.log }}", title: Compile log}
@@ -113,7 +118,7 @@ outputs:
 
 WRAP = """\
 inputs:
-  output: {type: file}
+  output: {type: folder}
   answer: {type: file}
 steps:
   - id: wrap
@@ -127,7 +132,7 @@ outputs:
 
 SCORED = """\
 inputs:
-  output: {type: file}
+  output: {type: folder}
   answer: {type: file}
 steps:
   - id: box
@@ -146,9 +151,9 @@ inputs:
   note: {type: text, optional: true}
 steps:
   - id: whole
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
       entry: ${{ inputs.note }}
 """
@@ -160,9 +165,9 @@ inputs:
   note: {type: text}
 steps:
   - id: compile
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
       entry: ${{ inputs.note }}
 """
@@ -176,31 +181,32 @@ inputs:
   judge_time_limit: {type: number}
 steps:
   - id: game
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
       programs:
         entrant:
-          source: ${{ inputs.code }}
+          program: ["${{ inputs.code }}"]
           language: python
-          time_limit: ${{ inputs.time_limit }}
+          cpu_time_limit: ${{ inputs.time_limit }}
           memory_limit: 256
         judge:
-          source: ${{ inputs.judge }}
+          program: ["${{ inputs.judge }}"]
           language: python
           manifest: ${{ inputs.manifest }}
-          time_limit: ${{ inputs.judge_time_limit }}
+          cpu_time_limit: ${{ inputs.judge_time_limit }}
           memory_limit: 256
       links: [entrant -> judge, judge -> entrant]
 """
 
-NOOP = (
-    f"image: ghcr.io/uniconhq/primitive-noop@{PLACEHOLDER_DIGEST}\n"
-    "command: [run]\n"
-    "schema_version: 6\n"
-    "limits: {time_ms: 1, cpu_ms: 1, memory_mb: 1, pids: 1, output_mb: 1, gpus: 0}\n"
-    "outputs:\n"
-    "  outcome: outcome\n"
-).encode()
+LEAF = """\
+steps:
+  - id: run
+    use: unicon/exec
+    with:
+      program: ["${{ workflow.leaf/ }}"]
+      language: python
+"""
+LEAF_FILES = {"leaf/main.py": b"print(1)\n"}
 
 
 def _held(folder: Path) -> dict[str, bytes]:
@@ -209,10 +215,6 @@ def _held(folder: Path) -> dict[str, bytes]:
         for path in folder.rglob("*")
         if path.is_file() and "__pycache__" not in path.parts
     }
-
-
-def _noop(acme: Acme, versions: int) -> None:
-    acme.fake.primitives.add("noop", {f"v{number}": NOOP for number in range(1, versions + 1)})
 
 
 async def _own(setup: Setup, acme: Acme) -> Session:
@@ -268,10 +270,10 @@ async def test_a_boxed_classic_matches_the_flat_one_but_for_paths_and_the_pin(
     assert [step.id for step in flat.workflow.steps] == ["solve/solution", "judge/compare"]
     assert flat.pins == ("bob/solve@v1", "bob/judge@v1")
     compare = flat.workflow.steps[1].with_
-    assert compare["source"] == "${{ workflow@2.diff/ }}"
+    assert compare["program"] == ["${{ workflow@2.diff/ }}"]
     assert compare["manifest"] == "${{ workflow@2.diff/program.yaml }}"
-    assert compare["files"]["output"] == "${{ steps.solve/solution.output }}"
-    assert flat.workflow.steps[0].with_["source"] == "${{ inputs.code }}"
+    assert compare["data"]["output"] == "${{ steps.solve/solution.output }}"
+    assert flat.workflow.steps[0].with_["program"] == ["${{ inputs.code }}"]
     assert flat.workflow.outputs["score"] == "${{ steps.judge/compare.score }}"
 
     classic = _held(CLASSIC)
@@ -361,9 +363,8 @@ steps:
 async def test_a_loop_of_two_is_refused_at_the_outer_box_naming_the_path(
     setup: Setup, acme: Acme
 ) -> None:
-    _noop(acme, 1)
     bob = await _own(setup, acme)
-    await _version(setup, acme, bob, "a", "steps:\n  - id: run\n    use: unicon/noop@v1\n")
+    await _version(setup, acme, bob, "a", LEAF, LEAF_FILES)
     await _version(setup, acme, bob, "b", "steps:\n  - id: back\n    use: bob/a@v1\n", version="v2")
     closing = "steps:\n  - id: inner\n    use: bob/b@v2\n"
     repo = acme.fake.state.repos[("bob", "a.workflow")]
@@ -387,9 +388,8 @@ async def test_a_loop_of_two_is_refused_at_the_outer_box_naming_the_path(
 async def test_a_chain_of_calls_deeper_than_four_is_refused_at_the_step_that_goes_past(
     setup: Setup, acme: Acme
 ) -> None:
-    _noop(acme, 1)
     bob = await _own(setup, acme)
-    await _version(setup, acme, bob, "e", "steps:\n  - id: run\n    use: unicon/noop@v1\n")
+    await _version(setup, acme, bob, "e", LEAF, LEAF_FILES)
     for name, step, inner in [
         ("d", "fifth", "e"),
         ("c", "fourth", "d"),
@@ -400,9 +400,7 @@ async def test_a_chain_of_calls_deeper_than_four_is_refused_at_the_step_that_goe
     four_deep = "steps:\n  - id: first\n    use: bob/b@v1\n"
     assert await workflows.check(setup, bob, _request(four_deep)) == ()
 
-    five_deep = (
-        "steps:\n  - id: before\n    use: unicon/noop@v1\n  - id: first\n    use: bob/a@v1\n"
-    )
+    five_deep = "steps:\n  - id: before\n    use: bob/e@v1\n  - id: first\n    use: bob/a@v1\n"
     with pytest.raises(InvalidDefinition) as refused:
         await _version(setup, acme, bob, "top", five_deep)
 
@@ -421,10 +419,9 @@ async def test_a_chain_of_calls_deeper_than_four_is_refused_at_the_step_that_goe
 async def test_a_workflow_holding_itself_is_refused_when_the_check_names_it(
     setup: Setup, acme: Acme
 ) -> None:
-    _noop(acme, 1)
     bob = await _own(setup, acme)
     made = await workflows.create(setup, bob, "bob", "held")
-    await _version(setup, acme, bob, "held", "steps:\n  - id: run\n    use: unicon/noop@v1\n")
+    await _version(setup, acme, bob, "held", LEAF, LEAF_FILES)
     draft = "steps:\n  - id: again\n    use: bob/held@v1\n"
     assert await workflows.check(setup, bob, _request(draft)) == ()
 
@@ -444,7 +441,6 @@ async def test_a_workflow_holding_itself_is_refused_when_the_check_names_it(
 
 
 async def test_a_box_that_cannot_be_opened_is_refused(setup: Setup, acme: Acme) -> None:
-    _noop(acme, 1)
     bob = await _own(setup, acme)
     missing = "steps:\n  - id: box\n    use: bob/missing@v1\n"
     opened = await workflows.check(setup, bob, _request(missing))
@@ -456,21 +452,6 @@ async def test_a_box_that_cannot_be_opened_is_refused(setup: Setup, acme: Acme) 
                 "at that version."
             ),
         },
-    )
-
-
-async def test_a_primitive_reading_the_cache_that_runs_no_boxes_is_refused(
-    setup: Setup, acme: Acme
-) -> None:
-    acme.fake.primitives.add("noop", {"v1": NOOP + b"cache: true\n"})
-    bob = await _own(setup, acme)
-
-    found = await workflows.check(
-        setup, bob, _request("steps:\n  - id: a\n    use: unicon/noop@v1\n")
-    )
-
-    assert found == (
-        {"path": ("steps", 0, "use"), "message": primitives.CACHED.format(use="unicon/noop@v1")},
     )
 
 
@@ -567,13 +548,13 @@ async def test_a_written_workflow_pin_is_refused(setup: Setup, acme: Acme) -> No
     text = """\
 steps:
   - id: compile
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ workflow@1.src/ }}
+      program: ["${{ workflow@1.src/ }}"]
       language: python
 """
     found = await workflows.check(setup, bob, _request(text))
-    assert [path_text(problem["path"]) for problem in found] == ["steps[0].with.source"]
+    assert [path_text(problem["path"]) for problem in found] == ["steps[0].with.program[0]"]
     assert "workflow@1.src/" in found[0]["message"]
 
 
@@ -606,23 +587,22 @@ steps:
     assert game.id == "play/game"
     assert set(game.with_["programs"]) == {"entrant", "judge"}
     assert game.with_["links"] == ["entrant -> judge", "judge -> entrant"]
-    assert game.with_["programs"]["entrant"]["source"] == "${{ inputs.code }}"
+    assert game.with_["programs"]["entrant"]["program"] == ["${{ inputs.code }}"]
 
 
 async def test_the_cap_counts_every_use_of_the_expansion(setup: Setup, acme: Acme) -> None:
-    _noop(acme, 32)
     bob = await _own(setup, acme)
-    steps = "\n".join(
-        f"  - id: n{number}\n    use: unicon/noop@v{number}" for number in range(1, 32)
-    )
+    for number in range(1, 32):
+        await _version(setup, acme, bob, "leaf", LEAF, LEAF_FILES, f"v{number}")
+    steps = "\n".join(f"  - id: n{number}\n    use: bob/leaf@v{number}" for number in range(1, 31))
     await _version(setup, acme, bob, "wide", f"steps:\n{steps}\n")
-    outer = "steps:\n  - id: box\n    use: bob/wide@v1\n  - id: extra\n    use: unicon/noop@v32\n"
+    outer = "steps:\n  - id: box\n    use: bob/wide@v1\n  - id: extra\n    use: bob/leaf@v31\n"
     found = await workflows.check(setup, bob, _request(outer))
     assert found == (
         {
             "path": ("steps",),
             "message": (
-                "Expanded, this workflow uses 33 different primitive and workflow versions, "
+                "Expanded, this workflow uses 33 different workflow versions and primitives, "
                 "and at most 32 are allowed. Use fewer."
             ),
         },
@@ -639,16 +619,17 @@ inputs:
   note: {type: text, optional: true, title: Note}
 steps:
   - id: run
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
       entry: ${{ inputs.note }}
-      time_limit: 1
+      cpu_time_limit: 1
       memory_limit: 256
 outputs:
   log: ${{ steps.run.log }}
   time_ms: ${{ steps.run.time_ms }}
+  ended: ${{ steps.run.ended }}
 """
 
 
@@ -672,8 +653,25 @@ async def test_a_run_workflow_version_is_a_box_with_its_inputs_and_outputs(
             ),
         ),
         (
-            BoxOutput("log", "text", None, None, None, None, None, True),
-            BoxOutput("time_ms", "number", None, None, "lower", 0, None),
+            BoxOutput("log", "text", None, None, None, None, None, "text", True),
+            BoxOutput("time_ms", "number", None, None, "lower", 0, None, "number"),
+            BoxOutput(
+                "ended",
+                "outcome",
+                None,
+                None,
+                None,
+                None,
+                None,
+                "text",
+                outcomes={
+                    "finished": "green",
+                    "time_limit": "amber",
+                    "memory_limit": "amber",
+                    "output_limit": "amber",
+                    "crashed": "red",
+                },
+            ),
         ),
         "v2",
         "Compiles a solution and runs it once,\nunder a second.\n",
@@ -695,10 +693,12 @@ async def test_an_output_is_once_when_its_port_says_or_its_step_reads_no_repeate
     assert [(output.name, output.once) for output in alone.outputs] == [
         ("log", True),
         ("time_ms", True),
+        ("ended", True),
     ]
     assert [(output.name, output.once) for output in repeated.outputs] == [
         ("log", True),
         ("time_ms", False),
+        ("ended", False),
     ]
 
 

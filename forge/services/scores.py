@@ -232,11 +232,15 @@ def sample_scored(
 def _with_values(
     result: Mapping[str, Any] | None, score: Mapping[str, Any] | None
 ) -> Mapping[str, Any] | None:
-    """A grading's `result` read with its score row's numbers, none while
-    no score row ended."""
+    """A grading's `result` read with its score row's numbers and why a
+    value has none, none while no score row ended."""
     if result is None:
         return None
-    return {**result, "values": (score or {}).get("values") or {}}
+    return {
+        **result,
+        "values": (score or {}).get("values") or {},
+        "missing": (score or {}).get("missing") or {},
+    }
 
 
 def _only(result: Mapping[str, Any] | None, runs: Collection[str]) -> Mapping[str, Any] | None:

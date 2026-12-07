@@ -20,6 +20,7 @@ inputs:
   input:
     type: file
     title: Input
+    help: What the solution reads at /data/input.
   answer:
     type: file
     title: Answer
@@ -32,7 +33,10 @@ inputs:
     title: Memory limit
     unit: MB
 outputs:
+  verdict: {}
   score: {}
+  ended:
+    title: How it ended
   time_ms:
     title: Run time
     unit: ms

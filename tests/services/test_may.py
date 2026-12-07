@@ -51,7 +51,7 @@ from tests.services.conftest import (
     signed_in,
     write_contest,
 )
-from tests.services.test_regrades import ACCEPTED, FAILED, _rows, _stands, _submit
+from tests.services.test_regrades import FAILED, RIGHT, _rows, _stands, _submit
 
 PEOPLE = {
     "admin": Role.ADMIN,
@@ -371,7 +371,7 @@ async def test_a_gradings_and_a_regrades_flags_agree_with_retrying_and_dismissin
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock, who: str
 ) -> None:
     await _submit(setup, acme, entered, clock, 1)
-    await _stands(setup, 1, **ACCEPTED)
+    await _stands(setup, 1, **RIGHT)
     rejudged = await gradings.rejudge(setup, acme.ada, entered.task)
     assert rejudged.regrade is not None
     await _stands(setup, 1, **FAILED)

@@ -3,8 +3,8 @@ one as its page shows it, its definition at a version, its draft read and
 saved as its request, making a version, checking a definition on its
 own, copying one, a version's inputs and outputs for drawing
 it as a box, the types a wire into a port may carry, and the files a
-version was frozen with, listed and downloaded; the platform's primitives at
-each version for the palette; and the types they come back as.
+version was frozen with, listed and downloaded; exec, the one primitive,
+for the palette; and the types they come back as.
 """
 
 from forge.domain.port_values import accepted_types
@@ -19,7 +19,7 @@ from forge.domain.primitives import (
 )
 from forge.domain.workflows import Yanked
 from forge.domain.yaml_models import Problem
-from forge.services.primitives import PrimitiveVersion
+from forge.services.primitives import Primitive
 from forge.services.primitives import listing as primitives
 from forge.services.workflows import (
     Box,
@@ -66,8 +66,8 @@ __all__ = [
     "Limits",
     "NewWorkflow",
     "Port",
+    "Primitive",
     "PrimitiveDeclaration",
-    "PrimitiveVersion",
     "Problem",
     "SearchPage",
     "VersionDefinition",

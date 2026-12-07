@@ -4,8 +4,8 @@ shown at a moment that has come, and the shared inputs shown then, each
 file served through the download door by the run's group and place, to a
 visitor of a public contest as to an entrant, and anything not shown now
 not found as one not there; a folder serves only the files it holds;
-the owner of a submission fetches the input of the first run it did not
-pass; and the preview answers what an entrant would read at a moment of
+the owner of a submission fetches the input of a run it shows; and the
+preview answers what an entrant would read at a moment of
 a made-up graded submission under the draft, with nothing published,
 with the count of runs it hides, to an observer of the task alone.
 """
@@ -39,12 +39,12 @@ SHOWN = TASKS["islands"][0].replace(
 )
 """islands showing its time limit, and its samples' input and answer, as
 soon as a grading ends."""
-FIRST = TASKS["islands"][0].replace(
+ST2 = TASKS["islands"][0].replace(
     ISLANDS_ALWAYS,
-    "    always:\n      runs: [{of: first_not_passed, fields: [input, verdict]}]\n",
+    "    always:\n      runs: [{of: st2_tests, fields: [input, verdict]}]\n",
 )
-"""islands showing, of each submission, the input and verdict of the
-first run it did not pass, and nothing else as soon as a grading ends."""
+"""islands showing, of each submission, the input and verdict of the runs
+of st2_tests, and nothing else as soon as a grading ends."""
 
 
 async def test_the_task_page_lists_the_runs_and_settings_shown_now_and_serves_their_files(
@@ -134,37 +134,33 @@ async def test_a_shown_folder_serves_the_files_it_holds_and_no_other_path(
     assert one.door is not None and one.name == "1.in"
 
 
-async def test_the_owner_fetches_the_input_of_the_first_run_their_submission_did_not_pass(
+async def test_the_owner_fetches_the_input_of_a_run_their_submission_shows(
     setup: Setup, acme: Acme, spring: str, clock: FakeClock
 ) -> None:
     clock.set(BEFORE_CLOSE)
-    islands = await _checked(setup, acme, FIRST)
+    islands = await _checked(setup, acme, ST2)
     session = await _submit(setup, acme, islands)
     [early] = await _rows(setup, "grading")
-    await _step(setup, acme, early.id, "grading", "solution", _batch({R3: "wrong_answer"}))
+    await _step(setup, acme, early.id, "grading", "solution", _batch({R3: "time_limit"}))
     await _step(setup, acme, early.id, "grading", "compare", _batch(score=True))
     await _report(setup, early.id, "grading")
     await setup.settle()
 
     [mine] = await submissions.mine(setup, session, islands.task)
     assert mine.grading is not None
-    assert [(run["group"], run["place"], run["verdict"]) for run in mine.grading.runs] == [
-        ("first_not_passed", 1, "wrong_answer")
+    assert [(run["group"], run["place"], run["outcomes"]) for run in mine.grading.runs] == [
+        ("st2_tests", 1, []),
+        ("st2_tests", 2, [{"title": "verdict", "word": "accepted", "colour": "green"}]),
     ]
-    found = await submissions.shown_input(
-        setup, session, islands.task, 1, "first_not_passed", 1, "input"
-    )
+    found = await submissions.shown_input(setup, session, islands.task, 1, "st2_tests", 1, "input")
     assert found.door is not None
     for group, place, name in (
-        ("first_not_passed", 1, "answer"),
-        ("first_not_passed", 2, "input"),
+        ("st2_tests", 1, "answer"),
+        ("st2_tests", 3, "input"),
         ("all", 3, "input"),
     ):
         with pytest.raises(NotFound):
             await submissions.shown_input(setup, session, islands.task, 1, group, place, name)
-    # The task's page shows no run of first_not_passed: it is a
-    # submission's own.
-    assert (await contest_home.task(setup, session, islands.task)).runs == ()
 
 
 async def test_the_preview_answers_the_entrants_page_of_a_made_up_submission_at_a_moment(
@@ -195,8 +191,9 @@ async def test_the_preview_answers_the_entrants_page_of_a_made_up_submission_at_
         ("st2_tests", 2),
     ]
     assert released.hidden == len(released.sample) - 2
-    # The runs take turns to pass, the same in every answer.
-    assert [row["verdict"] for row in before.sample[:2]] == ["accepted", "wrong_answer"]
+    # Each outcome reads as its first word, the same in every answer.
+    accepted = {"word": "accepted", "colour": "green"}
+    assert [row["verdict"] for row in before.sample[:2]] == [accepted, accepted]
     assert before.sample == released.sample
 
 
@@ -258,10 +255,10 @@ runs:
   - {input: tests/2.in}
 scoring:
   values:
-    solved: {block: min, over: {runs: all}, of: {run: [all, passed]}}
+    slowest: {block: max, over: {runs: all}, of: {run: [all, time_ms]}}
   show:
     always:
-      values: [solved]
+      values: [slowest]
 """
 """A task over `unicon/interactive@v4`, whose `log` is its step's
 `entrant.log`, given once for the batch."""
@@ -284,7 +281,7 @@ async def test_the_preview_takes_an_output_given_once_under_its_ports_name(
             "task.yaml": GAME.encode(),
             "statement.md": b"Guess the number.\n",
             "judge/judge.py": b"print('judged')\n",
-            "judge/program.yaml": b"reports:\n  guesses: {better: lower, at_least: 0}\n",
+            "judge/program.yaml": b"values:\n  guesses: {better: lower, at_least: 0}\n",
             "tests/1.in": b"1\n",
             "tests/2.in": b"2\n",
         },

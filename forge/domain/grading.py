@@ -13,9 +13,8 @@ for each container and one for the run (`wall_of`), which a save refuses
 above `WALL_CEILING` (`forge.domain.run_plan`).
 
 A plan must also fit a machine: every step's memory and GPUs within what the
-machines a task may run on have, and no step reaching the network on a
-machine that gives none. Every task runs on the platform's machines
-(`run_machine`), no GPU and no network.
+machines a task may run on have. Every task runs on the platform's machines
+(`run_machine`), no GPU.
 
 A grading ends by the sweep (`forge.services.gradings.sweep`): once its
 run has ended and forge has read it, or as a system error when it was
@@ -92,28 +91,27 @@ class Slot:
 
 @dataclass(frozen=True, slots=True)
 class Machine:
-    """The most one step may ask of a machine: memory in megabytes, GPU
-    devices, and whether it may reach the network; and the sizes of the
-    slots a task's pipelines run in, smallest first.
+    """The most one step may ask of a machine: memory in megabytes and GPU
+    devices; and the sizes of the slots a task's pipelines run in, smallest
+    first.
     """
 
     memory_mb: int
     gpus: int
-    network: bool
     slots: tuple[Slot, ...] = ()
 
 
-PLATFORM_MACHINE = Machine(memory_mb=16384, gpus=0, network=False)
+PLATFORM_MACHINE = Machine(memory_mb=16384, gpus=0)
 """What a machine of the platform's pool gives one step where no slot sizes
-are known: 16 GB of memory, no GPU and no network."""
+are known: 16 GB of memory and no GPU."""
 
 
 def run_machine(slots: Collection[Slot]) -> Machine:
     """What a task's step may take on the platform's machines: the
-    biggest slot's memory, no GPU and no network, with every slot, smallest
+    biggest slot's memory and no GPU, with every slot, smallest
     first, for the planner to fit each pipeline in one."""
     ordered = tuple(sorted(slots, key=lambda slot: slot.memory_mb))
-    return Machine(memory_mb=ordered[-1].memory_mb, gpus=0, network=False, slots=ordered)
+    return Machine(memory_mb=ordered[-1].memory_mb, gpus=0, slots=ordered)
 
 
 @dataclass(frozen=True, slots=True)
@@ -173,16 +171,17 @@ class RunInput:
     minutes: Mapping[str, int]
     memory: Mapping[str, int]
 
-    def text(self, submission_repo: str, submission_commit: str) -> str:
-        """The `run` input, the submission's repo and commit empty for a
-        save. `ValueError` past `DISPATCH_INPUT_MAX`, or for a slot not
-        named as a slot is."""
+    def text(self, submission_repo: str, submission_commit: str, submission_token: str) -> str:
+        """The `run` input, the submission's repo, commit and the token
+        that reads it empty for a save or a score. `ValueError` past
+        `DISPATCH_INPUT_MAX`, or for a slot not named as a slot is."""
         if not SLOT_NAME.fullmatch(self.exec_slot):
             raise ValueError(f"{self.exec_slot!r} is not a slot's name")
         found = exact_json.dumps(
             {
                 "submission_repo": submission_repo,
                 "submission_commit": submission_commit,
+                "submission_token": submission_token,
                 "exec_slot": self.exec_slot,
                 "minutes": dict(self.minutes),
                 "memory": dict(self.memory),

@@ -1,9 +1,8 @@
 """The in-memory forge behaves as a real one does: a submission holds exactly
 its files, is numbered after the highest there is, carries its key and takes
-the next number when another took its own; a primitive's declaration is read
-as the organiser at its version; the upload door keeps only bytes that are
-what its address names and only from the credential it was opened with; and
-a run log's URL stops working when it expires.
+the next number when another took its own; the upload door keeps only bytes
+that are what its address names and only from the credential it was opened
+with; and a run log's URL stops working when it expires.
 """
 
 import hashlib
@@ -14,11 +13,10 @@ import pytest
 
 from forge.adapters.fakes import FakeForge
 from forge.domain.errors import Forbidden, NotFound, Rejected, Unavailable
-from forge.domain.identity import PLATFORM, AsUser
-from forge.domain.ids import OrgId, PrimitiveId, SubmissionId, TaskId, WorkspaceId
+from forge.domain.identity import AsUser
+from forge.domain.ids import OrgId, SubmissionId, TaskId, WorkspaceId
 from forge.domain.names import EntrantOwner
 from forge.port.uploads import SubmissionPlace, TaskPlace
-from forge.testing import PRIMITIVES, seed_primitives
 
 U8 = EntrantOwner(uuid.UUID(int=8)).segment
 """The workspace segments of the entrants these tests name by number."""
@@ -82,21 +80,6 @@ async def test_a_lost_answer_leaves_the_submission_named(fake: FakeForge) -> Non
 
     [made] = await fake.workspaces.list_submissions(workspace, task)
     assert made.key == "lost-key-1"
-
-
-async def test_a_declaration_is_read_as_the_organiser_at_its_version(fake: FakeForge) -> None:
-    await seed_primitives(fake)
-    fake.primitives.add("scorer", {"v1": b"one", "v2": b"two"})
-    ada = AsUser(7, fake.mint(7))
-
-    assert (
-        await fake.primitives.read_declaration(ada, PrimitiveId("exec"), "v4")
-        == (PRIMITIVES["unicon/exec@v4"])
-    )
-    assert await fake.primitives.read_declaration(ada, PrimitiveId("scorer"), "v1") == b"one"
-    assert fake.calls_to("read_declaration")[0].identity == ada
-    with pytest.raises(NotFound):
-        await fake.primitives.read_declaration(PLATFORM, PrimitiveId("exec"), "v9")
 
 
 async def test_the_door_takes_only_the_bytes_its_address_names(fake: FakeForge) -> None:

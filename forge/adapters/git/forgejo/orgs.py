@@ -1,16 +1,15 @@
 """The org area over Forgejo. An org is a `public` organization owned by the
 platform account, since a workflow's owner must be public for its calls to
-run, with the three role teams, the org account's team, the
-labels threads are marked with, and one org-level webhook signed with the
-org's own secret, each made by an operation of its own. Deleting the org
-takes all of them with it.
+run, with the three role teams, the labels threads are marked with, and one
+org-level webhook signed with the org's own secret, each made by an
+operation of its own. Deleting the org takes all of them with it.
 """
 
 from typing import Any
 
 from forge.adapters.forgejo_http import Http
 from forge.adapters.git.forgejo.labels import LABELS
-from forge.adapters.git.forgejo.teams import Teams, ci_team_name, scope_of_team, team_name
+from forge.adapters.git.forgejo.teams import Teams, scope_of_team, team_name
 from forge.adapters.git.forgejo.users import Users, user_from
 from forge.adapters.http import json_of, list_of, segment
 from forge.domain.errors import NotFound, Rejected
@@ -93,30 +92,6 @@ class ForgejoOrgs:
             },
         )
 
-    async def ensure_account_membership(self, name: OrgId, user_id: int) -> bool:
-        team = await self._teams.find(name, ci_team_name(name))
-        if team is None:
-            await self._teams.ensure_role_teams(name)
-            team = await self._teams.find(name, ci_team_name(name))
-        assert team is not None
-        members = await self._teams.members(int(team["id"]))
-        if any(int(member["id"]) == user_id for member in members):
-            return False
-        await self._teams.add_member(int(team["id"]), await self._users.username_of(user_id))
-        return True
-
-    async def remove_account_membership(self, name: OrgId, user_id: int) -> None:
-        """Forgejo refuses to delete a user who is in a team, so the account
-        leaves the org account's team first. The member is found by id in
-        the team's listing and removed by the login listed with it.
-        """
-        team = await self._teams.find(name, ci_team_name(name))
-        if team is None:
-            return
-        for member in await self._teams.members(int(team["id"])):
-            if int(member["id"]) == user_id:
-                await self._teams.remove_member(int(team["id"]), str(member["login"]))
-
     async def delete_org(self, name: OrgId) -> None:
         """Forgejo removes an org's teams with their members, its labels and
         its hooks along with it. It refuses an org that still owns a
@@ -187,7 +162,7 @@ class ForgejoOrgs:
 
 def _grants_from(teams: list[dict[str, Any]]) -> tuple[RoleGrant, ...]:
     """The roles a listing of teams stands for, leaving out every team that
-    is not a role, the org account's among them.
+    is not a role.
     """
     grants = []
     for team in teams:

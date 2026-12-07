@@ -1,7 +1,8 @@
 """A grading from its queued row to its result, over a real Postgres and the
 fake. The submit that makes a grading, one per submission, starts its run
-once it commits, once, as the org account, on a machine its size; a start
-that fails ends the grading in a system error saying why. A read only
+once it commits, once, as the platform, on a machine its size; a start
+that fails ends the grading in a system error saying why, and its token
+goes with the next sweep. A read only
 reads: the sweep alone asks the CI, once a task, and settles a grading that
 never started, whose run no machine took, or whose run ended without a
 report, while one still waiting in its queue is left alone, and so is
@@ -45,7 +46,7 @@ from forge.domain.grading import (
     Run,
     RunInput,
 )
-from forge.domain.identity import PLATFORM, AsOrgAccount, User
+from forge.domain.identity import PLATFORM, User
 from forge.domain.ids import RunId, TaskId
 from forge.domain.names import EntrantOwner
 from forge.domain.roles import Role, RoleGrant, Scope
@@ -78,14 +79,12 @@ RESULT = {
         {
             "id": SUM_RUN,
             "key": {"input": "1.in", "answer": "1.ans"},
-            "verdict": "accepted",
-            "passed": 1,
-            "reports": {},
+            "reports": {"score": 1},
             "texts": {},
         }
     ],
 }
-"""The result of sum's one run, accepted."""
+"""The result of sum's one run, right."""
 
 
 async def _submit(setup: Setup, acme: Acme, entered: Entered, key: str = KEY) -> Grading:
@@ -178,7 +177,7 @@ def _held(acme: Acme, scope: Scope, role: Role) -> Organiser:
     )
 
 
-async def test_a_submit_starts_one_run_as_the_org_account_on_a_machine_its_size(
+async def test_a_submit_starts_one_run_as_the_platform_on_a_machine_its_size(
     setup: Setup, acme: Acme, entered: Entered, clock: FakeClock
 ) -> None:
     row = await _submit(setup, acme, entered)
@@ -188,8 +187,7 @@ async def test_a_submit_starts_one_run_as_the_org_account_on_a_machine_its_size(
     assert after.run_id is not None and after.run_number is not None
     assert after.dispatched_at == clock.now()
     [started] = acme.fake.calls_to("start")
-    assert isinstance(started.identity, AsOrgAccount)
-    assert started.identity.org == "acme"
+    assert started.identity == PLATFORM
     [publication] = await acme.fake.workspaces.list_publications(entered.task)
     assert started.arguments == {
         "grading": row.id,
@@ -199,6 +197,9 @@ async def test_a_submit_starts_one_run_as_the_org_account_on_a_machine_its_size(
     }
     run = acme.fake.ci.runs[RunId(after.run_id)]
     assert run.dispatch.submission_version == row.submission_version
+    # Each exec step reserves what Python's compile box or its 256 MB run
+    # needs, with the program it copies in.
+    assert run.run.memory == {"solution": 512 + 32, "compare": 512 + 32}
 
 
 async def test_two_starts_at_once_leave_the_grading_on_one_run(
@@ -217,10 +218,10 @@ async def test_two_starts_at_once_leave_the_grading_on_one_run(
     starting, release = asyncio.Event(), asyncio.Event()
     start = acme.fake.grading.start
 
-    async def held_start(as_: AsOrgAccount, row: Dispatch, run: RunInput) -> Run:
+    async def held_start(row: Dispatch, run: RunInput) -> Run:
         starting.set()
         await release.wait()
-        return await start(as_, row, run)
+        return await start(row, run)
 
     monkeypatch.setattr(acme.fake.grading, "start", held_start)
     first = asyncio.create_task(unstarted(setup, row))
@@ -270,6 +271,19 @@ async def test_a_start_that_fails_is_a_system_error_saying_why_and_a_retry_start
     manager = await organiser(setup, acme.fake, 7, SUM, Role.MANAGER)
     retried = await gradings.retry(setup, manager, row.id)
     assert (await _row(setup, retried.id)).status == GradingStatus.DISPATCHED
+
+
+async def test_the_token_of_a_grading_whose_start_failed_goes_with_the_next_sweep(
+    setup: Setup, acme: Acme, entered: Entered
+) -> None:
+    acme.fake.ci.refuse_starts = 1
+    row = await _submit(setup, acme, entered)
+    assert row.status == GradingStatus.SYSTEM_ERROR
+    assert set(acme.fake.ci.tokens) == {row.id}
+
+    await gradings.sweep(setup)
+
+    assert acme.fake.ci.tokens == {}
 
 
 REASON = "The checker crashed on this one; it is not counted."
@@ -420,7 +434,9 @@ async def test_a_failed_regrade_leaves_the_submission_at_its_last_result(
     )
     assert (listed[1].latest, listed[1].last_good) == (False, None)
     assert told is not None and (told.attempt, told.status) == (1, SubmissionState.GRADED)
-    assert [(run["group"], run["verdict"]) for run in told.runs] == [("all", "accepted")]
+    assert [(run["group"], run["reports"]) for run in told.runs] == [
+        ("all", [{"title": "score", "unit": None, "number": 1}])
+    ]
     assert [(value.name, value.number) for value in told.run_values] == [("score", Fraction(1))]
     seen = await submissions.organised(
         setup, manager, entered.task, EntrantOwner(entered.entrant), 1

@@ -3,16 +3,20 @@
 started; a run ends at once when it reads done, a run that never began
 then never began, and one that began is read; a run quiet for
 `MACHINE_WAIT` ends too, never begun when no machine began it; a run the
-CI no longer has is gone; one whose org account is not ready, or whose run
-the CI refuses, is settled; while the CI does not answer, every row waits.
+CI no longer has is gone; one whose run the CI refuses is settled; while
+the CI does not answer, every row waits.
 A row the sweep settles is retried once by itself, though nobody reads
 it, two sweeps at once settle a row once, and a row whose sweep fails
 leaves the others settled. A grading whose run never started is retried
 by the sweep once `START_RETRY_WAIT` passed, and not once it ended more
-than `RETRY_CATCH_UP` ago.
+than `RETRY_CATCH_UP` ago. A grading's token is kept while it is queued,
+dispatched or running and dropped by the sweep once it has ended, also when
+it ended with no sweep to see it; a token of a grading forge has no row of
+goes too, and while the CI does not list them every token is kept.
 """
 
 import asyncio
+import logging
 import uuid
 from dataclasses import replace
 from datetime import timedelta
@@ -22,7 +26,7 @@ import pytest
 from sqlalchemy import select
 
 from forge.db.tables import Grading
-from forge.domain.errors import Forbidden, NotFound, PortError, Rejected
+from forge.domain.errors import Forbidden, PortError, Rejected
 from forge.domain.grading import (
     GONE,
     MACHINE_WAIT,
@@ -31,12 +35,10 @@ from forge.domain.grading import (
     START_WAIT,
     GradingStatus,
 )
-from forge.domain.identity import AsOrgAccount
 from forge.domain.ids import RunId, TaskId
 from forge.runtime.setup import Setup
-from forge.services import gradings, org_accounts
+from forge.services import gradings
 from forge.services.gradings import (
-    ACCOUNT_NOT_READY,
     REFUSED,
     RETRY_CATCH_UP,
     UNREAD_RUN,
@@ -233,21 +235,6 @@ async def test_a_run_the_ci_no_longer_has_is_gone(
     assert retry.automatic
 
 
-async def test_a_row_whose_org_account_is_not_ready_is_settled(
-    setup: Setup, acme: Acme, islands: Islands, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    row, _ = await _dispatched(setup, acme, islands)
-
-    async def missing(*_: Any) -> Any:
-        raise NotFound("no account")
-
-    monkeypatch.setattr(org_accounts, "identity", missing)
-    await sweep(setup)
-
-    found = await _row(setup, row)
-    assert (found.status, found.error) == (GradingStatus.SYSTEM_ERROR, ACCOUNT_NOT_READY)
-
-
 @pytest.mark.parametrize(
     ("refusal", "reason"), [(Forbidden("no"), REFUSED), (Rejected("no"), UNREAD_RUN)]
 )
@@ -329,10 +316,10 @@ async def test_a_row_whose_sweep_fails_leaves_the_others_settled(
         ctx.db.add(other)
     asked = acme.fake.ci.grading.run_state
 
-    async def broken(as_: AsOrgAccount, task: TaskId, *rest: Any) -> Any:
+    async def broken(task: TaskId, *rest: Any) -> Any:
         if task == islands.task:
             raise RuntimeError("broken")
-        return await asked(as_, task, *rest)
+        return await asked(task, *rest)
 
     monkeypatch.setattr(acme.fake.ci.grading, "run_state", broken)
     clock.advance(MACHINE_WAIT)
@@ -378,3 +365,57 @@ async def test_the_sweep_retries_only_a_failure_that_ended_within_the_catch_up(
     await _swept(setup)
 
     assert len(await _attempts(setup, row)) == attempts
+
+
+async def test_a_gradings_token_is_kept_while_it_runs_and_dropped_once_it_ends(
+    setup: Setup, acme: Acme, islands: Islands, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    row, run = await _dispatched(setup, acme, islands)
+    assert set(acme.fake.ci.tokens) == {row}
+    await _swept(setup)
+    acme.fake.ci.begin(run)
+    await _swept(setup)
+    assert set(acme.fake.ci.tokens) == {row}
+
+    acme.fake.ci.end(run, "failure")
+    await _swept(setup)
+
+    first, retry = await _attempts(setup, row)
+    assert first.status == GradingStatus.SYSTEM_ERROR
+    assert set(acme.fake.ci.tokens) == {retry.id}
+    assert [each["grading"] for each in logged(caplog, "gradings.token_dropped")] == [str(row)]
+
+
+async def test_a_token_left_after_a_crash_is_dropped_by_the_next_sweep(
+    setup: Setup, acme: Acme, islands: Islands
+) -> None:
+    await _saved(setup, acme, islands)
+    ended = await _grading(setup, acme, islands)
+    async with setup.unit_of_work() as ctx:
+        found = await gradings.find(ctx, ended, lock=True)
+        assert found is not None
+        gradings.finish(ctx, found, GradingStatus.CANCELLED)
+    unknown = uuid.uuid4()
+    acme.fake.ci.tokens[unknown] = replace(acme.fake.ci.tokens[ended])
+    live = await _grading(setup, acme, islands)
+
+    await _swept(setup)
+
+    assert set(acme.fake.ci.tokens) == {live}
+
+
+async def test_while_the_ci_does_not_list_tokens_every_token_is_kept(
+    setup: Setup, acme: Acme, islands: Islands, caplog: pytest.LogCaptureFixture
+) -> None:
+    row, _ = await _dispatched(setup, acme, islands)
+    async with setup.unit_of_work() as ctx:
+        found = await gradings.find(ctx, row, lock=True)
+        assert found is not None
+        gradings.finish(ctx, found, GradingStatus.CANCELLED)
+    acme.fake.unavailable = True
+
+    await sweep(setup)
+
+    assert set(acme.fake.ci.tokens) == {row}
+    assert logged(caplog, "gradings.tokens_unread")

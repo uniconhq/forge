@@ -198,8 +198,7 @@ def _refuse_reserved(written: Mapping[str, Edit]) -> None:
     reserved = sorted(path for path in written if forge_writes(path))
     if reserved:
         raise ReservedPath(
-            f"Unicon writes {', '.join(reserved)} from the task's settings, not from the "
-            "files a save sends. Save the settings instead.",
+            f"Unicon writes {', '.join(reserved)} itself, not from the files a save sends.",
             paths=reserved,
         )
 

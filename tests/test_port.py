@@ -1,10 +1,11 @@
 """The port speaks the platform's words, every implementation satisfies every
 area, and every error code is unique; and the grading area behaves as the
 port says on every CI behind it: a run started once per grading, numbered
-among its task's runs and only by its org's account, with its `run` input
-within its cap; where a run is, its status, start and last change, read
-for its task, and a run it no longer has not found; and a run's artifacts
-listed, each zip read within its cap, an expired one gone.
+among its task's runs, with its `run` input within its cap and a token that
+reads its submission alone until it is dropped; where a run is, its
+status, start and last change, read for its task, and a run it no longer
+has not found; and a run's artifacts listed, each zip read within its cap,
+an expired one gone.
 """
 
 import inspect
@@ -34,7 +35,6 @@ from forge.domain.grading import (
     RunInput,
     RunState,
 )
-from forge.domain.identity import AsOrgAccount, OrgAccountRef
 from forge.domain.ids import OrgId, RunId, TaskId, VersionId
 from forge.domain.names import EntrantOwner
 from forge.port import Forge
@@ -54,7 +54,6 @@ AREAS = {
     "workspaces": port.WorkspacePort,
     "threads": port.ThreadPort,
     "workflows": port.WorkflowPort,
-    "primitives": port.PrimitivePort,
     "grading": port.GradingPort,
     "objects": port.ObjectStore,
     "uploads": port.UploadPort,
@@ -111,7 +110,6 @@ def _operations(protocol: type) -> list[str]:
 
 ISLANDS = TaskRef("acme", "spring", "islands")
 OTHER = TaskRef("acme", "spring", "other")
-ACME = AsOrgAccount("acme", forge_token="acme-token")
 RUN = RunInput(["r1"], "small", {"solution": 5}, {"solution": 256})
 ENTRANT = WorkspaceRef("acme", "spring", EntrantOwner(uuid.UUID(int=1)))
 
@@ -132,8 +130,7 @@ class Machines(Protocol):
     @property
     def runs(self) -> Mapping[RunId, Started]: ...
 
-    @property
-    def checkout_keys(self) -> Mapping[OrgId, str]: ...
+    def reads(self, token: str, repo: str) -> bool: ...
 
     def begin(self, run: RunId) -> None: ...
 
@@ -159,13 +156,15 @@ def ci(request: pytest.FixtureRequest, clock: FakeClock) -> Iterator[tuple[Ci, M
         yield forgejo, forgejo
 
 
-def _dispatch(task: TaskRef = ISLANDS, number: int = 1, *, save: bool = False) -> Dispatch:
+def _dispatch(
+    task: TaskRef = ISLANDS, number: int = 1, *, save: bool = False, submission: int = 1
+) -> Dispatch:
     return Dispatch(
         grading=uuid.uuid4(),
         org=OrgId(task.org),
         publication=publication_id(task, number),
         workflow=SAVE_FILE if save else GRADE_FILE,
-        submission=None if save else submission_id(ENTRANT, task.task, 1),
+        submission=None if save else submission_id(ENTRANT, task.task, submission),
         submission_version=None if save else VersionId("0" * 40),
     )
 
@@ -175,21 +174,12 @@ async def test_a_run_is_numbered_among_its_tasks_runs(
 ) -> None:
     forge, _ = ci
 
-    first = await forge.grading.start(ACME, _dispatch(), RUN)
-    other = await forge.grading.start(ACME, _dispatch(OTHER), RUN)
-    second = await forge.grading.start(ACME, _dispatch(save=True), RUN)
+    first = await forge.grading.start(_dispatch(), RUN)
+    other = await forge.grading.start(_dispatch(OTHER), RUN)
+    second = await forge.grading.start(_dispatch(save=True), RUN)
 
     assert (first.number, other.number, second.number) == (1, 1, 2)
     assert len({first.id, other.id, second.id}) == 3
-
-
-async def test_only_the_orgs_own_account_starts_its_run(ci: tuple[Ci, Machines]) -> None:
-    forge, _ = ci
-
-    with pytest.raises(NotFound):
-        await forge.grading.start(
-            AsOrgAccount("other", forge_token="other-token"), _dispatch(), RUN
-        )
 
 
 async def test_a_run_input_names_the_submission_and_a_slot_and_stays_within_its_cap(
@@ -197,10 +187,11 @@ async def test_a_run_input_names_the_submission_and_a_slot_and_stays_within_its_
 ) -> None:
     forge, machines = ci
 
-    run = await forge.grading.start(ACME, _dispatch(), RUN)
-    saved = await forge.grading.start(ACME, _dispatch(save=True), RUN)
+    run = await forge.grading.start(_dispatch(), RUN)
+    saved = await forge.grading.start(_dispatch(save=True), RUN)
 
     given = json.loads(machines.runs[run.id].text)
+    token = given.pop("submission_token")
     assert given == {
         "submission_repo": f"acme/{ENTRANT.submission_repo('islands')}",
         "submission_commit": "0" * 40,
@@ -209,23 +200,48 @@ async def test_a_run_input_names_the_submission_and_a_slot_and_stays_within_its_
         "memory": {"solution": 256},
         "runs": ["r1"],
     }
-    assert json.loads(machines.runs[saved.id].text)["submission_repo"] == ""
+    assert token
+    found = json.loads(machines.runs[saved.id].text)
+    assert (found["submission_repo"], found["submission_token"]) == ("", "")
     many = {f"step-{index}": 5 for index in range(DISPATCH_INPUT_MAX // 10)}
     with pytest.raises(Rejected):
-        await forge.grading.start(ACME, _dispatch(), replace(RUN, minutes=many))
+        await forge.grading.start(_dispatch(), replace(RUN, minutes=many))
     with pytest.raises(Rejected):
-        await forge.grading.start(ACME, _dispatch(), replace(RUN, exec_slot="small }}"))
+        await forge.grading.start(_dispatch(), replace(RUN, exec_slot="small }}"))
+
+
+async def test_a_gradings_token_reads_its_own_submission_and_no_other_until_dropped(
+    ci: tuple[Ci, Machines],
+) -> None:
+    forge, machines = ci
+    rows = [_dispatch(submission=1), _dispatch(submission=2), _dispatch(save=True)]
+    runs = [await forge.grading.start(row, RUN) for row in rows]
+    tokens = [json.loads(machines.runs[run.id].text)["submission_token"] for run in runs[:2]]
+    repo = f"acme/{ENTRANT.submission_repo('islands')}"
+
+    assert machines.reads(tokens[0], repo)
+    assert machines.reads(tokens[1], repo)
+    assert tokens[0] != tokens[1]
+    assert not machines.reads(tokens[0], f"acme/{ISLANDS.repo}")
+    assert sorted(await forge.grading.token_holders()) == sorted(row.grading for row in rows[:2])
+
+    await forge.grading.drop_token(rows[0].grading)
+    await forge.grading.drop_token(rows[0].grading)
+
+    assert not machines.reads(tokens[0], repo)
+    assert machines.reads(tokens[1], repo)
+    assert await forge.grading.token_holders() == [rows[1].grading]
 
 
 async def test_a_run_waits_begins_and_ends_each_a_change(
     ci: tuple[Ci, Machines], clock: FakeClock
 ) -> None:
     forge, machines = ci
-    run = await forge.grading.start(ACME, _dispatch(), RUN)
+    run = await forge.grading.start(_dispatch(), RUN)
     made = clock.now()
 
     async def state() -> RunState:
-        return await forge.grading.run_state(ACME, ISLANDS.id, run.id)
+        return await forge.grading.run_state(ISLANDS.id, run.id)
 
     assert await state() == RunState("waiting", None, made)
     clock.advance(timedelta(minutes=1))
@@ -249,40 +265,35 @@ def test_a_run_has_ended_once_done_or_quiet_for_the_machine_wait() -> None:
         assert RunState(done, now, now).ended(now)
 
 
-async def test_a_run_is_read_for_its_own_task_by_its_orgs_account_and_a_forgotten_one_is_not_found(
+async def test_a_run_is_read_for_its_own_task_and_a_forgotten_one_is_not_found(
     ci: tuple[Ci, Machines],
 ) -> None:
     forge, machines = ci
-    run = await forge.grading.start(ACME, _dispatch(), RUN)
+    run = await forge.grading.start(_dispatch(), RUN)
 
     with pytest.raises(NotFound):
-        await forge.grading.run_state(ACME, OTHER.id, run.id)
-    outsider = AsOrgAccount("other", forge_token="other-token")
-    with pytest.raises(NotFound):
-        await forge.grading.run_state(outsider, ISLANDS.id, run.id)
-    with pytest.raises(NotFound):
-        await forge.grading.artifacts(outsider, ISLANDS.id, run.id)
+        await forge.grading.run_state(OTHER.id, run.id)
     machines.forget(run.id)
     with pytest.raises(NotFound):
-        await forge.grading.run_state(ACME, ISLANDS.id, run.id)
+        await forge.grading.run_state(ISLANDS.id, run.id)
     with pytest.raises(NotFound):
-        await forge.grading.artifacts(ACME, ISLANDS.id, run.id)
+        await forge.grading.artifacts(ISLANDS.id, run.id)
 
 
 async def _zip_of(forge: Ci, task: TaskId, artifact: int) -> bytes:
-    return b"".join([chunk async for chunk in forge.grading.artifact_zip(ACME, task, artifact)])
+    return b"".join([chunk async for chunk in forge.grading.artifact_zip(task, artifact)])
 
 
 async def test_a_runs_artifacts_are_listed_and_read_in_chunks(
     ci: tuple[Ci, Machines],
 ) -> None:
     forge, machines = ci
-    run = await forge.grading.start(ACME, _dispatch(), RUN)
+    run = await forge.grading.start(_dispatch(), RUN)
     made = machines.upload(run.id, "out-solution", b"zipped")
     machines.upload(run.id, "out-compare", b"zipped too")
     machines.expire(run.id, "out-compare")
 
-    listed = await forge.grading.artifacts(ACME, ISLANDS.id, run.id)
+    listed = await forge.grading.artifacts(ISLANDS.id, run.id)
 
     assert [(each.name, each.size, each.expired) for each in listed] == [
         ("out-compare", 10, True),
@@ -297,22 +308,12 @@ async def test_a_runs_artifacts_are_listed_and_read_in_chunks(
 
 async def test_the_ci_down_answers_nothing(ci: tuple[Ci, Machines]) -> None:
     forge, _ = ci
-    run = await forge.grading.start(ACME, _dispatch(), RUN)
+    run = await forge.grading.start(_dispatch(), RUN)
     forge.unavailable = True
 
     with pytest.raises(Unavailable):
-        await forge.grading.run_state(ACME, ISLANDS.id, run.id)
+        await forge.grading.run_state(ISLANDS.id, run.id)
     with pytest.raises(Unavailable):
-        await forge.grading.start(ACME, _dispatch(), RUN)
-
-
-async def test_an_org_is_set_up_again_and_torn_down_once(ci: tuple[Ci, Machines]) -> None:
-    forge, machines = ci
-    account = OrgAccountRef("unicon-ci-acme", 3, "secret")
-
-    await forge.grading.set_up_org(OrgId("acme"), account)
-    await forge.grading.set_up_org(OrgId("acme"), account)
-    await forge.grading.tear_down_org(OrgId("acme"))
-    await forge.grading.tear_down_org(OrgId("acme"))
-
-    assert machines.checkout_keys == {}
+        await forge.grading.start(_dispatch(), RUN)
+    with pytest.raises(Unavailable):
+        await forge.grading.token_holders()

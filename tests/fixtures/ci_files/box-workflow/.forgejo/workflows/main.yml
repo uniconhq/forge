@@ -10,9 +10,6 @@
       run:
         type: string
         required: true
-      environment:
-        type: string
-        default: 'null'
       code:
         type: string
         default: 'null'
@@ -22,9 +19,6 @@
     outputs:
       words:
         value: '{"step": "${{ inputs.prefix }}count", "output": "output"}'
-    secrets:
-      checkout:
-        required: true
 jobs:
   box:
     name: acme/inner@v1
@@ -33,11 +27,9 @@ jobs:
       workflow_sha: bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
       prefix: ${{ inputs.prefix }}box.
       run: ${{ inputs.run }}
-      environment: ${{ inputs.environment }}
       source: ${{ inputs.code }}
       'n': '"3"'
       label: ${{ inputs.name }}
-    secrets: inherit
   count:
     name: ${{ inputs.prefix }}count
     needs:
@@ -49,68 +41,52 @@ jobs:
       - unicon-cache:/cache
     steps:
     - uses: actions/checkout@main
-      if: fromJSON(needs.box.outputs.result).task || fromJSON(inputs.environment).task
       with:
         path: step/in/task
-        token: ${{ secrets.checkout }}
         lfs: true
         persist-credentials: false
         sparse-checkout-cone-mode: false
-        sparse-checkout: "${{ join(fromJSON(needs.box.outputs.result).task, fromJSON('\"\\n\"')) }}\n${{ join(fromJSON(inputs.environment).task, fromJSON('\"\\n\"')) }}"
+        sparse-checkout: "${{ join(fromJSON(needs.box.outputs.result).task, fromJSON('\"\\n\"')) }}\n/lock.json"
     - uses: actions/checkout@main
-      if: fromJSON(needs.box.outputs.result).entrant || fromJSON(inputs.environment).entrant
+      if: fromJSON(needs.box.outputs.result).entrant
       with:
         repository: ${{ fromJSON(inputs.run).submission_repo }}
         ref: ${{ fromJSON(inputs.run).submission_commit }}
+        token: ${{ fromJSON(inputs.run).submission_token }}
         path: step/in/submission
-        token: ${{ secrets.checkout }}
         lfs: true
         persist-credentials: false
         sparse-checkout-cone-mode: false
-        sparse-checkout: "/submission.json\n${{ fromJSON(needs.box.outputs.result).entrant && format('/files/{0}/', fromJSON(needs.box.outputs.result).entrant) || '' }}\n${{ fromJSON(inputs.environment).entrant && format('/files/{0}/', fromJSON(inputs.environment).entrant) || '' }}"
+        sparse-checkout: "/submission.json\n${{ fromJSON(needs.box.outputs.result).entrant && format('/files/{0}/', fromJSON(needs.box.outputs.result).entrant) || '' }}"
     - uses: actions/checkout@main
       with:
         repository: acme/outer.workflow
         ref: ${{ inputs.workflow_sha }}
         path: step/in/workflow
-        token: ${{ secrets.checkout }}
-        lfs: true
+        lfs: false
         persist-credentials: false
         sparse-checkout-cone-mode: false
         sparse-checkout: /count/
+    - run: "cd step/in/workflow\ngit ls-files -z | while IFS= read -r -d '' file; do\n  if [ -f \"$file\" ] && git lfs pointer --check --file \"$file\"; then\n    git lfs smudge -- \"$file\" < \"$file\" > \"$file.lfs\" || exit 1\n    mv \"$file.lfs\" \"$file\"\n  fi\ndone"
     - uses: forgejo/download-artifact@main
       if: fromJSON(needs.box.outputs.result).step
       continue-on-error: true
       with:
         name: out-${{ fromJSON(needs.box.outputs.result).step }}
         path: step/in/art/out-${{ fromJSON(needs.box.outputs.result).step }}
-    - uses: forgejo/download-artifact@main
-      if: fromJSON(inputs.environment).step
-      continue-on-error: true
-      with:
-        name: out-${{ fromJSON(inputs.environment).step }}
-        path: step/in/art/out-${{ fromJSON(inputs.environment).step }}
-    - id: prep
-      run: unicon-step prepare
-      env:
-        RUN: ${{ inputs.run }}
-        MINUTES: ${{ fromJSON(inputs.run).minutes[format('{0}count', inputs.prefix)] }}
-        CHECKOUT_SECONDS: '240'
-        TYPES: '{"environment": "file", "source": "folder", "language": "enum", "entry": "text", "stdin": "file", "files": "named_files", "loads": "named_files", "manifest": "file", "self_reported": "boolean", "args": "text", "time_limit": "number", "memory_limit": "number", "programs": {"source": "folder", "language": "enum", "entry": "text", "files": "named_files", "args": "text", "time_limit": "number", "memory_limit": "number", "manifest": "file", "stops_others": "boolean"}, "links": "links"}'
-        PORT_source: '{"workflow": "/count/"}'
-        PORT_language: '"python"'
-        PORT_stdin: ${{ needs.box.outputs.result }}
-        PORT_environment: ${{ inputs.environment }}
-    - name: unicon/exec@v4
-      uses: docker://ghcr.io/uniconhq/exec@sha256:1111111111111111111111111111111111111111111111111111111111111111
-      if: steps.prep.outputs.skip != 'true'
+    - name: unicon/exec
+      run: /usr/local/bin/exec step
       continue-on-error: true
       env:
+        RUNS: ${{ toJSON(fromJSON(inputs.run).runs) }}
         UNICON_STEP_MEMORY_MB: ${{ fromJSON(inputs.run).memory[format('{0}count', inputs.prefix)] }}
-      with:
-        entrypoint: timeout
-        args: -s KILL ${{ steps.prep.outputs.limit }} unicon-exec run ${{ github.workspace }}/step
-    - run: unicon-step seal
+        TYPES: '{"environment": "file", "program": "folder", "language": "enum", "entry": "text", "data": "named_files", "manifest": "file", "cpu_time_limit": "number", "wall_time_limit": "number", "memory_limit": "number", "programs": {"environment": "file", "program": "folder", "language": "enum", "entry": "text", "data": "named_files", "manifest": "file", "cpu_time_limit": "number", "wall_time_limit": "number", "memory_limit": "number", "stops_others": "boolean"}, "links": "links"}'
+        PORT_program/0: '{"workflow": "/count/"}'
+        PORT_language: '"python"'
+        PORT_data/text: ${{ needs.box.outputs.result }}
+        PORT_memory_limit: '"256"'
+        PORT_environment: '{"task": "/lock.json", "set": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a"}'
+    - run: find step -path step/in -prune -o -type d -o -type f -links 1 -o -print -exec false {} +
     - uses: forgejo/upload-artifact@main
       with:
         name: out-${{ inputs.prefix }}count

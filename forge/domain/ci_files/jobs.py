@@ -1,18 +1,22 @@
 """The jobs every Forgejo file forge builds is made of (6.2). A step job
-fetches only what its step reads (Decision 22): the task's, the
-submission's and the workflow's files its ports name, by sparse checkouts,
-and each earlier step's output it reads, by name. Then `unicon-step
-prepare`, given each port's value in a `PORT_<port>` variable, the
-primitive as a `docker://` step under `timeout`, `unicon-step seal` and one
-upload. A nested workflow is a call by commit.
+runs in the one image the runner's label names, exec with what the job's
+own steps need. It fetches only what its step reads (Decision 22): the
+task's, the submission's and the workflow's files its ports name, by
+sparse checkouts, and each earlier step's output it reads, by name. The
+task and the workflows are checked out with the job's own token, a
+workflow's LFS files fetched after with none; the submission with the
+grading's token in `run`, which reads its repo alone. Then exec, given
+each port's value in a `PORT_<port>` variable and the grading's runs, a
+check that it left no link, and one upload. A nested workflow is a call by
+commit.
 
 A port's value is one JSON text: a value as text (`"2"`), or a pointer,
 such as `{"task": "/tests/1.in"}` or `{"step": "solution", "output":
 "output"}`. A value forge knows is written as it is; one that comes from an
 input or a nested workflow's output is a whole expression, and what the job
 fetches for it is worked out by Forgejo from what it turns out to be. Every
-value in a job is forge's: labels, step paths, repo names, shas, digests
-and checked names, never text a person typed outside a value's own field.
+value in a job is forge's: labels, step paths, repo names, shas and checked
+names, never text a person typed outside a value's own field.
 """
 
 import re
@@ -22,16 +26,13 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from forge.domain import exact_json
-from forge.domain.grading import CHECKOUT_ALLOWANCE, EXEC_LABEL
+from forge.domain.grading import EXEC_LABEL
 
 CHECKOUT = "actions/checkout@main"
 UPLOAD = "forgejo/upload-artifact@main"
 DOWNLOAD = "forgejo/download-artifact@main"
 BASE_LABEL = "unicon-base"
 CACHE_VOLUME = "unicon-cache:/cache"
-STEP_TOKEN = "${{ secrets.checkout }}"
-CHECKOUT_SECRET = "UNICON_CHECKOUT"
-ORG_TOKEN = f"${{{{ secrets.{CHECKOUT_SECRET} }}}}"
 RUN = "fromJSON(inputs.run)"
 PREFIX = "${{ inputs.prefix }}"
 OUTPUTS = "step/outputs.json\nstep/out\nstep/skipped"
@@ -40,6 +41,9 @@ PORT_ENV = "PORT_"
 """The start of each port's variable; `/` joins a port to a key inside it."""
 TYPES_ENV = "TYPES"
 """The variable holding each port's type, as the primitive declares it."""
+SEAL = "find step -path step/in -prune -o -type d -o -type f -links 1 -o -print -exec false {} +"
+"""Fails the job on a link, a FIFO or a hard link under `step/` but `step/in`,
+since the upload follows links."""
 VALUE_MAX = 127 * 1024
 """The most bytes of one value: Linux passes a job at most 128 KiB in one
 variable (`MAX_ARG_STRLEN`), its name included."""
@@ -49,6 +53,17 @@ FILES_TOO_LARGE = (
     "than one step can check out."
 )
 JOB_KEY = re.compile(r"[A-Za-z_][A-Za-z0-9_-]*")
+LFS_PULL = """\
+cd {path}
+git ls-files -z | while IFS= read -r -d '' file; do
+  if [ -f "$file" ] && git lfs pointer --check --file "$file"; then
+    git lfs smudge -- "$file" < "$file" > "$file.lfs" || exit 1
+    mv "$file.lfs" "$file"
+  fi
+done"""
+"""Each LFS file a sparse checkout put in `path`, fetched with no credential.
+Not `git lfs pull`: it lists the whole tree with sizes, which needs blobs
+the partial clone lacks and a credential to fetch them."""
 _EXPRESSION = re.compile(r"\$\{\{ (\S+) \}\}")
 _NEWLINE = "fromJSON('\"\\n\"')"
 
@@ -63,20 +78,22 @@ def expression(value: str) -> str | None:
 @dataclass(frozen=True, slots=True)
 class Repo:
     """A checkout into `step/in/<into>`: of `repository` at `ref`, the task
-    at the dispatched commit when both are none."""
+    at the dispatched commit when both are none, with `token`, the job's
+    own when none."""
 
     into: str
     repository: str | None = None
     ref: str | None = None
+    token: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
 class StepJob:
-    """A job that runs one step's primitive, `image` by its digest. In a
-    workflow's `main.yml`, `step` is the step's id, under the call's
-    prefix; in a task's own file (`own`), its whole path. `ports` is each
-    port's value by its variable's tail, `files` the inputs whose value
-    may name files, and `repos` the checkouts its literal `workflow`
+    """A job that runs one step's primitive, `use`, the name of the step
+    that runs it. In a workflow's `main.yml`, `step` is the step's id, under
+    the call's prefix; in a task's own file (`own`), its whole path. `ports`
+    is each port's value by its variable's tail, `files` the inputs whose
+    value may name files, and `repos` the checkouts its literal `workflow`
     pointers read, by pin."""
 
     step: str
@@ -85,12 +102,10 @@ class StepJob:
     boxed: bool
     cache: bool
     command: tuple[str, ...]
-    token: str
     types: Mapping[str, Any]
     ports: Mapping[str, str]
     files: frozenset[str] = frozenset()
     repos: Mapping[int, Repo] = field(default_factory=dict)
-    image: str = ""
     own: bool = False
 
 
@@ -151,26 +166,30 @@ def _fetches(job: StepJob) -> _Fetches:
     return found
 
 
-def _checkout(
-    into: Repo, token: str, lines: Sequence[str], when: str | None = None
-) -> dict[str, Any]:
+def _checkout(into: Repo, lines: Sequence[str], when: str | None = None) -> list[dict[str, Any]]:
+    """The checkout, and for another repo read with the job token, which
+    Forgejo refuses LFS files of any repo but its own, a pull of its LFS
+    files with no credential, as a public repo serves them to anyone."""
+    pull = into.repository is not None and into.token is None
     given: dict[str, Any] = {}
     if into.repository is not None:
         given["repository"] = into.repository
     if into.ref is not None:
         given["ref"] = into.ref
+    if into.token is not None:
+        given["token"] = into.token
     given |= {
         "path": f"step/in/{into.into}",
-        "token": token,
-        "lfs": True,
+        "lfs": not pull,
         "persist-credentials": False,
         "sparse-checkout-cone-mode": False,
         "sparse-checkout": "\n".join(dict.fromkeys(lines)),
     }
-    step: dict[str, Any] = {"uses": CHECKOUT}
-    if when is not None:
-        step["if"] = when
-    return {**step, "with": given}
+    when_given = {} if when is None else {"if": when}
+    steps = [{"uses": CHECKOUT, **when_given, "with": given}]
+    if pull:
+        steps.append({**when_given, "run": LFS_PULL.format(path=f"step/in/{into.into}")})
+    return steps
 
 
 def _either(conditions: Sequence[str]) -> str:
@@ -196,43 +215,35 @@ def step_job(job: StepJob) -> dict[str, Any]:
     # out empty is checked out only when something names a task file.
     if fetches.task:
         when = None if fetches.task_named else _either(fetches.task_when)
-        steps.append(_checkout(Repo("task"), job.token, fetches.task, when))
+        steps += _checkout(Repo("task"), fetches.task, when)
     if fetches.submission_when:
         submission = Repo(
-            "submission", f"${{{{ {RUN}.submission_repo }}}}", f"${{{{ {RUN}.submission_commit }}}}"
+            "submission",
+            f"${{{{ {RUN}.submission_repo }}}}",
+            f"${{{{ {RUN}.submission_commit }}}}",
+            f"${{{{ {RUN}.submission_token }}}}",
         )
-        steps.append(
-            _checkout(submission, job.token, fetches.submission, _either(fetches.submission_when))
-        )
+        steps += _checkout(submission, fetches.submission, _either(fetches.submission_when))
     for pin, lines in sorted(fetches.pins.items()):
-        steps.append(_checkout(job.repos[pin], job.token, lines))
+        steps += _checkout(job.repos[pin], lines)
     steps += fetches.downloads
-    command = " ".join(
-        (*([shlex.join(job.command)] if job.command else []), "${{ github.workspace }}/step")
-    )
     env = {
-        "RUN": "${{ inputs.run }}",
-        "MINUTES": minutes,
-        "CHECKOUT_SECONDS": str(int(CHECKOUT_ALLOWANCE.total_seconds())),
+        "RUNS": f"${{{{ toJSON({RUN}.runs) }}}}",
+        "UNICON_STEP_MEMORY_MB": f"${{{{ {RUN}.memory[{key}] }}}}",
         TYPES_ENV: exact_json.dumps(dict(job.types)),
         **{PORT_ENV + name: value for name, value in job.ports.items()},
     }
     primitive: dict[str, Any] = {"name": job.use} if job.use else {}
     found["steps"] = [
         *steps,
-        {"id": "prep", "run": "unicon-step prepare", "env": env},
+        # A primitive that fails is still sealed and uploaded.
         {
             **primitive,
-            "uses": f"docker://{job.image}",
-            "if": "steps.prep.outputs.skip != 'true'",
+            "run": shlex.join((*job.command, "step")),
             "continue-on-error": True,
-            "env": {"UNICON_STEP_MEMORY_MB": f"${{{{ {RUN}.memory[{key}] }}}}"},
-            "with": {
-                "entrypoint": "timeout",
-                "args": f"-s KILL ${{{{ steps.prep.outputs.limit }}}} {command}",
-            },
+            "env": env,
         },
-        {"run": "unicon-step seal"},
+        {"run": SEAL},
         {
             "uses": UPLOAD,
             "with": {"name": f"out-{path}", "path": OUTPUTS, "if-no-files-found": "ignore"},

@@ -19,7 +19,6 @@ CONTEST_OR_TASK_MAX = 24
 OTHER_MAX = 40
 
 ENTRANT_PREFIX = "entrant."
-SERVICE_ACCOUNT_PREFIX = "unicon-ci-"
 
 
 def validate_name(value: str, *, max_length: int = OTHER_MAX) -> str:
@@ -54,22 +53,6 @@ def is_username(value: str) -> bool:
     `USERNAME_MAX` characters.
     """
     return len(value) <= USERNAME_MAX and USERNAME.fullmatch(value) is not None
-
-
-def service_account_name(org: str) -> str:
-    """The username of the org's own service account at the forge, the one
-    that dispatches its tasks' gradings: `unicon-ci-<org>`.
-    """
-    return f"{SERVICE_ACCOUNT_PREFIX}{org}"
-
-
-def is_service_account(username: str) -> bool:
-    """Whether a username has the shape reserved for org service accounts, so
-    the operator's command refuses to make a person's account under it. It
-    decides no permission: anyone may sign up at the forge under such a name,
-    and the package knows a service account by its id in `org_accounts`.
-    """
-    return username.lower().startswith(SERVICE_ACCOUNT_PREFIX)
 
 
 @dataclass(frozen=True, slots=True)

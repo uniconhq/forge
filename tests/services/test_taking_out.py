@@ -66,9 +66,7 @@ PASSED: dict[str, Any] = {
         {
             "id": "r1",
             "key": {"input": "tests/1.in", "answer": "tests/1.ans"},
-            "verdict": "accepted",
-            "passed": 1,
-            "reports": {},
+            "reports": {"score": 1},
             "texts": {},
         }
     ],

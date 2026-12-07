@@ -1,6 +1,5 @@
-"""The passwords the package makes for the accounts it creates: a person's
-first password, handed to the operator once, and a service account's, held
-in memory for one sign-in and never written.
+"""The password the package makes for an account it creates: a person's
+first password, handed to the operator once.
 """
 
 import secrets

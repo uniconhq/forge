@@ -16,5 +16,3 @@ jobs:
       answer: '{"task": ["/1.ans"]}'
       time_limit: '"2"'
       memory_limit: '"256"'
-    secrets:
-      checkout: ${{ secrets.UNICON_CHECKOUT }}

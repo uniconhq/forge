@@ -19,7 +19,3 @@ SHOWN_WORDS = {
     AFTER_DEADLINE: "after the deadline",
     AFTER_RELEASE: "once results are released",
 }
-SECRETS_LATER = (
-    "Secrets come with org secrets, which Unicon does not hold yet, so a task cannot give "
-    "one. Give this input a value instead."
-)

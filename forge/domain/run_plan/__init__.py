@@ -14,6 +14,7 @@ from forge.domain.run_plan.changes import (
     scores_only,
     steps_run_again,
 )
+from forge.domain.run_plan.environment_plan import builds_packages
 from forge.domain.run_plan.models import (
     FileFact,
     FilesNamed,
@@ -32,28 +33,21 @@ from forge.domain.run_plan.plan import plan_runs
 from forge.domain.run_plan.plan_checks import files_named, order_problems, slot_of
 from forge.domain.run_plan.plan_helpers import once_steps
 from forge.domain.run_plan.records import (
-    BOXED,
     COMPILE_ERROR,
     EXEC_USE,
+    FINISHED,
     PIPELINES,
-    PRIMITIVE_ROOM_MB,
-    PROGRAM_USES,
-    RETIRED,
     RUN_ENTRY_KB,
     SCHEMA_VERSION,
     PipelineKind,
     StepClass,
-    retired,
 )
 
 __all__ = [
-    "BOXED",
     "COMPILE_ERROR",
     "EXEC_USE",
+    "FINISHED",
     "PIPELINES",
-    "PRIMITIVE_ROOM_MB",
-    "PROGRAM_USES",
-    "RETIRED",
     "RUN_ENTRY_KB",
     "SCHEMA_VERSION",
     "Compared",
@@ -72,13 +66,13 @@ __all__ = [
     "Snapshot",
     "StepClass",
     "ValueStep",
+    "builds_packages",
     "compared_of",
     "files_named",
     "once_steps",
     "order_problems",
     "pin_moved",
     "plan_runs",
-    "retired",
     "run_plan_changes",
     "scores_only",
     "slot_of",

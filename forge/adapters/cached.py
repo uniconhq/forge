@@ -7,7 +7,6 @@ page, which are cached either way.
 
 import time
 from collections import OrderedDict
-from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -115,11 +114,6 @@ class CachedIdentity:
             must_change_password=must_change_password,
         )
 
-    async def mint_token(
-        self, username: str, password: str, *, name: str, scopes: Sequence[str]
-    ) -> str:
-        return await self._inner.mint_token(username, password, name=name, scopes=scopes)
-
     async def deactivate_user(self, user_id: int) -> None:
         await self._inner.deactivate_user(user_id)
         self._cache.drop("find_user", (user_id,))
@@ -153,12 +147,6 @@ class CachedOrgs:
 
     async def create_event_push(self, name: OrgId, *, url: str, secret: str) -> None:
         await self._inner.create_event_push(name, url=url, secret=secret)
-
-    async def ensure_account_membership(self, name: OrgId, user_id: int) -> bool:
-        return await self._inner.ensure_account_membership(name, user_id)
-
-    async def remove_account_membership(self, name: OrgId, user_id: int) -> None:
-        await self._inner.remove_account_membership(name, user_id)
 
     async def delete_org(self, name: OrgId) -> None:
         """Every role read is dropped: the org's roles go with it, and the
@@ -227,7 +215,6 @@ class CachedForge:
         self.workspaces = inner.workspaces
         self.threads = inner.threads
         self.workflows = inner.workflows
-        self.primitives = inner.primitives
         self.grading = inner.grading
         self.objects = inner.objects
         self.packages = inner.packages

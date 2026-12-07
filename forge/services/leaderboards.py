@@ -448,7 +448,25 @@ async def _results(
             waits = {name for name, outcome in worked.outcomes.items() if outcome.waiting}
             if worked.grading.compiled is None:
                 waits.add("compiled")
-            results = Submitted(number, {**values, **worked.facts, **own}, frozenset(waits))
+            looks = {
+                name: run_showing.value_given(name, outcome.text, scored.held.value_colours)
+                for name, outcome in worked.outcomes.items()
+                if outcome.text is not None
+            }
+            texts = {
+                name: look["outcome"]["word"] if "outcome" in look else look["text"]
+                for name, look in looks.items()
+            }
+            colours = {
+                name: look["outcome"]["colour"] for name, look in looks.items() if "outcome" in look
+            }
+            results = Submitted(
+                number,
+                {**values, **worked.facts, **own},
+                frozenset(waits),
+                texts=texts,
+                colours=colours,
+            )
         else:
             shown = run_showing.shown(
                 scoring,
@@ -459,6 +477,7 @@ async def _results(
                 revealed=revealed,
                 released=released,
                 hidden=scored.hidden,
+                value_colours=scored.held.value_colours,
             )
             facts = {name: scored.whole.facts[name] for name in ("seconds", "seconds_late")}
             results = results_seen(

@@ -26,9 +26,9 @@ from sqlalchemy import func, select, update
 
 import forge
 from forge.db.tables import Grading
+from forge.domain.ci_files.main_file import LOCK_FILE
 from forge.domain.ci_files.task_file import (
     GRADE_PATH,
-    LOCK_FILE,
     SAVE_PATH,
     SCORE_PATH,
     read_task,
@@ -67,8 +67,6 @@ from forge.services.task_save import Draft, Published, RequestEdit
 from forge.services.task_save.records import Preparing
 from forge.testing import (
     CLASSIC,
-    PLACEHOLDER_DIGEST,
-    PRIMITIVES,
     FakeClock,
     head_request,
     prepared,
@@ -100,22 +98,6 @@ WORKFLOW = (Path(forge.__file__).parent / "testing_data" / "classic" / "request.
 ONE_RUN = b"- input: 1.in\n  answer: 1.ans\n"
 """The starter's one run, as its `tests` list it."""
 SECOND_RUN = ONE_RUN + b"- {input: tests/2.in, answer: tests/2.ans}\n"
-
-UNREADABLE_PRIMITIVE = b"""\
-name: unicon/compile
-version: v1
-batch: false
-limits: {time_ms: 60000, cpu_ms: 60000, memory_mb: 1024, pids: 128, output_mb: 64}
-limits_from: {}
-inputs:
-  source: {type: file}
-  language: {type: enum, values: [python, c, cpp, java]}
-outputs:
-  binary: {type: file, optional: true}
-  compile_log: {type: text}
-  outcome: {type: outcome}
-"""
-"""A primitive declaration forge cannot read."""
 
 
 async def _edits(acme: Acme, task: TaskId, contents: Mapping[str, bytes | None]) -> dict[str, Edit]:
@@ -208,7 +190,7 @@ async def test_the_starters_first_save_publishes_its_plan_with_the_lock_beside_g
     # The save's own change, then the one its packages were prepared for.
     assert [call.arguments["paths"] for call in saved] == [
         [GRADE_PATH, SAVE_PATH, "statement.md", TASK_FILE],
-        [GRADE_PATH, SAVE_PATH, LOCK_FILE],
+        [SAVE_PATH, LOCK_FILE],
     ]
     repo = acme.fake.state.repos[("acme", "spring.sum.task")]
     own, head = repo.history[-2:]
@@ -232,9 +214,6 @@ async def test_the_starters_first_save_publishes_its_plan_with_the_lock_beside_g
         run_id_of(canonical({"input": "1.in", "answer": "1.ans"}))
     ]
     assert sorted(plan.task_files) == ["1.ans", "1.in"]
-    reads = acme.fake.calls_to("read_declaration")
-    assert {call.arguments["primitive"] for call in reads} == {"exec"}
-    assert {call.identity for call in reads} == {acme.ada.identity, PLATFORM}
     (published,) = acme.fake.calls_to("publish")
     assert published.identity == PLATFORM
     (listed,) = await task_save.list_publications(setup, acme.ada, sum_task)
@@ -246,7 +225,7 @@ async def test_the_starters_first_save_publishes_its_plan_with_the_lock_beside_g
 MEAN = b"    mean: {block: exec, program: programs/mean/, language: python, over: {runs: all}}\n"
 MEAN_FILES = {
     "programs/mean/mean.py": b"print(0.75)\n",
-    "programs/mean/program.yaml": b"reports:\n  mean: {better: higher, at_least: 0, at_most: 1}\n",
+    "programs/mean/program.yaml": b"values:\n  mean: {better: higher, at_least: 0, at_most: 1}\n",
 }
 
 
@@ -503,7 +482,7 @@ async def test_a_managers_save_of_everything_else_publishes(
         sum_task,
         {
             "task.yaml": task_yaml.replace(b"time_limit: 2", b"time_limit: 3").replace(
-                b"- verdict\n        - passed\n", b"- verdict\n"
+                b"- verdict\n        - score\n", b"- verdict\n"
             ),
             "statement.md": statement,
             "tests/2.in": b"2 2\n",
@@ -712,38 +691,19 @@ async def test_a_workflow_that_does_not_check_as_a_version_is_refused_at_its_lin
     assert [(path_text(error["path"]), error["message"]) for error in draft.errors] == [
         (
             "workflow",
-            "The workflow unicon/broken@v1 has a problem (steps[1].with.files.output): The step "
+            "The workflow unicon/broken@v1 has a problem (steps[1].with.data.output): The step "
             "solution has no output called nothing. Choose another version of it, or ask its "
             "owner to fix it.",
         )
     ]
 
 
-@pytest.mark.parametrize(
-    ("use", "said"),
-    [
-        (
-            b"unicon/exec@v7",
-            "In the workflow unicon/custom@v1, the step solution cannot run: Unicon cannot open "
-            "unicon/exec@v7: there is no such primitive or workflow at that version.",
-        ),
-        (
-            b"unicon/compile@v3",
-            "In the workflow unicon/custom@v1, the step solution cannot run: unicon/compile and "
-            "unicon/exec@v1, unicon/exec@v2 and unicon/exec@v3 are retired; use unicon/exec@v4.",
-        ),
-        (
-            b"unicon/exec@v1",
-            "In the workflow unicon/custom@v1, the step solution cannot run: unicon/compile and "
-            "unicon/exec@v1, unicon/exec@v2 and unicon/exec@v3 are retired; use unicon/exec@v4.",
-        ),
-    ],
-    ids=["no-such-version", "retired-compile", "retired-exec-v1"],
-)
 async def test_a_step_whose_use_is_no_primitive_the_organiser_reads_is_an_error_naming_it(
-    setup: Setup, acme: Acme, sum_task: TaskId, use: bytes, said: str
+    setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
-    await _workflow(acme, "custom", WORKFLOW.replace(b"use: unicon/exec@v4", b"use: " + use, 1))
+    await _workflow(
+        acme, "custom", WORKFLOW.replace(b"use: unicon/exec", b"use: unicon/exec@v7", 1)
+    )
 
     draft = await _save(
         setup,
@@ -754,37 +714,19 @@ async def test_a_step_whose_use_is_no_primitive_the_organiser_reads_is_an_error_
 
     assert isinstance(draft, Draft)
     assert [(path_text(error["path"]), error["message"]) for error in draft.errors] == [
-        ("workflow", said)
+        (
+            "workflow",
+            "In the workflow unicon/custom@v1, the step solution cannot run: Unicon cannot open "
+            "unicon/exec@v7: there is no such primitive or workflow at that version.",
+        )
     ]
-    reads = acme.fake.calls_to("read_declaration")
+    reads = [
+        call
+        for call in acme.fake.calls_to("read_workflow_file")
+        if call.arguments["version"] == "v7"
+    ]
     assert reads and {call.identity for call in reads} == {acme.ada.identity}
     assert acme.fake.calls_to("publish") == []
-
-
-async def test_a_primitive_forge_cannot_read_is_refused_naming_it(
-    setup: Setup, acme: Acme, sum_task: TaskId
-) -> None:
-    acme.fake.primitives.add(
-        "odd", {"v1": UNREADABLE_PRIMITIVE, "v2": PRIMITIVES["unicon/exec@v4"]}
-    )
-    await _workflow(
-        acme, "custom", WORKFLOW.replace(b"use: unicon/exec@v4", b"use: unicon/odd@v1", 1)
-    )
-
-    draft = await _save(
-        setup,
-        acme,
-        sum_task,
-        await _with(setup, b"workflow: unicon/classic@v6", b"workflow: unicon/custom@v1"),
-    )
-
-    assert isinstance(draft, Draft)
-    (error,) = draft.errors
-    assert path_text(error["path"]) == "workflow"
-    assert error["message"].startswith(
-        "In the workflow unicon/custom@v1, the step solution cannot run: Unicon cannot "
-        "read the primitive unicon/odd@v1. There are "
-    )
 
 
 async def test_an_invalid_task_yaml_and_an_uncovered_input_are_drafts_with_their_paths(
@@ -825,7 +767,7 @@ async def test_scoring_changes_never_change_grading_and_a_test_or_a_limit_does(
         setup,
         acme,
         sum_task,
-        await _with(setup, b"- verdict\n        - passed\n", b"- verdict\n"),
+        await _with(setup, b"- verdict\n        - score\n", b"- verdict\n"),
     )
     caps = await _save(
         setup,
@@ -1212,63 +1154,6 @@ async def test_a_latest_publication_whose_settings_no_longer_read_is_not_called_
     )
 
 
-async def test_a_save_that_picks_up_a_moved_image_names_it_beside_the_regrade_count(
-    setup: Setup, acme: Acme, entered: Entered
-) -> None:
-    await _graded(setup, acme, entered)
-    repo = acme.fake.state.repos[("unicon", "exec.primitive")]
-    declaration = acme.fake.state.version_files(repo, "v4")["primitive.yaml"]
-    moved = declaration.replace(PLACEHOLDER_DIGEST.encode(), b"sha256:" + b"7" * 64)
-    assert moved != declaration
-    acme.fake.state.commit(repo, {"primitive.yaml": moved}, "Release 2.0.1", None)
-    repo.versions["v4"] = repo.head
-    statement = {"statement.md": b"Add two numbers, now said more plainly.\n"}
-
-    with pytest.raises(ConfirmationRequired) as asked:
-        await _save(setup, acme, entered.task, statement)
-
-    assert asked.value.extra == {
-        "asked": ANY,
-        "changes": ["The step build-compare runs another image of unicon/exec@v4."],
-        "regrades": 1,
-        "results_change": True,
-        "summary": "Results change.",
-        "runs_again": [
-            "Once the save's check passes, 1 submission is graded again, running "
-            "solution and compare again: the step build-compare runs another image of "
-            "unicon/exec@v4."
-        ],
-        "scores": ["No score changes."],
-        "reading": ["The statement changes."],
-    }
-
-
-async def test_a_save_on_a_version_pinning_a_withdrawn_image_is_refused_naming_its_step(
-    setup: Setup, acme: Acme, entered: Entered, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The release moved exec@v4 on, but the workflow version still pins
-    the withdrawn image."""
-    await _graded(setup, acme, entered)
-    repo = acme.fake.state.repos[("unicon", "exec.primitive")]
-    declaration = acme.fake.state.version_files(repo, "v4")["primitive.yaml"]
-    moved = declaration.replace(PLACEHOLDER_DIGEST.encode(), b"sha256:" + b"7" * 64)
-    acme.fake.state.commit(repo, {"primitive.yaml": moved}, "Release 2.0.1", None)
-    repo.versions["v4"] = repo.head
-    withdrawn = frozenset({f"ghcr.io/uniconhq/primitive-exec@{PLACEHOLDER_DIGEST}"})
-    monkeypatch.setattr(
-        setup, "_settings", setup.settings.model_copy(update={"withdrawn_images": withdrawn})
-    )
-
-    draft = await _save(setup, acme, entered.task, {"statement.md": b"Add two numbers.\n"})
-
-    assert isinstance(draft, Draft)
-    assert [error["message"] for error in draft.errors] == [
-        f"In the workflow unicon/classic@v6, the step {step} runs an image the platform has "
-        "withdrawn. Use a version of the workflow saved after the fix."
-        for step in ("solution", "compare")
-    ]
-
-
 TOTAL = b"values:\n    total: {block: count, over: {runs: all}}\n"
 
 
@@ -1474,7 +1359,7 @@ async def test_a_workflow_gives_the_form_its_inputs_with_their_titles_and_units(
         acme,
         "run",
         b"inputs:\n  code: {type: folder, title: Code}\n  seed: {type: number, unit: s}\n"
-        b"steps:\n  - {id: a, use: unicon/exec@v4}\n",
+        b"steps:\n  - {id: a, use: unicon/exec}\n",
     )
     await _save(setup, acme, sum_task, await _with(setup, b"unicon/classic@v6", b"unicon/run@v1"))
 

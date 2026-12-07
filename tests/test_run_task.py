@@ -15,8 +15,7 @@ from typing import Any
 
 import pytest
 
-from forge.domain import run_showing
-from forge.domain.blocks.catalogue import FACTS, FIRST_NOT_PASSED, ROW_FACTS, SHOWN_FACTS
+from forge.domain.blocks.catalogue import FACTS, ROW_FACTS, SHOWN_FACTS
 from forge.domain.blocks.numbers import Better
 from forge.domain.checks import check_only
 from forge.domain.definitions import (
@@ -28,7 +27,7 @@ from forge.domain.definitions import (
     parse_task,
 )
 from forge.domain.grading import PLATFORM_MACHINE, Machine
-from forge.domain.primitives import PrimitiveDeclaration, parse_primitive
+from forge.domain.primitives import PrimitiveDeclaration, exec_declaration
 from forge.domain.run_task import (
     MOST_RUNS,
     ProgramValue,
@@ -53,19 +52,14 @@ from forge.domain.types import Type
 from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
 from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.services.entrant_view import shown_now
-from forge.testing import PLACEHOLDER_DIGEST, RUN_WORKFLOWS
+from forge.testing import RUN_WORKFLOWS
 from tests.conftest import sibling
-
-
-def mirrored(name: str) -> PrimitiveDeclaration:
-    text = sibling(f"primitive-{name}", "primitive.yaml").read_text(encoding="utf-8")
-    return parse_primitive(f"image: ghcr.io/uniconhq/primitive-{name}@{PLACEHOLDER_DIGEST}\n{text}")
 
 
 @pytest.fixture(scope="module")
 def primitives() -> dict[str, PrimitiveDeclaration]:
     return {
-        "unicon/exec@v4": mirrored("exec"),
+        "unicon/exec": exec_declaration(),
     }
 
 
@@ -86,30 +80,32 @@ CARTPOLE = """\
 inputs:
   weights: {type: file, title: Trained weights}
   episodes: number
-  env: text
+  env: file
   seed: number
 steps:
   - id: episode
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ workflow.runner/ }}
+      program: ["${{ workflow.runner/ }}", "${{ inputs.weights }}"]
       language: python
       manifest: ${{ workflow.runner/program.yaml }}
-      loads: {weights: "${{ inputs.weights }}"}
-      args: ${{ inputs.env }}
-      time_limit: 60
+      data: {env: "${{ inputs.env }}"}
+      cpu_time_limit: 60
       memory_limit: 1024
 outputs:
   reward: ${{ steps.episode.reward }}
 """
-"""An RL task's run workflow: the organiser's runner loads the entrant's
-weights and reports the reward, so the reward, the verdict and `passed` are
-the entrant's to set."""
+"""An RL task's run workflow: the organiser's runner runs with the entrant's
+weights in its program, reads the run's environment and reports the reward,
+so the reward is the entrant's to set."""
 CARTPOLE_FILES = {
     "request.yaml": CARTPOLE.encode(),
     "runner/run.py": b"print('reward')\n",
-    "runner/program.yaml": b"reports:\n  reward: {better: higher, at_least: 0}\n",
+    "runner/program.yaml": b"values:\n  reward: {better: higher, at_least: 0}\n",
 }
+
+CARTPOLE_PATHS = frozenset({"task.yaml", "cartpole", "cartpole-wind"})
+"""The task's files: an environment's settings, named as the runs name it."""
 
 TOUR = """\
 inputs:
@@ -118,14 +114,13 @@ inputs:
   best: number
 steps:
   - id: check
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ workflow.checker/ }}
+      program: ["${{ workflow.checker/ }}"]
       language: python
       manifest: ${{ workflow.checker/program.yaml }}
-      files: {input: "${{ inputs.input }}", route: "${{ inputs.route }}"}
-      args: "${{ inputs.best }}"
-      time_limit: 5
+      data: {input: "${{ inputs.input }}", route: "${{ inputs.route }}"}
+      cpu_time_limit: 5
       memory_limit: 256
 outputs:
   length: ${{ steps.check.length }}
@@ -137,7 +132,7 @@ TOUR_FILES = {
     "request.yaml": TOUR.encode(),
     "checker/check.py": b"print(1)\n",
     "checker/program.yaml": (
-        b"reports:\n  length: {better: lower, at_least: 0}\n"
+        b"values:\n  length: {better: lower, at_least: 0}\n"
         b"  score: {better: higher, at_least: 0, at_most: 1}\n"
     ),
 }
@@ -151,19 +146,19 @@ inputs:
   judge_time_limit: number
 steps:
   - id: game
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
       programs:
         entrant:
-          source: ${{ inputs.code }}
+          program: ["${{ inputs.code }}"]
           language: python
-          time_limit: ${{ inputs.time_limit }}
+          cpu_time_limit: ${{ inputs.time_limit }}
           memory_limit: 256
         judge:
-          source: ${{ inputs.judge }}
+          program: ["${{ inputs.judge }}"]
           language: python
           manifest: ${{ inputs.judge_manifest }}
-          time_limit: ${{ inputs.judge_time_limit }}
+          cpu_time_limit: ${{ inputs.judge_time_limit }}
           memory_limit: 256
       links: [entrant -> judge, judge -> entrant]
 outputs:
@@ -207,22 +202,22 @@ scoring:
   show:
     always:
       values: [sample_score, sample_time]
-      runs: [{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}]
+      runs: [{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}]
     after_deadline:
       values: [st1, st2, total]
-      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]
+      runs: [{of: all, fields: [verdict, score, time_ms]}]
 submissions: {max: 50, rate: {count: 1, per: 30}}
 """
 ISLANDS_ALWAYS = """\
     always:
       values: [sample_score, sample_time]
-      runs: [{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}]
+      runs: [{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}]
 """
 """What islands shows as soon as a grading ends, for a test to replace."""
 ISLANDS_AFTER = """\
     after_deadline:
       values: [st1, st2, total]
-      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]
+      runs: [{of: all, fields: [verdict, score, time_ms]}]
 """
 """What islands shows after the deadline, for a test to replace."""
 assert ISLANDS_ALWAYS + ISLANDS_AFTER in ISLANDS
@@ -273,7 +268,7 @@ scoring:
       values: [reward]
     after_deadline:
       values: [windy]
-      runs: [{of: all, fields: [env, seed, verdict, passed, reward]}]
+      runs: [{of: all, fields: [env, seed, reward]}]
 """
 
 TOUR_TASK = """\
@@ -291,7 +286,7 @@ scoring:
   show:
     always:
       values: [total]
-      runs: [{of: all, fields: [input, verdict, passed, length, score]}]
+      runs: [{of: all, fields: [input, length, score]}]
 """
 TOUR_PATHS = frozenset({"task.yaml", "parts/1.in", "parts/2.in"})
 
@@ -310,7 +305,6 @@ def check(
     manifests: Mapping[str, bytes] | None = None,
     previous: RunsFile | None = None,
     submitted: bool = False,
-    secrets: frozenset[str] = frozenset(),
     machine: Machine = PLATFORM_MACHINE,
 ) -> RunTaskCheck:
     definition = parse_task(task)
@@ -325,7 +319,6 @@ def check(
         manifests or {},
         previous=previous,
         submitted=submitted,
-        secrets=secrets,
         machine=machine,
     )
 
@@ -340,9 +333,7 @@ def islands(
 def cartpole(
     primitives: Mapping[str, PrimitiveDeclaration], task: str = CARTPOLE_TASK, **kw: Any
 ) -> RunTaskCheck:
-    return check(
-        primitives, task, CARTPOLE, CARTPOLE_FILES, kw.pop("paths", frozenset({"task.yaml"})), **kw
-    )
+    return check(primitives, task, CARTPOLE, CARTPOLE_FILES, kw.pop("paths", CARTPOLE_PATHS), **kw)
 
 
 def tour(
@@ -419,11 +410,7 @@ def test_cartpole_marks_what_the_entrants_weights_could_set(
 ) -> None:
     task = ok(cartpole(primitives))
 
-    assert task.self_reported == {
-        "reward": {"weights"},
-        "verdict": {"weights"},
-        "passed": {"weights"},
-    }
+    assert task.self_reported == {"reward": {"weights"}}
     assert task.self_reported_values() == {"reward", "windy"}
     assert task.runs_file().self_reported == task.self_reported
     # The save keeps the values it checked, which a result marks.
@@ -449,7 +436,7 @@ scoring:
   show:
     always:
       values: [total]
-      runs: [{of: all, fields: [input, verdict, passed, length, score]}]
+      runs: [{of: all, fields: [input, length, score]}]
 """
 
 
@@ -555,7 +542,7 @@ scoring:
     first_route: {route: 1}
   show:
     always:
-      runs: [{of: all, fields: [verdict, passed]}]
+      runs: [{of: all, fields: [length, score]}]
 """
 
 
@@ -665,7 +652,11 @@ def test_a_test_may_give_its_inputs_in_any_order(
     [
         ("{input: tests/4.in, answr: tests/4.ans}", "runs[3]", "no value for answer"),
         ("[tests/4.in]", "runs[3]", "named settings"),
-        ("{input: tests/4.in, answer: {secret: key}}", "runs[3].answer", "never in a run"),
+        (
+            "{input: tests/4.in, answer: {secret: key}}",
+            "runs[3].answer",
+            "not a list, a set of settings or nothing",
+        ),
     ],
 )
 def test_a_run_must_give_each_input_set_for_each_run(row: str, path: str, words: str) -> None:
@@ -719,7 +710,7 @@ def test_a_task_has_at_most_so_many_runs(primitives: dict[str, PrimitiveDeclarat
             "  time_limit: 2\n",
             "  time_limit: {secret: key}\n",
             "inputs.time_limit",
-            "Only a text input",
+            "must be a number",
         ),
         ("default: cpp", "default: rust", "inputs.language.entrant.default", "must be one of"),
         (
@@ -776,7 +767,7 @@ def test_an_input_raising_a_limit_cannot_be_the_entrants(
     ]
 
 
-def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
+def test_a_secret_is_a_wrong_value_like_any_other(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     text = "".join(
@@ -789,14 +780,14 @@ def test_a_secret_waits_for_org_secrets_and_then_for_a_secret_port(
         "    windy_runs: {env: cartpole-wind}\n", "    windy_runs: {seed: 1}\n"
     )
 
-    held = cartpole(primitives, text)
-    given = cartpole(primitives, text, secrets=frozenset({"gym_key"}))
+    workflow = CARTPOLE.replace("  env: file\n", "  env: text\n").replace(
+        '      data: {env: "${{ inputs.env }}"}\n', "      entry: ${{ inputs.env }}\n"
+    )
+    files = {**CARTPOLE_FILES, "request.yaml": workflow.encode()}
+    paths = frozenset({"task.yaml"})
+    held = check(primitives, text, workflow, files, paths)
 
-    assert "Secrets come with org secrets" in at(held, "inputs.env")[0]
-    assert at(given, "inputs.env") == [
-        "env is a secret, and the workflow gives it at steps[0].with.args, to a port that "
-        "could pass it on to the entrant's program."
-    ]
+    assert at(held, "inputs.env") == ["This must be text."]
 
 
 def test_a_step_over_the_machines_memory_is_refused_at_its_input(
@@ -861,7 +852,7 @@ scoring:
       values: [moves]
 """
 JUDGED_PATHS = frozenset({"task.yaml", "judge/judge.py", "judge/program.yaml"})
-JUDGE_MANIFEST = b"reports:\n  moves: {better: lower, at_least: 0}\n"
+JUDGE_MANIFEST = b"values:\n  moves: {better: lower, at_least: 0}\n"
 
 
 def judged(
@@ -882,7 +873,7 @@ def judged(
     )
 
 
-def test_a_manifest_the_task_gives_is_read_and_its_reports_checked(
+def test_a_manifest_the_task_gives_is_read_and_its_values_checked(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     workflow = workflow_of(JUDGED)
@@ -890,16 +881,80 @@ def test_a_manifest_the_task_gives_is_read_and_its_reports_checked(
 
     assert manifest_files(parse_task(JUDGED_TASK), checked) == {"judge/program.yaml"}
     assert ok(judged(primitives)).values.reads["moves"].columns == {("all", "moves")}
-    assert at(judged(primitives, manifest=b"reports:\n  score: {}\n"), "inputs.judge_manifest") == [
-        "judge/program.yaml reports no moves, which the workflow reads at outputs.moves."
+    assert at(judged(primitives, manifest=b"values:\n  score: {}\n"), "inputs.judge_manifest") == [
+        "judge/program.yaml declares no moves, which the workflow reads at outputs.moves."
     ]
     assert at(
-        judged(primitives, manifest=b"reports:\n  moves: {type: text}\n"), "inputs.judge_manifest"
+        judged(primitives, manifest=b"values:\n  moves: {type: text}\n"), "inputs.judge_manifest"
     ) == [
-        "judge/program.yaml reports moves as text, and the workflow gives it a unit at "
+        "judge/program.yaml declares moves as text, and the workflow gives it a unit at "
         "outputs.moves, which only a number takes."
     ]
-    assert at(judged(primitives, manifest=b"reports: [1]\n"), "inputs.judge_manifest")
+    assert at(judged(primitives, manifest=b"values: [1]\n"), "inputs.judge_manifest")
+
+
+REPLAYED = """\
+inputs:
+  code: folder
+  judge: folder
+  judge_manifest: file
+  time_limit: number
+  judge_time_limit: number
+steps:
+  - id: detect
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.judge }}"]
+      language: python
+      manifest: ${{ inputs.judge_manifest }}
+      cpu_time_limit: ${{ inputs.judge_time_limit }}
+      memory_limit: 256
+  - id: replay
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.code }}"]
+      language: ${{ steps.detect.lang }}
+      cpu_time_limit: ${{ inputs.time_limit }}
+      memory_limit: 256
+outputs:
+  moves: {from: "${{ steps.detect.moves }}", unit: moves}
+"""
+"""A workflow running the entrant's code in the language a program of the
+task's tells, as its manifest declares it."""
+
+
+@pytest.mark.parametrize(
+    ("lang", "refusal"),
+    [
+        ("{type: outcome, outcomes: {python: green, cpp: blue}}", None),
+        (
+            "{type: outcome, outcomes: {python: green, cobol: blue}}",
+            "judge/program.yaml lets lang be cobol, and the workflow gives it at "
+            "steps[1].with.language to a port that takes one of ",
+        ),
+        (
+            "{type: text}",
+            "judge/program.yaml declares lang as text, and the workflow gives it at "
+            "steps[1].with.language to a port that takes one of ",
+        ),
+    ],
+)
+def test_a_language_a_manifest_gives_lists_only_languages_exec_takes(
+    primitives: dict[str, PrimitiveDeclaration], lang: str, refusal: str | None
+) -> None:
+    found = check(
+        primitives,
+        JUDGED_TASK,
+        REPLAYED,
+        {"request.yaml": REPLAYED.encode()},
+        JUDGED_PATHS,
+        manifests={"judge/program.yaml": JUDGE_MANIFEST + f"  lang: {lang}\n".encode()},
+    )
+    if refusal is None:
+        ok(found)
+    else:
+        (problem,) = at(found, "inputs.judge_manifest")
+        assert problem.startswith(refusal)
 
 
 def test_manifests_that_disagree_on_a_columns_type_are_refused(
@@ -919,12 +974,12 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
         JUDGED_PATHS | {"judge/text.yaml"},
         manifests={
             "judge/program.yaml": JUDGE_MANIFEST,
-            "judge/text.yaml": b"reports:\n  moves: {type: text}\n",
+            "judge/text.yaml": b"values:\n  moves: {type: text}\n",
         },
     )
 
     assert (
-        "judge/program.yaml reports moves as a number and judge/text.yaml as text, but step "
+        "judge/program.yaml declares moves as a number and judge/text.yaml as text, but step "
         "game writes moves as one output of every run. Give it one type in every file."
     ) in [problem["message"] for problem in found.problems]
     assert found.task is None
@@ -953,8 +1008,8 @@ def test_manifest_bounds_agree_for_every_file(
         {"request.yaml": JUDGED.encode()},
         JUDGED_PATHS | {"judge/other.yaml"},
         manifests={
-            "judge/program.yaml": f"reports:\n  moves: {{{first}}}\n".encode(),
-            "judge/other.yaml": f"reports:\n  moves: {{{second}}}\n".encode(),
+            "judge/program.yaml": f"values:\n  moves: {{{first}}}\n".encode(),
+            "judge/other.yaml": f"values:\n  moves: {{{second}}}\n".encode(),
         },
     )
     assert found.task is None
@@ -966,7 +1021,7 @@ def test_manifest_bounds_agree_for_every_file(
     )
 
 
-def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refused(
+def test_manifests_that_disagree_on_a_value_the_workflow_does_not_read_are_refused(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = JUDGED_TASK.replace("  judge_manifest: judge/program.yaml\n", "").replace(
@@ -987,7 +1042,7 @@ def test_manifests_that_disagree_on_a_report_the_workflow_does_not_read_are_refu
     )
 
     assert [problem["message"] for problem in found.problems] == [
-        "judge/program.yaml reports note as a number and judge/text.yaml as text, but step "
+        "judge/program.yaml declares note as a number and judge/text.yaml as text, but step "
         "game writes note as one output of every run. Give it one type in every file."
     ]
 
@@ -997,20 +1052,21 @@ def test_a_manifest_cannot_be_the_entrants(primitives: dict[str, PrimitiveDeclar
 
     assert at(found, "inputs.judge_manifest") == [
         "judge_manifest is a program's manifest, which the save reads to check what reads its "
-        "reports, so the task must give it, not the entrant."
+        "values, so the task must give it, not the entrant."
     ]
 
 
-def test_an_entrant_judge_with_a_manifest_is_refused_where_it_cannot_be_marked(
+def test_an_entrant_program_given_a_manifest_shares_its_box_and_marks_its_values(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    found = judged(primitives, JUDGED_TASK.replace("  judge: judge/\n", "  judge: entrant\n"))
+    task = ok(judged(primitives, JUDGED_TASK.replace("  judge: judge/\n", "  judge: entrant\n")))
 
-    assert at(found, "inputs.judge") == [
-        "judge is the entrant's, and reaches the program judge of the step game, which is given "
-        "a manifest. unicon/exec@v4 cannot mark what such a program reports as the "
-        "entrant's own, so the task must give judge itself."
-    ]
+    assert task.self_reported == {"moves": frozenset({"judge"})}
+    assert task.self_reported_values() == {"moves"}
+    assert task.shared_box
+    asked = self_reported_question(task, None)
+    assert asked is not None and "runs in the same box as the organiser's files" in asked
+    assert not ok(judged(primitives)).shared_box
 
 
 def test_the_judge_needs_a_longer_time_limit_than_its_peer(
@@ -1019,9 +1075,9 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
     found = judged(primitives, JUDGED_TASK.replace("judge_time_limit: 3", "judge_time_limit: 1"))
 
     assert at(found, "inputs.judge_time_limit") == [
-        "In the step game, judge is given a manifest, so it judges, and needs a longer time "
-        "limit than entrant: 1 is not more than 1. Each program's wall clock is twice its time "
-        "limit and a second, and entrant's should run out first."
+        "In the step game, judge is given a manifest, so it judges, and needs a longer wall "
+        "time limit than entrant: 3 seconds is not more than 3. A wall time limit left out is "
+        "twice the CPU limit and a second, and entrant's should run out first."
     ]
 
 
@@ -1157,7 +1213,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "of: {run: [st1_tests, score]}",
             "of: {run: [st1_tests, verdict]}",
             "scoring.values.st1.of",
-            "verdict is text",
+            "verdict is an outcome, a word, and this reads a number.",
         ),
         (
             "of: {run: [st1_tests, score]}",
@@ -1244,37 +1300,37 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
             "The task has no group samples",
         ),
         (
-            "fields: [verdict, passed, score, time_ms]",
-            "fields: [verdict, passed, score, time_ms, colour]",
-            "scoring.show.after_deadline.runs[0].fields[4]",
+            "fields: [verdict, score, time_ms]",
+            "fields: [verdict, score, time_ms, colour]",
+            "scoring.show.after_deadline.runs[0].fields[3]",
             "A run has no field colour. Give one of the inputs set for each run, answer and input",
         ),
         (
-            "fields: [verdict, passed, score, time_ms]",
-            "fields: [verdict, passed, score, time_ms, code]",
-            "scoring.show.after_deadline.runs[0].fields[4]",
+            "fields: [verdict, score, time_ms]",
+            "fields: [verdict, score, time_ms, code]",
+            "scoring.show.after_deadline.runs[0].fields[3]",
             "code is the entrant's own input",
         ),
         (
-            "fields: [verdict, passed, score, time_ms]",
-            "fields: [verdict, passed, score, time_ms, time_limit]",
-            "scoring.show.after_deadline.runs[0].fields[4]",
+            "fields: [verdict, score, time_ms]",
+            "fields: [verdict, score, time_ms, time_limit]",
+            "scoring.show.after_deadline.runs[0].fields[3]",
             "time_limit is set once for the whole task, so show it under inputs",
         ),
         (
-            "fields: [verdict, passed, score, time_ms]",
+            "fields: [verdict, score, time_ms]",
             "fields: [verdict, verdict]",
             "scoring.show.after_deadline.runs[0].fields[1]",
             "verdict is already listed above",
         ),
         (
-            "runs: [{of: all, fields: [verdict, passed, score, time_ms]}]",
+            "runs: [{of: all, fields: [verdict, score, time_ms]}]",
             "runs: [{of: all, fields: [verdict]}, {of: all, fields: [score]}]",
             "scoring.show.after_deadline.runs[1].of",
             "all is already listed above. List its fields once, there.",
         ),
         (
-            "runs: [{of: all, fields: [verdict, passed, score, time_ms]}]",
+            "runs: [{of: all, fields: [verdict, score, time_ms]}]",
             "runs: [{of: sample_tests, fields: [score]}]",
             "scoring.show.after_deadline.runs[0].fields[0]",
             "score is already shown always",
@@ -1318,8 +1374,8 @@ def test_a_name_under_both_later_moments_is_shown_at_whichever_comes_first(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     both = ISLANDS.replace(
-        "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n",
-        "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n"
+        "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n",
+        "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n"
         "    after_release:\n"
         "      values: [st1]\n"
         "      inputs: [time_limit]\n"
@@ -1424,10 +1480,10 @@ def test_compiled_listed_later_than_a_run_entry_or_than_a_value_reading_it_is_re
         .replace(ISLANDS_AFTER, ISLANDS_AFTER + "    after_release:\n      outputs: [compiled]\n")
     )
 
-    # sample_tests, shown always, tells compiled through its runs' verdicts.
+    # sample_tests, shown always, tells compiled through its runs' results.
     assert at(islands(primitives, after_runs), "scoring.show.after_deadline.outputs[0]") == [
         "sample_tests, shown as soon as a grading ends, shows compiled with its runs, since "
-        "their verdicts tell it. Remove compiled here, or show sample_tests later."
+        "their results tell it. Remove compiled here, or show sample_tests later."
     ]
     assert at(islands(primitives, after_value), "scoring.show.always.values[0]") == [
         "built reads compiled, which is shown once results are released, so showing built as "
@@ -1461,50 +1517,6 @@ def test_a_run_entry_showing_only_the_runs_inputs_makes_no_run_early(
     assert task.early() == frozenset()
 
 
-def test_first_not_passed_during_the_contest_makes_every_run_early(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
-    during = ISLANDS.replace(
-        ISLANDS_ALWAYS, "    always:\n      runs: [{of: first_not_passed, fields: [verdict]}]\n"
-    )
-    later = ISLANDS.replace(ISLANDS_ALWAYS, "").replace(
-        "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n",
-        "      runs: [{of: first_not_passed, fields: [verdict]}]\n",
-    )
-
-    task = ok(islands(primitives, during))
-    assert task.early() == {run.id for run in task.runs}
-    assert ok(islands(primitives, later)).early() == frozenset()
-
-
-def test_first_not_passed_showing_only_the_runs_input_still_shows_a_result(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
-    text = ISLANDS.replace(
-        ISLANDS_ALWAYS, "    always:\n      runs: [{of: first_not_passed, fields: [input]}]\n"
-    ).replace(ISLANDS_AFTER, "")
-    task = ok(islands(primitives, text))
-
-    # Which run it picks tells which failed first, so every run is early
-    # and the submission is not told as waiting for the contest's end.
-    assert task.early() == {run.id for run in task.runs}
-    assert run_showing.later(_scoring(text), task.columns, released=False) is False
-
-
-def test_a_group_named_first_not_passed_is_refused(
-    primitives: dict[str, PrimitiveDeclaration],
-) -> None:
-    found = islands(
-        primitives,
-        ISLANDS.replace("    st1_tests: {input: [tests/3.in]}\n", "    first_not_passed: {}\n"),
-    )
-
-    assert at(found, "scoring.groups.first_not_passed")[-1] == (
-        "first_not_passed is the run show picks for each submission, the first that did not "
-        "pass. Choose another name."
-    )
-
-
 # show: what was shown
 
 
@@ -1526,12 +1538,9 @@ def _scoring(text: str) -> Scoring:
 def test_a_run_field_is_compared_run_by_run_whichever_entry_shows_it() -> None:
     before = shown_under(_scoring(ISLANDS), ISLANDS_KEYS)
     moved = ISLANDS.replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: sample_tests, fields: [input, answer, verdict, passed, time_ms]}, "
-        "{of: all, fields: [score]}",
-    ).replace(
-        "{of: all, fields: [verdict, passed, score, time_ms]}", "{of: all, fields: [verdict]}"
-    )
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, time_ms]}, {of: all, fields: [score]}",
+    ).replace("{of: all, fields: [verdict, score, time_ms]}", "{of: all, fields: [verdict]}")
 
     assert before.shown[("runs", "r1", "score")] == {ALWAYS, AFTER_DEADLINE}
     assert before.shown[("runs", "r3", "score")] == {AFTER_DEADLINE}
@@ -1542,7 +1551,7 @@ def test_a_run_field_is_compared_run_by_run_whichever_entry_shows_it() -> None:
             "they have been shown may have been seen or kept; it would now be hidden or shown "
             "later.",
         }
-        for name in ("passed", "time_ms")
+        for name in ("time_ms",)
     ]
 
 
@@ -1555,8 +1564,8 @@ def test_what_was_shown_cannot_be_hidden_or_shown_later() -> None:
         "values: [st1, st2, total]", "values: [sample_time, st1, st2]"
     )
     later = later.replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: sample_tests, fields: [input, answer, verdict, passed, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, score, time_ms]}",
+        "{of: sample_tests, fields: [input, answer, verdict, time_ms]}",
     ).replace("      inputs: [time_limit]\n", "")
     before = shown_under(_scoring(shown), ISLANDS_KEYS)
 
@@ -1588,34 +1597,6 @@ def test_what_was_shown_cannot_be_hidden_or_shown_later() -> None:
     ]
     # A run the save no longer has has nothing left to show.
     assert len(hidden_again(before, _scoring(later), {"r3": ISLANDS_KEYS["r3"]})) == 3
-
-
-def test_the_first_run_not_passed_is_still_shown_where_every_run_is() -> None:
-    picked = ISLANDS.replace(
-        "{of: sample_tests, fields: [input, answer, verdict, passed, score, time_ms]}",
-        "{of: first_not_passed, fields: [verdict]}",
-    )
-    every = picked.replace(
-        "{of: first_not_passed, fields: [verdict]}", "{of: all, fields: [verdict]}"
-    ).replace("{of: all, fields: [verdict, passed, score, time_ms]}", "{of: all, fields: [passed]}")
-    before = shown_under(_scoring(picked), ISLANDS_KEYS)
-
-    assert before.shown[("runs", FIRST_NOT_PASSED, "verdict")] == {ALWAYS}
-    assert [
-        problem["message"].split(",")[0]
-        for problem in hidden_again(before, _scoring(every), ISLANDS_KEYS)
-    ] == [
-        "Entrants have been shown score of 4 runs after the deadline",
-        "Entrants have been shown time_ms of 4 runs after the deadline",
-    ]
-    assert [
-        problem["message"].split(",")[0]
-        for problem in hidden_again(before, _scoring(ISLANDS.replace(ISLANDS_ALWAYS, "")), {})
-    ] == [
-        "Entrants have been shown sample_score as soon as a grading ends",
-        "Entrants have been shown sample_time as soon as a grading ends",
-        "Entrants have been shown verdict of first_not_passed as soon as a grading ends",
-    ]
 
 
 def test_what_was_shown_is_every_moment_any_publication_showed_it_at() -> None:
@@ -1671,10 +1652,10 @@ RELEASING = ISLANDS.replace(
     ISLANDS_AFTER,
     "    after_deadline:\n"
     "      values: [st1]\n"
-    "      runs: [{of: all, fields: [verdict, passed, score, time_ms]}]\n"
+    "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n"
     "    after_release:\n"
     "      values: [st2]\n"
-    "      runs: [{of: st2_tests, fields: [input, verdict, passed, score]}]\n",
+    "      runs: [{of: st2_tests, fields: [input, verdict, score]}]\n",
 )
 
 
@@ -1809,7 +1790,7 @@ MEAN = ISLANDS.replace(
     "    mean: {block: exec, program: programs/mean/, language: python, over: {runs: all}}\n",
 ).replace("      values: [st1, st2, total]\n", "      values: [st1, st2, total, mean]\n")
 MEAN_PATHS = ISLANDS_PATHS | {"programs/mean/mean.py", "programs/mean/program.yaml"}
-MEAN_MANIFEST = b"reports:\n  mean: {better: higher, at_least: 0, at_most: 1}\n"
+MEAN_MANIFEST = b"values:\n  mean: {better: higher, at_least: 0, at_most: 1}\n"
 
 
 def mean(
@@ -1833,7 +1814,7 @@ def test_an_exec_value_names_its_program_its_manifest_and_its_limits(
 
     task = ok(mean(primitives))
     assert task.programs["mean"] == ProgramValue(
-        "mean", "programs/mean/", "python", "all", 2, 256, "mean", Better.HIGHER
+        "mean", "programs/mean/", "python", "all", None, 256, "mean", Better.HIGHER
     )
     assert task.programs["mean"].manifest == "programs/mean/program.yaml"
 
@@ -1847,27 +1828,27 @@ def test_an_exec_value_names_its_program_its_manifest_and_its_limits(
         (
             None,
             "programs/mean/ holds no program.yaml, which declares the one number the program "
-            "reports.",
+            "writes.",
         ),
         (
-            b"reports:\n  a: {better: higher}\n  b: {better: lower}\n",
-            "programs/mean/program.yaml declares 2 reports, and a value's program reports one "
+            b"values:\n  a: {better: higher}\n  b: {better: lower}\n",
+            "programs/mean/program.yaml declares 2 values, and a value's program writes one "
             "number, the value's.",
         ),
         (
-            b"reports:\n  a: {type: text}\n",
+            b"values:\n  a: {type: text}\n",
             "programs/mean/program.yaml declares a as text, with no better. A value's program "
-            "reports one number, never left out, saying which way is better.",
+            "writes one number, never left out, saying which way is better.",
         ),
         (
-            b"reports:\n  a: {better: higher, optional: true}\n",
-            "programs/mean/program.yaml declares a as number, optional. A value's program reports "
+            b"values:\n  a: {better: higher, optional: true}\n",
+            "programs/mean/program.yaml declares a as number, optional. A value's program writes "
             "one number, never left out, saying which way is better.",
         ),
         (
-            b"reports:\n  a: {at_least: 0}\n",
+            b"values:\n  a: {at_least: 0}\n",
             "programs/mean/program.yaml declares a as number, with no better. A value's program "
-            "reports one number, never left out, saying which way is better.",
+            "writes one number, never left out, saying which way is better.",
         ),
     ],
 )
@@ -1884,7 +1865,7 @@ def test_an_exec_values_folder_and_group_must_be_the_tasks_and_hold_runs(
         mean(primitives, MEAN.replace("program: programs/mean/", "program: programs/other/")),
         ("scoring.values.mean.program"),
     ) == ["programs/other/ is not a folder of the task."]
-    assert at(mean(primitives, manifest=b"reports: [1]\n"), "scoring.values.mean.program")
+    assert at(mean(primitives, manifest=b"values: [1]\n"), "scoring.values.mean.program")
     empty = MEAN.replace("    st1_tests:", "    none_tests: {input: [tests/9.in]}\n    st1_tests:")
     empty = empty.replace("over: {runs: all}}", "over: {runs: none_tests}}")
     assert at(mean(primitives, empty), "scoring.values.mean.over") == [
@@ -1968,16 +1949,16 @@ def test_a_malformed_exec_block_is_one_problem_never_a_crash(
 CHECKS = """\
 checks:
   - submit: {code: checks/good}
-    expect: {verdict: accepted, total: 100}
+    expect: {total: 100}
   - submit: {code: checks/empty/, language: python}
-    expect: {verdict: wrong_answer}
+    expect: {total: 0}
   - submit: {code: checks/slow}
     expect: {st1: 1, st2: 0.5}
 """
 CHECK_PATHS = ISLANDS_PATHS | {"checks/good/main.cpp", "checks/empty/main.py", "checks/slow/a.cpp"}
 
 
-def test_a_check_gives_what_the_entrant_does_and_expects_a_verdict_or_values(
+def test_a_check_gives_what_the_entrant_does_and_expects_values(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     task = ok(islands(primitives, ISLANDS + CHECKS, paths=CHECK_PATHS))
@@ -1986,50 +1967,46 @@ def test_a_check_gives_what_the_entrant_does_and_expects_a_verdict_or_values(
     assert good.index == 1 and good.part("code", None) == "checks/good/"
     # A language left out takes its form's default, as the entrant's would.
     assert good.part("language", None) == "cpp"
-    assert good.verdict == "accepted" and dict(good.values) == {"total": Fraction(100)}
-    assert (empty.part("language", None), empty.verdict, dict(empty.values)) == (
-        "python",
-        "wrong_answer",
-        {},
-    )
-    assert slow.verdict is None and dict(slow.values) == {"st1": 1, "st2": Fraction(1, 2)}
+    assert dict(good.values) == {"total": Fraction(100)}
+    assert (empty.part("language", None), dict(empty.values)) == ("python", {"total": Fraction(0)})
+    assert dict(slow.values) == {"st1": 1, "st2": Fraction(1, 2)}
 
 
 @pytest.mark.parametrize(
     ("check", "path", "words"),
     [
         (
-            "{submit: {code: checks/good, time_limit: 3}, expect: {verdict: accepted}}",
+            "{submit: {code: checks/good, time_limit: 3}, expect: {total: 100}}",
             "checks[0].submit.time_limit",
             "The entrant gives no time_limit, so a check cannot. A check gives what the "
             "entrant does: code and language.",
         ),
         (
-            "{submit: {language: cpp}, expect: {verdict: accepted}}",
+            "{submit: {language: cpp}, expect: {total: 100}}",
             "checks[0].submit",
             "This check gives no code, which the entrant must give. Give it.",
         ),
         (
-            "{submit: {code: checks/none}, expect: {verdict: accepted}}",
+            "{submit: {code: checks/none}, expect: {total: 100}}",
             "checks[0].submit.code",
             "There is no folder checks/none/ in the task, or it holds no file.",
         ),
         (
-            "{submit: {code: checks/good, language: java}, expect: {verdict: accepted}}",
+            "{submit: {code: checks/good, language: java}, expect: {total: 100}}",
             "checks[0].submit.language",
             "This input takes one of cpp and python.",
         ),
         (
-            "{submit: {code: checks/good}, expect: {verdict: fine}}",
+            "{submit: {code: checks/good}, expect: {verdict: accepted}}",
             "checks[0].expect.verdict",
-            None,
+            "There is no value verdict in the task's scoring, so a check cannot expect it. Its "
+            "values are sample_score, sample_time, st1, st2 and total.",
         ),
         (
             "{submit: {code: checks/good}, expect: {st3: 1}}",
             "checks[0].expect.st3",
             "There is no value st3 in the task's scoring, so a check cannot expect it. Its "
-            "values are sample_score, sample_time, st1, st2 and total, and verdict names the "
-            "verdict every run must get.",
+            "values are sample_score, sample_time, st1, st2 and total.",
         ),
         (
             "{submit: {code: checks/good}, expect: {total: lots}}",
@@ -2114,3 +2091,5 @@ def test_a_self_reported_value_newly_shown_asks_again(
     asked = self_reported_question(shown, hidden.runs_file())
     assert asked is not None and asked.startswith("claimed reads best,")
     assert "new or newly shown" in asked
+    # The entrant's route is data the checker reads, not code in its box.
+    assert "same box" not in asked

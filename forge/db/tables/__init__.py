@@ -12,7 +12,7 @@ from forge.db.tables.hold_ends import HoldEnd
 from forge.db.tables.invites import Invite
 from forge.db.tables.marks import Mark
 from forge.db.tables.names import Name
-from forge.db.tables.org_accounts import OrgAccount
+from forge.db.tables.orgs import Org
 from forge.db.tables.part_uploads import PartUpload
 from forge.db.tables.regrades import Regrade
 from forge.db.tables.releases import Release
@@ -31,7 +31,7 @@ __all__ = [
     "Invite",
     "Mark",
     "Name",
-    "OrgAccount",
+    "Org",
     "PartUpload",
     "Regrade",
     "Release",

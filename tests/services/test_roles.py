@@ -2,9 +2,8 @@
 they observe and changes them at a scope they manage; only an admin grants
 or takes away admin. A scope keeps an admin, counting admins of broader
 scopes, so a hand-over is granting first and removing afterwards. Nobody is
-an organiser and a contestant of one contest, in either direction. A service
-account, known by its id, is never listed or changed. A role is changed only
-at a contest or task that is there. Every refusal is made before anything is
+an organiser and a contestant of one contest, in either direction. A role
+is changed only at a contest or task that is there. Every refusal is made before anything is
 written, and two changes at once in one org are made one after the other.
 """
 
@@ -12,10 +11,9 @@ import asyncio
 import logging
 
 import pytest
-from sqlalchemy import select
 
 from forge.adapters.fakes import FakeForge
-from forge.db.tables import Entrant, EntrantMember, OrgAccount
+from forge.db.tables import Entrant, EntrantMember
 from forge.domain.errors import ContestantConflict, Forbidden, NotFound, SoleAdmin
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, OrgId
@@ -24,7 +22,7 @@ from forge.domain.roles import Role, RoleGrant, Scope
 from forge.log import JsonFormatter
 from forge.runtime.context import Context
 from forge.runtime.setup import Setup
-from forge.services import access, org_accounts, roles, sessions
+from forge.services import access, roles, sessions
 from forge.services.access import Organiser
 from forge.services.roles import Holder
 from forge.testing import logged, name_places
@@ -81,16 +79,6 @@ async def _register(ctx: Context, user_id: int, contest: str, status: str) -> No
     await ctx.db.flush()
 
 
-async def _service_account(ctx: Context, fake: FakeForge, org: str) -> int:
-    """The org's service account, made at the fake and recorded in its row."""
-    await org_accounts.ensure_row(ctx, OrgId(org))
-    account = fake.add_user(20, f"unicon-ci-{org}")
-    row = (await ctx.db.execute(select(OrgAccount).where(OrgAccount.org_id == org))).scalar_one()
-    row.forge_user_id = account.id
-    await ctx.db.flush()
-    return account.id
-
-
 def _writes(fake: FakeForge) -> list[tuple[str, int, Scope, Role]]:
     return [
         (call.operation, call.arguments["user_id"], call.arguments["scope"], call.arguments["role"])
@@ -129,21 +117,6 @@ async def test_holders_are_everyone_with_a_role_there_each_once_at_their_highest
         ),
         Holder(user=acme.users[9], role=Role.OBSERVER, at=ACME, at_names=ScopeNames("acme")),
     )
-
-
-async def test_a_service_account_is_left_out_and_a_lookalike_name_is_not(
-    ctx: Context, acme: FakeForge
-) -> None:
-    account = await _service_account(ctx, acme, "acme")
-    acme.add_user(11, "unicon-ci-other")
-    await acme.orgs.grant_role(7, ACME, Role.ADMIN)
-    await acme.orgs.grant_role(account, ACME, Role.OBSERVER)
-    await acme.orgs.grant_role(11, ACME, Role.OBSERVER)
-    organiser = await _organiser(ctx, acme, 7, ACME)
-
-    found = await roles.holders(ctx, organiser, ACME)
-
-    assert [holder.user.id for holder in found] == [7, 11]
 
 
 async def test_listing_needs_the_observer_role_at_the_scope(ctx: Context, acme: FakeForge) -> None:
@@ -307,36 +280,6 @@ async def test_an_unknown_user_is_not_found_by_name_or_id(ctx: Context, acme: Fa
     assert _writes(acme) == []
 
 
-async def test_a_service_account_is_neither_granted_nor_revoked(
-    ctx: Context, acme: FakeForge
-) -> None:
-    account = await _service_account(ctx, acme, "acme")
-    await acme.orgs.grant_role(7, ACME, Role.ADMIN)
-    await acme.orgs.grant_role(account, ACME, Role.OBSERVER)
-    organiser = await _organiser(ctx, acme, 7, ACME)
-    acme.reset_calls()
-
-    with pytest.raises(Forbidden, match="service account"):
-        await roles.grant(ctx, organiser, ACME, "unicon-ci-acme", Role.MANAGER)
-    with pytest.raises(Forbidden, match="service account"):
-        await roles.revoke(ctx, organiser, ACME, account)
-
-    assert _writes(acme) == []
-
-
-async def test_a_person_whose_name_looks_like_a_service_account_is_changed_as_anyone(
-    ctx: Context, acme: FakeForge
-) -> None:
-    acme.add_user(11, "unicon-ci-acme")
-    await acme.orgs.grant_role(7, ACME, Role.ADMIN)
-    organiser = await _organiser(ctx, acme, 7, ACME)
-
-    await roles.grant(ctx, organiser, ACME, "unicon-ci-acme", Role.MANAGER)
-    await roles.revoke(ctx, organiser, ACME, 11)
-
-    assert _held(acme, 11) == set()
-
-
 async def test_each_change_is_logged_with_ids_scope_and_role(
     ctx: Context, acme: FakeForge, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -451,18 +394,6 @@ async def test_two_admins_stepping_down_at_once_leave_one_of_them(
 
     assert sorted(type(outcome).__name__ for outcome in outcomes) == ["NoneType", "SoleAdmin"]
     assert len(acme.state.orgs["acme"].roles[(ACME, Role.ADMIN)]) == 1
-
-
-async def test_a_service_account_holding_admin_does_not_keep_a_scope_covered(
-    ctx: Context, acme: FakeForge
-) -> None:
-    account = await _service_account(ctx, acme, "acme")
-    await acme.orgs.grant_role(7, ACME, Role.ADMIN)
-    await acme.orgs.grant_role(account, ACME, Role.ADMIN)
-    organiser = await _organiser(ctx, acme, 7, ACME)
-
-    with pytest.raises(SoleAdmin):
-        await roles.revoke(ctx, organiser, ACME, 7)
 
 
 async def test_a_hand_over_is_granting_the_new_admin_then_removing_the_old(

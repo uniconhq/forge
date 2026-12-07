@@ -7,11 +7,11 @@ does not hold **waits** (`SYSTEM_ERROR`) only when it is one of
 `waiting`: the runs the row's own plan holds while the row is still to
 give them (`scores.run_scored`), so a run a later save added, which the
 row's plan does not hold, **never ran** (`NOT_RUN`): its reports are
-missing and it never passed, until the regrade that save started gives
-it. No value shows a number built on runs that have not run, and none
-waits on a row whose plan never held the run.
+missing until the regrade that save started gives it. No value shows a
+number built on runs that have not run, and none waits on a row whose
+plan never held the run.
 
-A run that faulted keeps its `system_error` verdict, and waits too. Each
+A run that faulted keeps its `system_error` state, and waits too. Each
 run reads the reports of the steps done once beside its own. A run the
 row holds that the live publication dropped is kept apart (`dropped`),
 for organisers.
@@ -19,7 +19,7 @@ for organisers.
 The facts (`facts_of`): `seconds_late` and `seconds`
 (`forge.domain.release`), and `compiled`, 0 when a step that compiles the
 entrant's code (`compilers`) returned `compile_error`, which the row's
-`once` outcomes say, a step done per run's read from the first item of its
+`once` steps say, a step done per run's read from the first item of its
 batch, else 1. As a run does, `compiled` **waits** while such a step has
 no outcome and the row's own plan holds it while the row is still to give
 it (`compiling_waiting`), so nothing reads it as 1 before its compile has
@@ -48,14 +48,14 @@ from forge.domain.blocks.evaluate import (
     evaluate,
 )
 from forge.domain.blocks.numbers import exact, written
-from forge.domain.checks import MOST_FAILING, VERDICT, failing_words
+from forge.domain.checks import MOST_FAILING
 from forge.domain.definitions import Scoring
 from forge.domain.release import seconds, seconds_late
 from forge.domain.run_plan import COMPILE_ERROR, RunPlan
 from forge.domain.run_task import Run, holds
 
 NOT_RUN = "not_run"
-"""The verdict a run reads with when the grading never ran it."""
+"""The state a run reads with when the grading never ran it."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,7 +66,8 @@ class RunGrading:
     as a fold reads it; what the steps done once reported and returned; the
     `compiled` fact, none while it waits; each run the row holds that the
     live publication no longer has, by id; the number each value's program
-    reported, by the value's name; and the values whose program waits.
+    reported, by the value's name; the values whose program waits; and why
+    each value whose program ran has no number.
     """
 
     results: Mapping[str, Mapping[str, Any]]
@@ -77,6 +78,7 @@ class RunGrading:
     dropped: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     programs: Mapping[str, Fraction] = field(default_factory=dict)
     programs_waiting: frozenset[str] = frozenset()
+    programs_missing: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -122,24 +124,28 @@ def run_grading(
     live = {run.id for run in runs}
     held = {str(run["id"]): run for run in (result or {}).get("runs", ())}
     once = (result or {}).get("once") or {}
-    reports_once = once.get("reports") or {}
+    reports_once = {**(once.get("reports") or {}), **(once.get("outcomes") or {})}
     read: dict[str, RunResult] = {}
     for run in runs:
         entry = held.get(run.id)
         if entry is None:
-            verdict = SYSTEM_ERROR if run.id in waiting else NOT_RUN
-            read[run.id] = RunResult(run.id, verdict, run.key)
+            state = SYSTEM_ERROR if run.id in waiting else NOT_RUN
+            read[run.id] = RunResult(run.id, state, run.key)
             continue
-        reports = {**reports_once, **(entry.get("reports") or {})}
-        read[run.id] = RunResult(run.id, str(entry["verdict"]), run.key, reports)
+        reports = {
+            **reports_once,
+            **(entry.get("reports") or {}),
+            **(entry.get("outcomes") or {}),
+        }
+        read[run.id] = RunResult(run.id, entry.get("state"), run.key, reports)
     programs: dict[str, Fraction] = {}
     for name, number in ((result or {}).get("values") or {}).items():
         found = exact(number)
         if found is not None:
             programs[str(name)] = found
-    outcomes = once.get("outcomes") or {}
-    stopped = any(outcomes.get(step) == COMPILE_ERROR for step in compiling)
-    coming = any(step not in outcomes for step in compiling_waiting)
+    steps = once.get("steps") or {}
+    stopped = any(steps.get(step) == COMPILE_ERROR for step in compiling)
+    coming = any(step not in steps for step in compiling_waiting)
     return RunGrading(
         {name: entry for name, entry in held.items() if name in live},
         frozenset(name for name in held if name in live and name in early),
@@ -149,6 +155,7 @@ def run_grading(
         {name: entry for name, entry in held.items() if name not in live},
         programs,
         frozenset(name for name in programs_waiting if name not in programs),
+        {str(name): str(why) for name, why in ((result or {}).get("missing") or {}).items()},
     )
 
 
@@ -201,49 +208,36 @@ def check_failing(
     expect: Mapping[str, object],
 ) -> list[str]:
     """What a check's `result` did not get of what it expects, a sentence
-    each, at most `MOST_FAILING` and one saying how many more: a run of the
-    task's `runs` with another verdict than `expect`'s, and a value whose
-    number is not the one expected, worked out from the check's runs as a
-    submission's are, with `seconds_late` and `seconds` 0 (stage 5 section
-    6 item 9) and `compiled` from the check's own steps done once; none when
-    it got all of it."""
+    each, at most `MOST_FAILING` and one saying how many more: a value
+    whose number or text is not the one expected, worked out from the
+    check's runs as a submission's are, with `seconds_late` and `seconds` 0
+    (stage 5 section 6 item 9) and `compiled` from the check's own steps
+    done once, with why a value's program gave no number when it gave
+    none; none when it got all of it."""
     grading = run_grading(runs, result, waiting=(), compiling=compiling)
     assert grading.compiled is not None, "nothing of a check waits"
+    facts = {
+        "seconds_late": Fraction(0),
+        "seconds": Fraction(0),
+        "compiled": Fraction(grading.compiled),
+    }
+    outcomes = worked_out(scoring, runs, grading, facts, columns)
     found: list[str] = []
-    verdict = expect.get(VERDICT)
-    if isinstance(verdict, str):
-        found += [
-            failing_words(run.id, grading.read[run.id].verdict, verdict)
-            for run in runs
-            if grading.read[run.id].verdict != verdict
-        ]
-    wanted = {
-        name: number
-        for name, raw in expect.items()
-        if name != VERDICT and (number := exact(raw)) is not None
-    }
-    wanted_text = {
-        name: raw for name, raw in expect.items() if name != VERDICT and isinstance(raw, str)
-    }
-    if wanted or wanted_text:
-        facts = {
-            "seconds_late": Fraction(0),
-            "seconds": Fraction(0),
-            "compiled": Fraction(grading.compiled),
-        }
-        outcomes = worked_out(scoring, runs, grading, facts, columns)
-        for name, number in wanted.items():
-            outcome = outcomes.get(name)
-            if outcome is None or outcome.number is None:
-                found.append(f"{name} has no number, where {written(number)} is expected.")
-            elif outcome.number != number:
-                found.append(f"{name} is {written(outcome.number)}, not {written(number)}.")
-        for name, text in wanted_text.items():
-            outcome = outcomes.get(name)
+    for name, raw in expect.items():
+        outcome = outcomes.get(name)
+        why = f" {grading.programs_missing[name]}" if name in grading.programs_missing else ""
+        if isinstance(raw, str):
             if outcome is None or outcome.text is None:
-                found.append(f"{name} has no text, where {text} is expected.")
-            elif outcome.text != text:
-                found.append(f"{name} is {outcome.text}, not {text}.")
+                found.append(f"{name} has no text, where {raw} is expected.{why}")
+            elif outcome.text != raw:
+                found.append(f"{name} is {outcome.text}, not {raw}.")
+            continue
+        number = exact(raw)
+        assert number is not None, "the save checked what a check expects"
+        if outcome is None or outcome.number is None:
+            found.append(f"{name} has no number, where {written(number)} is expected.{why}")
+        elif outcome.number != number:
+            found.append(f"{name} is {written(outcome.number)}, not {written(number)}.")
     if len(found) > MOST_FAILING:
         more = len(found) - MOST_FAILING + 1
         found = [*found[: MOST_FAILING - 1], f"And {more} more like these."]

@@ -65,12 +65,13 @@ inputs:
   memory_limit: {type: number, title: Memory limit, unit: MB}
 steps:
   - id: solution
-    use: unicon/exec@v4
+    use: unicon/exec
     with:
-      source: ${{ inputs.code }}
+      program: ["${{ inputs.code }}"]
       language: ${{ inputs.language }}
-      stdin: ${{ inputs.input }}
-      time_limit: ${{ inputs.time_limit }}
+      data:
+        input: ${{ inputs.input }}
+      cpu_time_limit: ${{ inputs.time_limit }}
       memory_limit: ${{ inputs.memory_limit }}
 outputs:
   time_ms: ${{ steps.solution.time_ms }}
@@ -149,6 +150,12 @@ async def test_a_first_live_publication_makes_the_places_though_an_earlier_one_w
     head = await acme.fake.content.list_files(PLATFORM, sum_task)
     request = load_mapping("task.yaml", await head_request(setup, sum_task))
     request["workflow"] = "unicon/unchecked@v1"
+    request["scoring"] = {
+        "values": {
+            "slowest": {"block": "max", "over": {"runs": "all"}, "of": {"run": ["all", "time_ms"]}}
+        },
+        "show": {"always": {"values": ["slowest"]}},
+    }
     live = await save_task(
         setup,
         acme.ada,
@@ -156,6 +163,8 @@ async def test_a_first_live_publication_makes_the_places_though_an_earlier_one_w
         {"task.yaml": Edit(request_text(request), head.tokens["task.yaml"])},
         confirm=True,
     )
+    # Its lock leaves out the checker's set the old workflow had.
+    live = await prepared(setup, acme.ada, sum_task, live)
     assert isinstance(live, task_save.Published), live
     assert live.check is None
     await setup.settle()

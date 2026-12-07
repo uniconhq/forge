@@ -1,7 +1,8 @@
 """The files forge builds from a request (6.2, 6.3, 6.7, 6.8): each
 fixture's files as written down beside this test, a version's request read
-back from its two files, nothing people typed in a Forgejo file, and the
-data a task's `task.yaml` holds.
+back from its two files, nothing people typed in a Forgejo file, the data
+a task's `task.yaml` holds, and no job holding a token but the job token
+and its grading's own.
 
 Set `UNICON_WRITE_GOLDEN=1` to write the fixtures afresh, then read them.
 """
@@ -18,29 +19,23 @@ import yaml
 
 from forge.domain import exact_json
 from forge.domain.ci_files.facts import size_problems, task_facts
-from forge.domain.ci_files.jobs import FILES_TOO_LARGE, VALUE_MAX
+from forge.domain.ci_files.jobs import FILES_TOO_LARGE, LFS_PULL, PORT_ENV, TYPES_ENV, VALUE_MAX
 from forge.domain.ci_files.main_file import (
+    LOCK_FILE,
     MAIN_FILE,
     MainFacts,
     WorkflowUse,
-    build_main,
-    build_values,
     called,
-    copy_path,
-    copy_root,
     identifier_problems,
-    pinned_images,
     read_request,
     version_problems,
     workflow_files,
 )
 from forge.domain.ci_files.task_file import (
     GRADE_PATH,
-    LOCK_FILE,
     SAVE_PATH,
     SCORE_PATH,
     Call,
-    CopyUse,
     Pinned,
     TaskFacts,
     build_task,
@@ -49,21 +44,30 @@ from forge.domain.ci_files.task_file import (
 from forge.domain.content import blob_id, named_by
 from forge.domain.definitions import task_of
 from forge.domain.definitions.basics import TASK_FILE
+from forge.domain.environment import (
+    PLATFORMS,
+    TASK_SET,
+    Environment,
+    EnvironmentLock,
+    LanguageLock,
+    own_set,
+)
 from forge.domain.grading import PLATFORM_MACHINE
-from forge.domain.primitives import parse_primitive
+from forge.domain.primitives import exec_declaration
 from forge.domain.run_plan import (
-    PROGRAM_USES,
+    EXEC_USE,
     FileFact,
     RunPlan,
     files_named,
     plan_runs,
 )
+from forge.domain.run_plan.environment_plan import asked_of, fitted, with_environment
 from forge.domain.run_task import RunTask, check_run_task
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.workflow_definition import VALUES_FILE, run_workflow_of
 from forge.domain.yaml_models import dump_yaml, load_mapping, load_yaml
 from forge.services.workflow_boxes import primitive_use
-from forge.testing import PRIMITIVES, classic_task
+from forge.testing import classic_task
 
 GOLDEN = Path(__file__).parent / "fixtures" / "ci_files"
 TESTING_DATA = Path(__file__).parent.parent / "forge" / "testing_data"
@@ -73,12 +77,8 @@ CLASSIC_FILES = {
     for path in (TESTING_DATA / "classic").rglob("*")
     if path.is_file()
 }
-EXEC = replace(
-    primitive_use(parse_primitive(PRIMITIVES["unicon/exec@v4"])),
-    image="ghcr.io/uniconhq/exec@sha256:" + "1" * 64,
-    command=("unicon-exec", "run"),
-)
-USES: dict[str, Any] = {"unicon/exec@v4": EXEC}
+EXEC = primitive_use(exec_declaration())
+USES: dict[str, Any] = {"unicon/exec": EXEC}
 WORKFLOW = WorkflowUse("unicon/classic.workflow", "a" * 40)
 INNER = WorkflowUse("acme/inner.workflow", "b" * 40)
 MAIN_FACTS = MainFacts("unicon/classic.workflow", USES)
@@ -93,11 +93,12 @@ BOX = {
         },
         {
             "id": "count",
-            "use": "unicon/exec@v4",
+            "use": "unicon/exec",
             "with": {
-                "source": "${{ workflow.count/ }}",
+                "program": ["${{ workflow.count/ }}"],
                 "language": "python",
-                "stdin": "${{ steps.box.result }}",
+                "data": {"text": "${{ steps.box.result }}"},
+                "memory_limit": 256,
             },
         },
     ],
@@ -106,7 +107,7 @@ BOX = {
 INNER_TYPES = {"acme/inner@v1": {"source": "folder", "n": "number", "label": "text"}}
 INNER_REQUEST = {
     "inputs": {"source": {"type": "folder"}, "n": {"type": "number"}},
-    "steps": [{"id": "run", "use": "unicon/exec@v4", "with": {"source": "${{ inputs.source }}"}}],
+    "steps": [{"id": "run", "use": "unicon/exec", "with": {"program": ["${{ inputs.source }}"]}}],
     "outputs": {"result": "${{ steps.run.output }}"},
 }
 VALUE_TASK = """\
@@ -125,7 +126,7 @@ scoring:
   show:
     always: {values: [mean]}
 """
-MEAN_MANIFEST = b"reports:\n  mean: {better: higher, at_least: 0.5}\n"
+MEAN_MANIFEST = b"values:\n  mean: {better: higher, at_least: 0.5}\n"
 ODD = 'UNICON_END\n\u0085\u2028\u2029 it\'s "$HOME" {{ x }} \\ yes'
 
 
@@ -147,13 +148,78 @@ def _golden(case: str, files: Mapping[str, bytes]) -> None:
     assert written == dict(files)
 
 
+SUBMISSION_TOKEN = "${{ fromJSON(inputs.run).submission_token }}"
+
+
+def test_no_job_holds_a_token_but_the_job_token_and_its_gradings_own() -> None:
+    """And every checkout of another repo names its `ref`."""
+    files = sorted(GOLDEN.rglob("*.yml"))
+    assert files
+    for path in files:
+        text = path.read_text()
+        assert "secrets" not in text, path
+        for job in (yaml.safe_load(text).get("jobs") or {}).values():
+            for step in job.get("steps", []):
+                if step.get("uses", "").startswith("actions/checkout@"):
+                    given = step["with"]
+                    assert given.get("token", SUBMISSION_TOKEN) == SUBMISSION_TOKEN, path
+                    assert "repository" not in given or given.get("ref"), path
+
+
+def test_a_checkout_of_another_repo_with_the_job_token_fetches_its_lfs_files_with_none() -> None:
+    """Forgejo refuses a job token the LFS files of any repo but the job's
+    own, so such a checkout fetches none and a fetch with no credential
+    follows it; every other checkout fetches its LFS files itself."""
+    pulled = 0
+    for path in sorted(GOLDEN.rglob("*.yml")):
+        for job in (yaml.safe_load(path.read_text()).get("jobs") or {}).values():
+            steps = job.get("steps", [])
+            for index, step in enumerate(steps):
+                if not step.get("uses", "").startswith("actions/checkout@"):
+                    continue
+                given = step["with"]
+                other = "repository" in given and "token" not in given
+                assert given["lfs"] is not other, path
+                if other:
+                    pulled += 1
+                    follow = steps[index + 1]
+                    assert follow["run"] == LFS_PULL.format(path=given["path"]), path
+                    assert follow.get("if") == step.get("if"), path
+    assert pulled
+
+
+def test_every_exec_job_gives_every_input_its_form_requires() -> None:
+    """exec's tests run these jobs as they stand."""
+    forms = exec_declaration().forms.values()
+    found = 0
+    for path in sorted(GOLDEN.rglob("*.yml")):
+        for job in (yaml.safe_load(path.read_text()).get("jobs") or {}).values():
+            for step in job.get("steps", []):
+                env = step.get("env", {})
+                if TYPES_ENV not in env:
+                    continue
+                found += 1
+                given = {
+                    name.removeprefix(PORT_ENV).split("/")[0]
+                    for name in env
+                    if name.startswith(PORT_ENV)
+                }
+                assert any(
+                    {key for key, port in form.inputs.items() if not port.optional}
+                    <= given
+                    <= set(form.inputs)
+                    for form in forms
+                ), (path, given)
+    assert found
+
+
 def _fact(content: bytes) -> FileFact:
     return FileFact(size=len(content), blob=blob_id(content))
 
 
 def _planned(request: Mapping[str, Any], files: Mapping[str, bytes]) -> tuple[RunPlan, RunTask]:
     """The plan a save makes of `request` over the classic workflow."""
-    primitives = {use: parse_primitive(text) for use, text in PRIMITIVES.items()}
+    primitives = {EXEC_USE: exec_declaration()}
     workflow = run_workflow_of(CLASSIC)
     held = CLASSIC_FILES
     checked = check_run_workflow(workflow, primitives, WorkflowFiles(frozenset(held), held))
@@ -166,7 +232,6 @@ def _planned(request: Mapping[str, Any], files: Mapping[str, bytes]) -> tuple[Ru
         {path: content for path, content in files.items() if path.endswith("program.yaml")},
         previous=None,
         submitted=False,
-        secrets=frozenset(),
         machine=PLATFORM_MACHINE,
     )
     assert found.task is not None, found.problems
@@ -185,43 +250,53 @@ def _planned(request: Mapping[str, Any], files: Mapping[str, bytes]) -> tuple[Ru
         workflow_files={
             path: _fact(held[path]) for entry in named.workflow for path in named_by(held, entry)
         },
-        images={step.id: primitives[str(step.use)].image for step in workflow.steps},
         machine=PLATFORM_MACHINE,
-        programs={use: primitives[use] for use in PROGRAM_USES if use in primitives},
     )
     assert planned.plan is not None, planned.problems
     return planned.plan, found.task
 
 
-def _saved(
-    request: dict[str, Any],
-    files: Mapping[str, bytes],
-    workflow: WorkflowUse | CopyUse = WORKFLOW,
-) -> tuple[dict[str, Any], TaskFacts]:
-    """`request`'s facts worked out from its plan, as a save does."""
+def _saved(request: dict[str, Any], files: Mapping[str, bytes]) -> tuple[dict[str, Any], TaskFacts]:
+    """`request`'s facts worked out from its plan and a lock of what each
+    set asks for, as a save does."""
     plan, task = _planned(request, files)
+    asked = asked_of(plan, task_of(request).environment, task.entrant)
+    lock = EnvironmentLock(
+        sets={
+            key: {
+                platform: {
+                    language: LanguageLock(asked=entry, picked=f"{language} 1", fingerprint="f")
+                    for language, entry in environment.requirements().items()
+                }
+                for platform in PLATFORMS
+            }
+            for key, environment in asked.items()
+        }
+    )
+    built = fitted(plan, lock, task.entrant, PLATFORM_MACHINE)
+    assert built.plan is not None, built.problems
     facts = task_facts(
-        plan,
+        built.plan,
         task,
-        workflow=workflow,
+        workflow=WORKFLOW,
         declarations=CLASSIC["inputs"],
         pins=(WORKFLOW,),
-        uses=USES,
-        lock=None,
+        exec_use=EXEC,
+        lock=lock,
         results_origin="http://machines.test:3900",
     )
     return request, facts
 
 
-def _classic_task(workflow: WorkflowUse | CopyUse = WORKFLOW) -> tuple[dict[str, Any], TaskFacts]:
-    return _saved(*classic_task("Sum of Two"), workflow)
+def _classic_task() -> tuple[dict[str, Any], TaskFacts]:
+    return _saved(*classic_task("Sum of Two"))
 
 
 def _check_task() -> tuple[dict[str, Any], TaskFacts]:
     """The starter task with a check naming its folder without a `/`."""
     request, files = classic_task("Sum of Two")
     request["checks"] = [
-        {"submit": {"code": "checks/good", "language": "python"}, "expect": {"verdict": "accepted"}}
+        {"submit": {"code": "checks/good", "language": "python"}, "expect": {"score": 1}}
     ]
     return _saved(request, {**files, "checks/good/main.py": b"print(3)\n"})
 
@@ -252,15 +327,15 @@ def _jobs(content: bytes) -> dict[str, Any]:
 
 
 def _prep(job: Mapping[str, Any]) -> dict[str, str]:
-    """A step job's `unicon-step prepare` variables."""
-    env: dict[str, str] = next(step for step in job["steps"] if step.get("id") == "prep")["env"]
+    """The variables a step job hands exec."""
+    env: dict[str, str] = next(step for step in job["steps"] if TYPES_ENV in step.get("env", {}))[
+        "env"
+    ]
     return env
 
 
 def test_the_classic_workflows_files_are_as_written_down() -> None:
     files = workflow_files(CLASSIC, MAIN_FACTS)
-    # Each step's image is pinned by digest in the version itself.
-    assert pinned_images(files[MAIN_FILE]) == {"solution": EXEC.image, "compare": EXEC.image}
     _golden("classic-workflow", files)
 
 
@@ -272,10 +347,10 @@ def test_a_workflow_that_calls_another_by_commit_is_as_written_down() -> None:
     assert call["uses"] == f"acme/inner.workflow/{MAIN_FILE}@{INNER.sha}"
     assert call["with"]["prefix"] == "${{ inputs.prefix }}box."
     assert call["with"]["n"] == '"3"'
-    assert call["secrets"] == "inherit"
+    assert "secrets" not in call
     count = _jobs(files[MAIN_FILE])["count"]
     assert count["needs"] == ["box"]
-    assert _prep(count)["PORT_stdin"] == "${{ needs.box.outputs.result }}"
+    assert _prep(count)["PORT_data/text"] == "${{ needs.box.outputs.result }}"
     _golden("box-workflow", files)
 
 
@@ -306,26 +381,10 @@ def test_a_task_with_a_value_program_builds_it_at_the_save_and_runs_it_in_score_
     assert list(_jobs(files[SAVE_PATH])) == ["build-compare", "build-mean"]
     ports = _prep(score["exec-mean"])
     assert ports["PORT_manifest"] == '{"task": "/programs/mean/program.yaml"}'
-    assert exact_json.loads(ports["PORT_files/runs.json"]) == {
+    assert exact_json.loads(ports["PORT_data/runs.json"]) == {
         "runs": [run.id for run in _planned(*_value_files())[0].runs]
     }
     _golden("value-task", files)
-
-
-def test_a_private_copy_is_called_from_the_task_repo_and_reads_its_files_there() -> None:
-    files = _built(*_classic_task(CopyUse("classic")))
-    files[copy_path("classic")] = build_main(CLASSIC, replace(MAIN_FACTS, copy="classic"))
-    files[copy_root("classic") + VALUES_FILE] = build_values(CLASSIC)
-    assert _jobs(files[GRADE_PATH])["grade"]["uses"] == "./.forgejo/workflows/classic.yml"
-    compare = _jobs(files[copy_path("classic")])["compare"]
-    assert _prep(compare)["PORT_source"] == '{"task": "/workflows/classic/diff/"}'
-    checkouts = [
-        step["with"]["path"]
-        for step in compare["steps"]
-        if step.get("uses", "").startswith("actions/checkout@")
-    ]
-    assert checkouts == ["step/in/task", "step/in/submission"]
-    _golden("private-copy", files)
 
 
 @pytest.mark.parametrize(
@@ -335,7 +394,7 @@ def test_a_private_copy_is_called_from_the_task_repo_and_reads_its_files_there()
         pytest.param(BOX, id="box"),
         pytest.param({"steps": []}, id="empty"),
         pytest.param(
-            {"steps": [{"id": "a", "with": {}}, {"use": "unicon/exec@v4", "with": {}}]}, id="half"
+            {"steps": [{"id": "a", "with": {}}, {"use": "unicon/exec", "with": {}}]}, id="half"
         ),
         pytest.param({"steps": [{"id": "a", "with": {"files": {"x": "one"}}}]}, id="nested"),
         pytest.param(
@@ -343,12 +402,24 @@ def test_a_private_copy_is_called_from_the_task_repo_and_reads_its_files_there()
                 "steps": [
                     {
                         "id": "a",
-                        "use": "unicon/exec@v4",
-                        "with": {"time_limit": 1.5, "self_reported": True, "args": "2", "x": None},
+                        "use": "unicon/exec",
+                        "with": {"cpu_time_limit": 1.5, "entry": "2", "x": None},
                     }
                 ]
             },
             id="typed",
+        ),
+        pytest.param(
+            {
+                "steps": [
+                    {
+                        "id": "a",
+                        "use": "unicon/exec",
+                        "with": {"programs": {"p": {"stops_others": True, "memory_limit": 64}}},
+                    }
+                ]
+            },
+            id="typed-programs",
         ),
         pytest.param(
             {"steps": [], "outputs": {"score": "${{ steps.a.b }}", "odd": "words"}}, id="outputs"
@@ -359,7 +430,7 @@ def test_a_private_copy_is_called_from_the_task_repo_and_reads_its_files_there()
                     {
                         "id": "a",
                         "use": "unicon/exec@v9",
-                        "with": {"time_limit": 2, "self_reported": True, "args": "2"},
+                        "with": {"cpu_time_limit": 2, "stops_others": True, "entry": "2"},
                     }
                 ]
             },
@@ -390,14 +461,14 @@ def test_a_typed_value_reaches_main_yml_only_as_one_json_text_in_its_port() -> N
         "steps": [
             {
                 "id": "a",
-                "use": "unicon/exec@v4",
-                "with": {"args": ODD, "language": "${{ inputs.n }}"},
+                "use": "unicon/exec",
+                "with": {"entry": ODD, "language": "${{ inputs.n }}"},
             }
         ],
         "outputs": {"out": {"from": "${{ steps.a.output }}", "title": ODD}},
     }
     files = workflow_files(request, MAIN_FACTS)
-    assert _prep(_jobs(files[MAIN_FILE])["a"])["PORT_args"] == exact_json.dumps(ODD)
+    assert _prep(_jobs(files[MAIN_FILE])["a"])["PORT_entry"] == exact_json.dumps(ODD)
     assert files[MAIN_FILE].count(b"UNICON_END") == 1
     assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
 
@@ -457,12 +528,112 @@ def test_a_draft_may_not_name_what_main_yml_cannot_hold(
     assert [problem["path"] for problem in identifier_problems(raw)] == [where]
 
 
+def test_a_reference_is_an_item_only_of_a_port_that_takes_several() -> None:
+    raw = {
+        "steps": [
+            {
+                "use": "unicon/exec",
+                "with": {
+                    "program": ["${{ workflow.a/ }}", "${{ inputs.b }}"],
+                    "programs": {"p": {"program": ["${{ inputs.b }}"]}},
+                    "links": ["${{ inputs.b }}"],
+                },
+            }
+        ]
+    }
+    assert [problem["path"] for problem in identifier_problems(raw)] == [
+        ("steps", 0, "with", "links", 0)
+    ]
+
+
+def test_a_port_that_takes_several_writes_each_item_as_its_own_port_and_reads_back() -> None:
+    request = {
+        "inputs": {"code": {"type": "folder"}, "helper": {"type": "file"}},
+        "steps": [
+            {
+                "id": "a",
+                "use": "unicon/exec",
+                "with": {
+                    "program": ["${{ inputs.code }}", "${{ inputs.helper }}"],
+                    "language": "python",
+                },
+            },
+            {
+                "id": "b",
+                "use": "unicon/exec",
+                "with": {
+                    "programs": {
+                        "p": {"program": ["${{ workflow.p/ }}", "${{ steps.a.output }}"]},
+                    },
+                },
+            },
+        ],
+    }
+    files = workflow_files(request, MAIN_FACTS)
+    one, several = _prep(_jobs(files[MAIN_FILE])["a"]), _prep(_jobs(files[MAIN_FILE])["b"])
+    assert (one["PORT_program/0"], one["PORT_program/1"]) == (
+        "${{ inputs.code }}",
+        "${{ inputs.helper }}",
+    )
+    assert "PORT_program" not in one
+    assert several["PORT_programs/p/program/0"] == '{"workflow": "/p/"}'
+    assert several["PORT_programs/p/program/1"] == (
+        '{"step": "${{ inputs.prefix }}a", "output": "output"}'
+    )
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
+
+
+def test_data_named_by_digits_reads_back_as_named_files() -> None:
+    request = {
+        "inputs": {"a": {"type": "file"}, "b": {"type": "file"}},
+        "steps": [
+            {
+                "id": "a",
+                "use": "unicon/exec",
+                "with": {
+                    "program": ["${{ workflow.p/ }}"],
+                    "language": "python",
+                    "data": {"0": "${{ inputs.a }}", "1": "${{ inputs.b }}"},
+                },
+            },
+        ],
+    }
+    files = workflow_files(request, MAIN_FACTS)
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
+
+
+def test_data_named_environment_reads_back_and_only_the_lock_port_is_dropped() -> None:
+    request = {
+        "inputs": {"a": {"type": "file"}},
+        "steps": [
+            {
+                "id": "a",
+                "use": "unicon/exec",
+                "with": {
+                    "program": ["${{ workflow.p/ }}"],
+                    "language": "python",
+                    "data": {"environment": "${{ inputs.a }}"},
+                },
+            },
+        ],
+    }
+    files = workflow_files(request, MAIN_FACTS)
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
+
+
 def test_a_version_may_not_pass_its_own_files_to_a_box() -> None:
     request = {
         "steps": [{"id": "box", "use": "acme/inner@v1", "with": {"d": "${{ workflow.d/ }}"}}]
     }
     problems = version_problems(request, frozenset({"acme/inner@v1"}))
     assert [problem["path"] for problem in problems] == [("steps", 0, "with", "d")]
+
+
+def test_a_version_may_not_pass_its_own_files_to_a_box_inside_a_list() -> None:
+    given = {"d": ["${{ inputs.code }}", "${{ workflow.d/ }}"]}
+    request = {"steps": [{"id": "box", "use": "acme/inner@v1", "with": given}]}
+    problems = version_problems(request, frozenset({"acme/inner@v1"}))
+    assert [problem["path"] for problem in problems] == [("steps", 0, "with", "d", 1)]
 
 
 def test_a_tasks_facts_come_from_its_plan_and_task_yaml_holds_none_of_grade_yml() -> None:
@@ -555,17 +726,36 @@ def test_task_files_over_what_one_checkout_takes_together_are_refused() -> None:
     assert problems == [{"path": ("checks", 0, "submit"), "message": FILES_TOO_LARGE}]
 
 
-def test_the_lock_is_a_task_file_every_call_and_exec_step_reads() -> None:
-    request, facts = _classic_task()
-    lock = {"version": 1, "prefix": "/opt/unicon", "platforms": {}}
-    files = _built(request, replace(facts, lock=lock))
-    assert exact_json.loads(files[LOCK_FILE]) == lock
-    assert _jobs(files[GRADE_PATH])["grade"]["with"]["environment"] == '{"task": "/lock.json"}'
-    assert _prep(_jobs(files[SAVE_PATH])["build-compare"])["PORT_environment"] == (
-        '{"task": "/lock.json"}'
+def test_the_lock_is_a_task_file_and_each_exec_step_reads_its_own_set() -> None:
+    """A build of the workflow's own program reads the workflow's set, keyed
+    by what it asks for, and no call passes the lock."""
+    request, files = classic_task("Sum of Two")
+    plan, task = _planned(request, files)
+    python = LanguageLock(asked={}, picked="python 3.13", fingerprint="f")
+    lock = EnvironmentLock(
+        sets={
+            key: {platform: {"python": python} for platform in PLATFORMS}
+            for key in (TASK_SET, own_set(None))
+        }
     )
-    assert read_task(files[TASK_FILE], files[LOCK_FILE]).lock == lock
-    assert LOCK_FILE not in _built(*_classic_task())
+    facts = task_facts(
+        with_environment(plan, lock, task.entrant),
+        task,
+        workflow=WORKFLOW,
+        declarations=CLASSIC["inputs"],
+        pins=(WORKFLOW,),
+        exec_use=EXEC,
+        lock=lock,
+        results_origin="http://machines.test:3900",
+    )
+    built = _built(request, facts)
+    assert exact_json.loads(built[LOCK_FILE]) == lock.model_dump(mode="json")
+    assert "environment" not in _jobs(built[GRADE_PATH])["grade"]["with"]
+    assert _prep(_jobs(built[SAVE_PATH])["build-compare"])["PORT_environment"] == (
+        exact_json.dumps({"task": "/lock.json", "set": own_set(None)})
+    )
+    assert read_task(built[TASK_FILE], built[LOCK_FILE]).lock == lock.model_dump(mode="json")
+    assert LOCK_FILE not in _built(request, replace(facts, lock=None))
 
 
 @pytest.mark.parametrize(
@@ -627,11 +817,7 @@ def test_every_file_runs_our_actions_at_main_and_mints_no_token() -> None:
         assert b"retention-days" not in content
         assert b"container:\n      image" not in content
         for uses in _uses(load_yaml(content)):
-            assert (
-                uses.endswith("@main")
-                or uses.startswith("docker://")
-                or "/.forgejo/workflows/main.yml@" in uses
-            ), uses
+            assert uses.endswith("@main") or "/.forgejo/workflows/main.yml@" in uses, uses
 
 
 @pytest.mark.parametrize(
@@ -658,3 +844,39 @@ def test_a_text_reads_back_as_text_in_yaml_1_1_and_1_2(value: str) -> None:
     assert load_yaml(written) == {"value": value}
     assert yaml.safe_load(written) == {"value": value}
     assert written.isascii()
+
+
+def test_a_workflows_packages_are_kept_and_key_its_own_programs_set() -> None:
+    environment = {"python": {"packages": ["six"]}}
+    request = {
+        "environment": environment,
+        "steps": [
+            {
+                "id": "a",
+                "use": "unicon/exec",
+                "with": {"program": ["${{ workflow.check/ }}"], "language": "python"},
+            }
+        ],
+    }
+    files = workflow_files(request, MAIN_FACTS)
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
+    assert exact_json.loads(_prep(_jobs(files[MAIN_FILE])["a"])["PORT_environment"]) == {
+        "task": "/lock.json",
+        "set": own_set(Environment.model_validate(environment)),
+    }
+
+
+def test_a_draft_whose_environment_is_not_valid_gives_its_own_programs_no_lock() -> None:
+    request = {
+        "environment": {"python": {"packages": "six"}},
+        "steps": [
+            {
+                "id": "a",
+                "use": "unicon/exec",
+                "with": {"program": ["${{ workflow.check/ }}"], "language": "python"},
+            }
+        ],
+    }
+    files = workflow_files(request, MAIN_FACTS)
+    assert "PORT_environment" not in _prep(_jobs(files[MAIN_FILE])["a"])
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request

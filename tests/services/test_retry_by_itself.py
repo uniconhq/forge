@@ -141,7 +141,7 @@ async def test_a_second_failure_waits_for_staff_and_reads_as_delayed(
     ]
     told = await _told(setup, entered)
     assert (told.attempt, told.status, told.reason) == (2, SubmissionState.DELAYED, None)
-    assert [run["verdict"] for run in told.runs] == ["system_error"]
+    assert [(run["reports"], run["texts"]) for run in told.runs] == [([], {})]
     observer = await organiser(setup, acme.fake, 7, Scope("acme", "spring"), Role.OBSERVER)
     assert (await gradings.queue_depth(setup, observer, SPRING)).failed == 1
     # Reading it again starts nothing more.

@@ -76,28 +76,26 @@ leaderboards:
 """
 """A leaderboard reading which of sum's submissions an entrant marks."""
 
-PASSED = {"block": "sum", "over": {"runs": "all"}, "of": {"run": ["all", "passed"]}}
-"""A value of sum's counting its runs passed, shown once the task closes."""
+TOTAL = {"block": "sum", "over": {"runs": "all"}, "of": {"run": ["all", "score"]}}
+"""A value of sum's adding its runs' scores, shown once the task closes."""
 
 
-def _result(verdict: str) -> dict[str, Any]:
+def _result(score: int) -> dict[str, Any]:
     return {
         "schema_version": 6,
         "runs": [
             {
                 "id": run_id_of(canonical({"input": "1.in", "answer": "1.ans"})),
                 "key": {"input": "1.in", "answer": "1.ans"},
-                "verdict": verdict,
-                "passed": 1 if verdict == "accepted" else 0,
-                "reports": {},
+                "reports": {"score": score},
                 "texts": {},
             }
         ],
     }
 
 
-RESULT = _result("wrong_answer")
-EVERY_RUN = _result("accepted")
+RESULT = _result(0)
+EVERY_RUN = _result(1)
 
 
 def contest(extra: str = "", entry: str = "") -> str:
@@ -120,11 +118,11 @@ async def _save(
     return await prepared(setup, acme.ada, task, result)
 
 
-async def _passed_after_deadline(setup: Setup, acme: Acme, task: TaskId) -> Published:
-    """sum with a value `passed` it shows once it closes."""
+async def _total_after_deadline(setup: Setup, acme: Acme, task: TaskId) -> Published:
+    """sum with a value `total` it shows once it closes."""
     request = load_mapping("task.yaml", await head_request(setup, task))
-    request["scoring"]["values"]["passed"] = PASSED
-    request["scoring"]["show"]["after_deadline"] = {"values": ["passed"]}
+    request["scoring"]["values"]["total"] = TOTAL
+    request["scoring"]["show"]["after_deadline"] = {"values": ["total"]}
     saved = await _save(setup, acme, task, {"task.yaml": request_text(request)})
     assert isinstance(saved, Published), saved
     await checked(setup, task)
@@ -165,7 +163,7 @@ async def ranked(setup: Setup, acme: Acme, entered: Entered, clock: FakeClock) -
     at 12:00, fails its run; the second, at 12:01, passes it.
     """
     await write_contest(acme.fake, contest(LEADERBOARDS))
-    await _passed_after_deadline(setup, acme, entered.task)
+    await _total_after_deadline(setup, acme, entered.task)
     first = await _submit(setup, acme, entered, "key-0001-aaaa")
     await _graded(setup, first, RESULT)
     clock.advance(timedelta(minutes=1))
@@ -298,7 +296,7 @@ async def test_an_organiser_reads_a_value_its_entrant_is_shown_only_after_the_cl
     assert seen.grading.status is GradingStatus.DONE
     assert own.grading.status is SubmissionState.GRADED
     seen_values = {value.name: value for value in seen.grading.run_values}
-    assert (seen_values["passed"].number, seen_values["passed"].show) == (
+    assert (seen_values["total"].number, seen_values["total"].show) == (
         Fraction(0),
         "after_deadline",
     )

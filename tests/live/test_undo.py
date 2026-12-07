@@ -1,10 +1,9 @@
 """Undoing a create that failed, against the real Forgejo. The
-removals the undo uses: a service account is refused deletion while it is in
-its place in the org and deleted once it has left it; an org goes with its
-teams and hook once it holds no repository, and an org's address never
-reaches a person; a contest or a task goes with its own teams and leaves the
-contest's. Then the whole thing over a `Setup`: an org whose commit fails
-after every step leaves no org or account behind, and a task whose
+removals the undo uses: an org goes with its teams and hook once it holds
+no repository, and an org's address never reaches a person; a contest or a
+task goes with its own teams and leaves the contest's. Then the whole thing
+over a `Setup`: an org whose commit fails after every step leaves no org
+behind, and a task whose
 commit fails leaves no repository or team, and its contest's
 `contest.yaml` as it was. Everything made is removed afterwards.
 """
@@ -46,7 +45,6 @@ def org(admin: httpx.Client, stamp: str) -> Iterator[str]:
     name = f"live-undo-{stamp}"
     yield name
     delete_org(admin, name)
-    delete_user(admin, f"unicon-ci-{name}")
 
 
 @pytest.fixture
@@ -61,7 +59,7 @@ def _team_names(admin: httpx.Client, org: str) -> set[str]:
     return {str(team["name"]) for team in teams}
 
 
-async def test_an_org_and_its_service_account_are_removed_in_turn(
+async def test_an_org_is_removed_with_its_teams_and_hook(
     forge: ForgejoForge, admin: httpx.Client, org: str, person: dict[str, Any]
 ) -> None:
     await forge.orgs.create_org(OrgId(org), description="Live undo")
@@ -71,25 +69,12 @@ async def test_an_org_and_its_service_account_are_removed_in_turn(
         OrgId(org), url=f"http://backend/api/v1/events/forge/{org}", secret="live-secret"
     )
     await forge.orgs.grant_role(int(person["id"]), Scope(org), Role.ADMIN)
-    account = await forge.identity.create_user(
-        f"unicon-ci-{org}",
-        f"unicon-ci-{org}@unicon.invalid",
-        "live-" + secrets.token_urlsafe(12),
-        must_change_password=False,
-    )
-    await forge.orgs.ensure_account_membership(OrgId(org), account.id)
 
-    with pytest.raises(Rejected):
-        await forge.identity.delete_user(account.id)
-    await forge.orgs.remove_account_membership(OrgId(org), account.id)
-    await forge.orgs.remove_account_membership(OrgId(org), account.id)
-    await forge.identity.delete_user(account.id)
     await forge.orgs.delete_org(OrgId(org))
     await forge.orgs.delete_org(OrgId(org))
     await forge.orgs.delete_org(OrgId(str(person["login"])))
 
     assert admin.get(f"/api/v1/orgs/{org}").status_code == 404
-    assert admin.get(f"/api/v1/users/unicon-ci-{org}").status_code == 404
     assert admin.get(f"/api/v1/users/{person['login']}").status_code == 200
     teams = admin.get("/api/v1/user/teams", params={"sudo": person["login"]}).json()
     assert all(team["organization"]["username"] != org for team in teams)
@@ -136,7 +121,6 @@ def made_org(admin: httpx.Client, stamp: str) -> Iterator[str]:
     name = f"live-undone-{stamp}-{secrets.token_hex(2)}"
     yield name
     delete_org(admin, name)
-    delete_user(admin, f"unicon-ci-{name}")
 
 
 async def _signed_in(setup: Setup, admin: httpx.Client, person: dict[str, Any]) -> Session:
@@ -169,7 +153,6 @@ async def test_an_org_whose_commit_fails_leaves_nothing_at_the_forge(
     monkeypatch.undo()
 
     assert admin.get(f"/api/v1/orgs/{made_org}").status_code == 404
-    assert admin.get(f"/api/v1/users/unicon-ci-{made_org}").status_code == 404
 
     made = await orgs.create(live_setup, session, OrgId(made_org), description="Live undo")
     assert made.name == made_org

@@ -1,7 +1,8 @@
 """The types a value has wherever it appears, a workflow input, a run's field,
 a primitive's port or a form field (TASK-FORMAT.md section 0): `text`,
-`number`, `boolean`, `enum`, `file` and `folder`. `outcome` is the one more
-type a primitive's output port may have, and nothing else. A contract 6
+`number`, `boolean`, `enum`, `file` and `folder`. `outcome`, one word of a
+list, each with a colour, is the one more type a primitive's output, a
+manifest's value and a run's column from them may have. A contract 6
 primitive's input port may also be `named_files`, `programs` or `links`
 (`PORT_TYPES`), which no workflow input, run's field or form field takes:
 they read only `VALUE_TYPES`.

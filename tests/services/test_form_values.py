@@ -131,6 +131,7 @@ async def test_a_manager_may_not_change_an_admin_only_key_by_values(
 async def test_an_observer_reads_and_may_not_save(
     setup: Setup, acme: Acme, sum_task: TaskId
 ) -> None:
+    acme.fake.add_user(9, "carol")
     await acme.fake.orgs.grant_role(9, Scope("acme", "spring"), Role.OBSERVER)
     observer = await organiser(setup, acme.fake, 9, Scope("acme", "spring"), Role.OBSERVER)
 

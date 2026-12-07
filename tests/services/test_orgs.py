@@ -1,11 +1,11 @@
-"""Creating an org makes everything it needs before the request answers; its
-name leaves room for its service account's; a failure at any step fails the
-request, records nothing, removes what the earlier steps made at the forge
-and the CI, and leaves the name free for the next try, and so does a commit
-that fails after every step; a removal that fails is logged and the step's
-own error is raised; the service account's password is never written or
-logged; the setting closes creation to everyone but the operator; and an
-org's admin, not its manager, changes what the org says about itself.
+"""Creating an org makes everything it needs before the request answers; a
+failure at any step fails the request, records nothing, removes what the
+earlier steps made at the forge, and leaves the name free for the next try,
+and so does a commit that fails after every step; a removal that fails is
+logged and the step's own error is raised; the org's event secret is
+written only as ciphertext and never logged; the setting closes creation to
+everyone but the operator; and an org's admin, not its manager, changes
+what the org says about itself.
 """
 
 import logging
@@ -33,7 +33,7 @@ from forge.domain.sessions import Session
 from forge.log import JsonFormatter
 from forge.runtime.context import Context
 from forge.runtime.setup import Setup
-from forge.services import access, making, names, org_accounts, orgs, sessions
+from forge.services import access, making, names, org_rows, orgs, sessions
 from forge.settings import Settings
 from forge.testing import APP_URL, CALLBACK_PATH, FORGE_URL, FakeClock, logged
 from tests.services.conftest import forge_state
@@ -45,13 +45,8 @@ STEPS = [
     ("orgs", "create_thread_labels"),
     ("orgs", "create_event_push"),
     ("orgs", "grant_role"),
-    ("identity", "create_user"),
-    ("orgs", "ensure_account_membership"),
-    ("identity", "mint_token"),
-    ("grading", "set_up_org"),
 ]
 OPERATIONS = [operation for _, operation in STEPS]
-REMOVALS = ["tear_down_org", "remove_account_membership", "delete_user", "delete_org"]
 
 
 @pytest.fixture
@@ -65,7 +60,7 @@ async def ada(setup: Setup, fake: FakeForge) -> Session:
 async def _nothing_recorded(setup: Setup, name: str) -> None:
     async with setup.unit_of_work() as ctx:
         assert await names.org_id(ctx, name) is None
-        assert await org_accounts.org_ids(ctx) == ()
+        assert await org_rows.org_ids(ctx) == ()
 
 
 async def test_create_makes_the_org_before_it_answers(
@@ -84,13 +79,8 @@ async def test_create_makes_the_org_before_it_answers(
     assert org.event_push[0] == f"{APP_URL}/api/v1/events/forge/acme"
     assert len(org.event_push[1]) >= 32
     assert 7 in org.roles[(Scope("acme"), Role.ADMIN)]
-    account = fake.state.user_named("unicon-ci-acme")
-    assert account.id in org.account_members
-    assert fake.ci.checkout_keys == {ACME: "unicon-ci-acme"}
     async with setup.unit_of_work() as ctx:
-        identity = await org_accounts.identity(ctx, ACME)
-    assert identity.org == "acme"
-    assert fake.state.tokens[identity.forge_token] == account.id
+        assert await org_rows.event_secret_of(ctx, ACME) == org.event_push[1].encode()
 
 
 async def test_a_second_create_of_the_same_name_is_a_conflict(setup: Setup, ada: Session) -> None:
@@ -170,7 +160,7 @@ async def test_with_creation_closed_only_the_operator_makes_an_org(
     assert made == Named(ACME, "acme")
     assert 8 in fake.state.orgs["acme"].roles[(Scope("acme"), Role.ADMIN)]
     async with closed_setup.unit_of_work() as ctx:
-        assert (await org_accounts.identity(ctx, ACME)).org == "acme"
+        assert await org_rows.org_ids(ctx) == (ACME,)
 
 
 async def test_the_operator_must_name_a_user_the_forge_knows(setup: Setup) -> None:
@@ -212,28 +202,25 @@ async def test_a_failure_at_any_step_removes_what_the_earlier_ones_made_and_the_
 
     assert made == Named(ACME, "acme")
     async with setup.unit_of_work() as ctx:
-        assert (await org_accounts.identity(ctx, ACME)).org == "acme"
+        assert await org_rows.org_ids(ctx) == (ACME,)
 
 
 async def test_the_org_is_undone_in_the_reverse_of_the_order_it_was_made(
     setup: Setup, fake: FakeForge, ada: Session, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def broken(*args: Any, **kwargs: Any) -> Any:
-        raise Unavailable("the CI went away")
+    async def broken(*args: Any, **kwargs: Any) -> Any:
+        raise Unavailable("the forge went away")
 
-    # Setting the org up at the CI, the last step, fails, so every step
-    # before it is torn down.
-    monkeypatch.setattr(fake.grading, "set_up_org", broken)
+    # Granting the first admin, the last step, fails, so the org goes, and
+    # with it everything made in it.
+    monkeypatch.setattr(fake.orgs, "grant_role", broken)
     with pytest.raises(Unavailable):
         await orgs.create(setup, ada, ACME, description="Acme")
 
-    assert fake.calls_to("create_user")
-    assert [call.operation for call in fake.calls if call.operation in REMOVALS] == REMOVALS
-    assert fake.calls_to("tear_down_org")[0].arguments == {"org": "acme"}
-    assert fake.ci.checkout_keys == {}
-    (deleted,) = fake.calls_to("delete_user")
-    assert deleted.arguments["user_id"] not in fake.state.users
-    assert fake.calls_to("delete_org")[0].arguments == {"name": "acme"}
+    assert fake.calls_to("create_event_push")
+    (deleted,) = fake.calls_to("delete_org")
+    assert deleted.arguments == {"name": "acme"}
+    assert "acme" not in fake.state.orgs
 
 
 async def test_an_error_that_is_not_the_forges_is_raised_as_it_is_and_still_undoes(
@@ -245,7 +232,7 @@ async def test_an_error_that_is_not_the_forges_is_raised_as_it_is_and_still_undo
     async def broken(*args: Any, **kwargs: Any) -> Any:
         raise bug
 
-    monkeypatch.setattr(fake.identity, "mint_token", broken)
+    monkeypatch.setattr(fake.orgs, "create_thread_labels", broken)
     with pytest.raises(RuntimeError) as failed:
         await orgs.create(setup, ada, ACME, description="Acme")
 
@@ -262,13 +249,13 @@ async def test_a_removal_that_fails_is_logged_and_the_steps_own_error_is_raised(
 ) -> None:
     caplog.set_level(logging.INFO)
 
-    def refused(*args: Any, **kwargs: Any) -> Any:
-        raise Rejected("the CI said no")
+    async def refused(*args: Any, **kwargs: Any) -> Any:
+        raise Rejected("the forge said no")
 
     async def down(*args: Any, **kwargs: Any) -> Any:
         raise Unavailable("the forge went away")
 
-    monkeypatch.setattr(fake.grading, "set_up_org", refused)
+    monkeypatch.setattr(fake.orgs, "grant_role", refused)
     monkeypatch.setattr(fake.orgs, "delete_org", down)
     with pytest.raises(Rejected) as failed:
         await orgs.create(setup, ada, ACME, description="Acme")
@@ -284,33 +271,7 @@ async def test_a_removal_that_fails_is_logged_and_the_steps_own_error_is_raised(
     )
     assert logged(caplog, "orgs.undone") == []
     assert "acme" in fake.state.orgs
-    assert all(user.username != "unicon-ci-acme" for user in fake.state.users.values())
-    assert fake.ci.checkout_keys == {}
     await _nothing_recorded(setup, "acme")
-
-
-async def test_a_ci_set_up_that_cannot_be_undone_is_logged_by_the_orgs_name(
-    setup: Setup,
-    fake: FakeForge,
-    ada: Session,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    caplog.set_level(logging.INFO)
-
-    def refused(*args: Any, **kwargs: Any) -> Any:
-        raise Rejected("the CI said no")
-
-    async def down(*args: Any, **kwargs: Any) -> Any:
-        raise Unavailable("the CI went away")
-
-    monkeypatch.setattr(fake.grading, "set_up_org", refused)
-    monkeypatch.setattr(fake.grading, "tear_down_org", down)
-    with pytest.raises(Rejected):
-        await orgs.create(setup, ada, ACME, description="Acme")
-
-    (left,) = logged(caplog, "orgs.undo_left")
-    assert (left["kind"], left["key"]) == ("ci_org", "acme")
 
 
 async def test_a_commit_that_fails_after_every_step_removes_what_they_made(
@@ -326,36 +287,30 @@ async def test_a_commit_that_fails_after_every_step_removes_what_they_made(
         await orgs.create(setup, ada, ACME, description="Acme")
     monkeypatch.undo()
 
-    assert fake.calls_to("set_up_org")
+    assert fake.calls_to("grant_role")
     assert forge_state(fake) == before
     await _nothing_recorded(setup, "acme")
 
 
-async def test_the_service_accounts_password_is_never_written_or_logged(
+async def test_the_orgs_event_secret_is_written_only_as_ciphertext_and_never_logged(
     setup: Setup, fake: FakeForge, ada: Session, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.DEBUG)
     await orgs.create(setup, ada, ACME, description="Acme")
-    account = fake.state.user_named("unicon-ci-acme")
-    password = fake.state.passwords[account.id]
-    assert len(password) >= 24
+    event_push = fake.state.orgs["acme"].event_push
+    assert event_push is not None
+    secret = event_push[1]
 
     formatter = JsonFormatter()
     written = "\n".join(formatter.format(record) for record in caplog.records)
-    assert password not in written
-    assert all(password not in str(call.arguments) for call in fake.calls)
+    assert secret not in written
 
     async with setup.unit_of_work() as ctx:
-        identity = await org_accounts.identity(ctx, ACME)
-        rows = (await ctx.db.execute(text("select * from org_accounts"))).mappings().all()
+        rows = (await ctx.db.execute(text("select * from orgs"))).mappings().all()
     (row,) = rows
     for value in row.values():
         blob = value if isinstance(value, bytes) else str(value).encode()
-        assert password.encode() not in blob
-        assert identity.forge_token.encode() not in blob
-    assert row["username"] == "unicon-ci-acme"
-    assert row["forge_user_id"] == account.id
-    assert fake.ci.checkout_keys == {ACME: "unicon-ci-acme"}
+        assert secret.encode() not in blob
 
 
 async def _organiser(
@@ -426,24 +381,6 @@ async def test_an_admin_of_one_contest_does_not_update_the_org(
 
     with pytest.raises(Forbidden):
         await orgs.update(ctx, contest_admin, ACME, description="Mine now")
-
-
-async def test_a_service_account_name_someone_else_took_is_refused_and_not_adopted(
-    setup: Setup, fake: FakeForge, ada: Session
-) -> None:
-    squatter = fake.add_user(40, "Unicon-CI-acme")
-    fake.state.passwords[squatter.id] = "the squatter's own"
-
-    with pytest.raises(Conflict):
-        await orgs.create(setup, ada, ACME, description="Acme")
-
-    await _nothing_recorded(setup, "acme")
-    assert fake.state.users[squatter.id] == squatter
-    assert fake.state.passwords[squatter.id] == "the squatter's own"
-    assert fake.calls_to("set_password") == []
-    assert fake.calls_to("ensure_account_membership") == []
-    assert fake.calls_to("delete_user") == []
-    assert "acme" not in fake.state.orgs
 
 
 async def test_a_name_someone_took_between_the_check_and_the_step_is_refused(

@@ -5,26 +5,27 @@ and what the check learns that a task's save and the planner read after it.
 Every step uses a contract 6 primitive. Each port is given a value of its
 type under the two widenings, and the ports of these shapes take their own:
 
-- a `named_files` port, a mapping of names to files, each name a file name
-  (no leading `.`, no `/`), among the port's `names` when it has any, and
-  given once among the program's named files;
+- a port that takes several values (`many`), a list of one or more;
+- a `named_files` port, a mapping of names to files or folders, each name a
+  file name (no leading `.`, no `/`);
 - a `programs` port, a mapping of one to eight program names to each
   program's ports, typed against what the port declares;
 - a `links` port, a list of `"<from> -> <to>"` between programs given, none
-  to itself and none twice, and no named file called like a pipe.
+  to itself and none twice.
 
 `${{ workflow.<path> }}` is a file of the workflow at the commit the version
 names, or a folder when it ends in `/`; it must be there, and be what the
 port takes. A step whose primitive has `outputs_from: manifest` gives the
-reports of the `program.yaml` on its `manifest` port as outputs too, and
-under `outputs_from: programs` each program's outputs and reports are
-`<name>.<output>`; a program's reports there may be missing, since a
-program gives them only on its own verdict of `0` and the step is accepted
-whatever it says. A manifest that is a file of the workflow is read here,
+values of the `program.yaml` on its `manifest` port as outputs too, and
+under `outputs_from: programs` each program's outputs and values are
+`<name>.<output>`; a program's values there may be missing, since they
+are read however it ended. A step's `outcome` is forge's own, how it reads
+the step's ending, so neither a later step nor a workflow output reads it:
+they read `ended`. A manifest that is a file of the workflow is read here,
 with the names the primitive keeps for itself refused; one from an input is
-known only once a task fills that input with one of its files, so what reads
-it is recorded (`Deferred`) for the task's save; one from a step is never
-known at a save, and is refused.
+known only once a task fills that input with one of its files, so what
+reads it is recorded (`Deferred`) for the task's save; one from a step is
+never known at a save, and is refused.
 
 What a number means comes from the declaration or the manifest that made
 it, so a report gives it on unchanged (`ResolvedReport.meaning`). Which
@@ -32,17 +33,11 @@ inputs are the entrant's is the task's, so for each program a step runs, the
 check records which workflow inputs reach its `runs: true` ports, directly
 or through any port of an earlier step (`Program.controlled_by`), program by
 program inside a programs port, so the entrant's code reaching one program
-does not mark another's reports. A manifest program's verdict decides its
-step's outcome, and its `REPORT_TEXTS` are outputs too, so the same inputs
-are recorded for those (`ResolvedStep.verdict_self_reported_by`,
-`RunWorkflowCheck.verdict_self_reported_by`, `ResolvedReport.written_by`).
-A task's save marks a report, or the run's `verdict` and `passed`,
-self-reported when an entrant input is among them, and refuses an
-entrant-controlled manifest program where the primitive has no
-`self_reported` port to say so. It also compares what this check could not:
-a manifest program's time limit against each program's given no manifest,
-when one is an input (`TimeLimitOrder`), and every input that raises a limit
-or reaches a secret port (`InputUse`).
+does not mark another's reports. A task's save marks a report
+self-reported when an entrant input is among them. It
+also compares what this check could not: a manifest program's wall time
+limit against each program's given no manifest, when one is an input
+(`TimeLimitOrder`), and every input that raises a limit (`InputUse`).
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -57,6 +52,7 @@ from forge.domain.port_values import (
     Refused,
     check_value_fits_port,
     literal_or_reference,
+    scalar_to_text,
     type_in_words,
 )
 from forge.domain.primitives import (
@@ -68,6 +64,7 @@ from forge.domain.primitives import (
     PROGRAM_NAME,
     PROGRAMS,
     WALL_CLOCK,
+    DefaultFrom,
     FromInput,
     FromMax,
     FromSum,
@@ -83,8 +80,6 @@ from forge.domain.program_manifest import (
 )
 from forge.domain.types import Type
 from forge.domain.workflow_definition import (
-    SELF_REPORTED,
-    SELF_REPORTED_GIVEN,
     BadReference,
     Reference,
     RunOutput,
@@ -100,13 +95,10 @@ from forge.domain.yaml_models import (
     path_text,
 )
 
-TIME_LIMIT = "time_limit"
-REPORT_TEXTS = ("label", "message", "staff_message")
-"""What a program given a manifest writes in its report folder beside its
-verdict and reports, each an output of `exec` of its name."""
-STAFF_OUTPUTS = ("staff_message", "extras")
-"""The outputs only staff see (SIMPLER-CORE.md 13), which no report may
-name, since a report is shown to entrants as `show` lists it."""
+WALL_TIME_LIMIT = "wall_time_limit"
+OUTCOME = "outcome"
+"""The output whose word forge reads as how an item ended."""
+WALL_LEFT_OUT = "a wall time limit left out is twice the CPU limit and a second"
 MANIFEST_FROM_STEP = (
     "A manifest must be known when the workflow or the task is saved, and a step's output "
     "is known only when it runs. Give a file of the workflow, such as "
@@ -134,8 +126,8 @@ class WorkflowFiles:
 class WorkflowManifest:
     """A `program.yaml` on a manifest port that is a file of the workflow,
     at `path`, which the check reads: `program`, none when it does not read.
-    `own_names` are what no report of it may be called: the primitive's own
-    outputs and its report folder's.
+    `own_names` are what no value of it may be called: the primitive's own
+    outputs.
     """
 
     path: str
@@ -170,22 +162,18 @@ class Program:
     """What a step runs: the step's own program, `name` none, or one
     program of its programs port. `controlled_by` holds the workflow inputs
     that reach its `runs: true` ports, directly or through earlier steps;
-    `manifest` is its `program.yaml`, if it is given one; and
-    `self_reportable` says whether the primitive takes `self_reported` for
-    it, so whether a program the entrant controls may be given a manifest at
-    all.
+    and `manifest` is its `program.yaml`, if it is given one.
     """
 
     name: str | None
     controlled_by: frozenset[str]
     manifest: Manifest | None
-    self_reportable: bool
 
 
 @dataclass(frozen=True, slots=True)
 class ResolvedStep:
     """A step as the check resolved it: its declaration, every output a
-    later step or a report may read, a manifest's reports among them once
+    later step or a report may read, a manifest's values among them once
     read, keyed as a reference names them (`<program>.<output>` for one
     program), its own program and each program of its programs port.
     """
@@ -197,24 +185,12 @@ class ResolvedStep:
     program: Program
     programs: Mapping[str, Program]
 
-    @property
-    def verdict_self_reported_by(self) -> frozenset[str]:
-        """The workflow inputs whose being the entrant's lets the entrant's
-        code choose the step's outcome: those that reach a program given a
-        manifest, whose verdict file decides it.
-        """
-        found: frozenset[str] = frozenset()
-        for program in (self.program, *self.programs.values()):
-            if program.manifest is not None:
-                found |= program.controlled_by
-        return found
-
 
 @dataclass(frozen=True, slots=True)
 class ResolvedOutput:
     """An output of a workflow, resolved as the step and output it reads, the
     program when it is one program's output, the port, none while that output
-    is a report of a manifest the task gives, and the title and unit the
+    is a value of a manifest the task gives, and the title and unit the
     workflow gave it. A file is an output a box may give and is not a column.
     """
 
@@ -231,11 +207,9 @@ class ResolvedOutput:
 class ResolvedReport:
     """A report as the check resolved it: the step and output it reads, with
     the program it is one program's output of, the output's port, none
-    while it is a report of a manifest the task gives, the report's title
+    while it is a value of a manifest the task gives, the report's title
     and unit, and `made_by`, the program whose manifest declares it, none
-    for an output the primitive measured. `written_by` is the program given
-    a manifest whose report folder wrote one of `REPORT_TEXTS`, which no
-    manifest declares.
+    for an output the primitive measured.
     """
 
     name: str
@@ -246,16 +220,13 @@ class ResolvedReport:
     title: str | None
     unit: str | None
     made_by: Program | None
-    written_by: Program | None = None
 
     @property
     def self_reported_by(self) -> frozenset[str]:
         """The workflow inputs whose being the entrant's makes the report
-        self-reported (#504): those that reach the program whose report
-        folder wrote it.
+        self-reported (#504): those that reach the program that wrote it.
         """
-        program = self.made_by or self.written_by
-        return program.controlled_by if program is not None else frozenset()
+        return self.made_by.controlled_by if self.made_by is not None else frozenset()
 
     def meaning(self, use: str) -> ReportMeaning | None:
         """What the report means, the number's better and bounds from the
@@ -279,8 +250,8 @@ class ResolvedReport:
 
 @dataclass(frozen=True, slots=True)
 class Deferred:
-    """A reference to a report of a manifest the task gives, which only the
-    task's save can check: where it is, the step and program, the report's
+    """A reference to a value of a manifest the task gives, which only the
+    task's save can check: where it is, the step and program, the value's
     name, the port it feeds, none for a report of the workflow's, and
     whether that report gives a unit.
     """
@@ -288,39 +259,51 @@ class Deferred:
     path: Path
     step: str
     program: str | None
-    report: str
+    value: str
     port: Port | None
     unit: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class InputUse:
-    """One place a workflow input is given: its path, the port, and whether
-    that port raises a limit. A task's save reads these to refuse an
-    entrant input that raises a limit, and a secret given to a port that is
-    not a secret one.
+    """One place a workflow input is given: its path, and whether the port
+    raises a limit. A task's save reads these to refuse an entrant input
+    that raises a limit.
     """
 
     path: Path
-    port: Port
     raises_limit: bool
 
 
 @dataclass(frozen=True, slots=True)
+class WallLimit:
+    """A program's wall time limit: `limit`, a number or the id of the
+    input that gives it, and with `rule` the input the wall port's
+    `default_from` reads, the wall limit following from it.
+    """
+
+    limit: int | Decimal | str
+    rule: DefaultFrom | None
+
+    def seconds(self, limit: int | Decimal) -> int | Decimal:
+        """The wall time limit when `limit` is the number."""
+        return limit if self.rule is None else limit * self.rule.scale + self.rule.add
+
+
+@dataclass(frozen=True, slots=True)
 class TimeLimitOrder:
-    """A program given a manifest, `longer`, must have a longer time limit
-    than `shorter`, another program of its step, so another program's wall
-    clock, twice its time limit and a second, runs out first when they wait
-    on each other. Recorded where one of the two is an input, each limit
-    being a number or an input's id, for the task's save to compare.
+    """A program given a manifest, `longer`, must have a longer wall time
+    limit than `shorter`, another program of its step, so the other's wall
+    clock runs out first when they wait on each other. Recorded where one
+    of the two is an input, for the task's save to compare.
     """
 
     path: Path
     step: str
     longer: str
-    longer_limit: int | Decimal | str
+    longer_limit: WallLimit
     shorter: str
-    shorter_limit: int | Decimal | str
+    shorter_limit: WallLimit
 
 
 @dataclass(frozen=True, slots=True)
@@ -338,17 +321,6 @@ class RunWorkflowCheck:
     deferred: list[Deferred]
     time_limits: list[TimeLimitOrder]
     outputs: dict[str, ResolvedOutput]
-
-    @property
-    def verdict_self_reported_by(self) -> frozenset[str]:
-        """The workflow inputs whose being the entrant's makes the run's
-        `verdict`, and so `passed`, self-reported: the run's verdict is the
-        first step's outcome that is not `accepted`, so any step's.
-        """
-        found: frozenset[str] = frozenset()
-        for step in self.steps.values():
-            found |= step.verdict_self_reported_by
-        return found
 
 
 def manifest_paths(workflow: RunWorkflow) -> set[str]:
@@ -429,21 +401,11 @@ def check_run_workflow(
 
 @dataclass(frozen=True, slots=True)
 class _Pending:
-    """An output that is a report of a manifest not read yet."""
+    """An output that is a value of a manifest not read yet."""
 
     step: str
     program: str | None
-    report: str
-
-
-@dataclass
-class _Values:
-    """What one program's ports were given, as the check reads them back:
-    the files it names, and its manifest.
-    """
-
-    file_names: set[str] = field(default_factory=set)
-    manifest: Manifest | None = None
+    value: str
 
 
 class _Checker:
@@ -491,7 +453,7 @@ class _Checker:
         for name, port in box.inputs.items():
             if name not in box.given:
                 continue
-            self._value((*at, name), box.given[name], port, False, set())
+            self._value((*at, name), box.given[name], port, False)
 
     def step(self, where: Path, step_id: str, use: str, given: Mapping[str, Any]) -> None:
         declaration = self.primitives.get(use)
@@ -512,56 +474,47 @@ class _Checker:
         self._ports(at, use, declaration.inputs, given)
         raised = {
             source.input
-            for source in declaration.limits_from.values()
-            if isinstance(source, FromInput)
+            for sources in declaration.limits_from.values()
+            for source in sources
+            if isinstance(source, FromInput) and source.values is None
         }
-        own = _Values()
-        program_values: dict[str, _Values] = {}
+        own_manifest: Manifest | None = None
+        manifests: dict[str, Manifest | None] = {}
         given_programs: dict[str, Mapping[str, Any]] = {}
         links: tuple[Path, object] | None = None
         for name, raw in given.items():
             port = declaration.inputs.get(name)
-            if port is None or name == SELF_REPORTED:
+            if port is None:
                 continue
             if port.type is Type.PROGRAMS:
                 over = {
                     source.program_input
-                    for source in declaration.limits_from.values()
-                    if isinstance(source, FromSum | FromMax)
+                    for sources in declaration.limits_from.values()
+                    for source in sources
+                    if isinstance(source, FromSum | FromMax) and source.values is None
                 }
-                given_programs = self._programs((*at, name), use, port, raw, over, program_values)
+                given_programs = self._programs((*at, name), use, port, raw, over, manifests)
             elif port.type is Type.LINKS:
                 links = ((*at, name), raw)
             elif name == MANIFEST and declaration.outputs_from == "manifest":
                 own_names = EXEC_OWN_NAMES | set(declaration.outputs)
-                own.manifest = self._manifest((*at, name), raw, port, own_names)
+                own_manifest = self._manifest((*at, name), raw, port, own_names)
             else:
-                self._value((*at, name), raw, port, name in raised, own.file_names)
+                self._value((*at, name), raw, port, name in raised)
         programs_port = declaration.inputs.get(PROGRAMS)
         if links is not None:
             names = set(given_programs) if given_programs or PROGRAMS not in given else None
-            found = self._links(*links, names)
-            self._pipes(at, found, program_values)
+            self._links(*links, names)
         if programs_port is not None:
             self._time_limits((*at, PROGRAMS), step_id, programs_port, given_programs)
         self.reached[step_id] = frozenset(self._inputs_in(given.values()))
         runs = [raw for name, raw in given.items() if _runs(declaration.inputs.get(name))]
-        program = Program(
-            None,
-            frozenset(self._inputs_in(runs)),
-            own.manifest,
-            SELF_REPORTED in declaration.inputs,
-        )
+        program = Program(None, frozenset(self._inputs_in(runs)), own_manifest)
         programs: dict[str, Program] = {}
         for name, values in given_programs.items():
             inner = (programs_port.inputs or {}) if programs_port is not None else {}
             runs = [raw for key, raw in values.items() if _runs(inner.get(key))]
-            programs[name] = Program(
-                name,
-                frozenset(self._inputs_in(runs)),
-                program_values[name].manifest,
-                SELF_REPORTED in inner,
-            )
+            programs[name] = Program(name, frozenset(self._inputs_in(runs)), manifests.get(name))
         self.steps[step_id] = ResolvedStep(
             step_id,
             use,
@@ -574,20 +527,20 @@ class _Checker:
     def _ports(
         self, at: Path, use: str, ports: Mapping[str, Port], given: Mapping[str, Any]
     ) -> None:
-        from forge.domain.run_plan.records import implicit_inputs
+        from forge.domain.run_plan.records import EXEC_IMPLICIT
 
         # A program's settings are read as YAML wrote them, so a key may be a
         # number or nothing, which is no input's name and sorts with no text.
         for name in given:
-            if name in implicit_inputs(use):
+            if name in EXEC_IMPLICIT:
                 self.refuse((*at, name), "The task's lock supplies this input; leave it unwired.")
             if not isinstance(name, str):
                 self.refuse((*at, str(name)), f"{name!r} is not an input's name. Remove it.")
-        unknown = {name for name in given if isinstance(name, str)} - set(ports) - {SELF_REPORTED}
+        unknown = {name for name in given if isinstance(name, str)} - set(ports)
         for name in sorted(unknown):
             self.refuse((*at, name), f"{use} has no input called {name}. Remove it.")
         for name, port in ports.items():
-            if name in implicit_inputs(use):
+            if name in EXEC_IMPLICIT:
                 continue
             if not port.optional and name not in given:
                 self.refuse((*at, name), f"{use} needs a value for its input {name}.")
@@ -598,23 +551,35 @@ class _Checker:
         outputs = dict(declaration.outputs)
         manifest = program.manifest
         if isinstance(manifest, WorkflowManifest) and manifest.program is not None:
-            outputs.update(report_ports(manifest.program, every_optional=False))
+            outputs.update(value_ports(manifest.program, every_optional=False))
         held = declaration.inputs.get(PROGRAMS)
         for name, each in programs.items():
             for output, port in ((held.outputs or {}) if held is not None else {}).items():
                 outputs[f"{name}.{output}"] = port
             read = each.manifest.program if isinstance(each.manifest, WorkflowManifest) else None
             if read is not None:
-                for report, port in report_ports(read, every_optional=True).items():
-                    outputs[f"{name}.{report}"] = port
+                for value, port in value_ports(read, every_optional=True).items():
+                    outputs[f"{name}.{value}"] = port
         return outputs
 
-    def _value(
-        self, at: Path, raw: object, port: Port, raises_limit: bool, file_names: set[str]
-    ) -> None:
+    def _value(self, at: Path, raw: object, port: Port, raises_limit: bool) -> None:
+        if port.many:
+            if not isinstance(raw, list) or not raw:
+                self.refuse(
+                    at,
+                    "This takes several values, so give a list of one or more, such as "
+                    '["${{ inputs.code }}"].',
+                )
+                return
+            for index, each in enumerate(raw):
+                self._one((*at, index), each, port, raises_limit)
+            return
+        self._one(at, raw, port, raises_limit)
+
+    def _one(self, at: Path, raw: object, port: Port, raises_limit: bool) -> None:
         try:
             if port.type is Type.NAMED_FILES:
-                self._named_files(at, raw, port, file_names)
+                self._named_files(at, raw, port)
             else:
                 self._plain(at, raw, port, raises_limit)
         except Refused as refused:
@@ -627,11 +592,12 @@ class _Checker:
                 raise Refused(
                     "This value raises a limit, so it must be known when the task is saved."
                 )
-            if port.type not in (Type.TEXT, Type.NUMBER):
+            if port.type not in (Type.TEXT, Type.NUMBER, Type.ENUM):
                 raise Refused(
-                    f"This takes {type_in_words(port.type)}, and a report is a number or text."
+                    f"This takes {type_in_words(port.type)}, and a manifest's value is a number, "
+                    "text or an outcome."
                 )
-            self.deferred.append(Deferred(at, kind.step, kind.program, kind.report, port))
+            self.deferred.append(Deferred(at, kind.step, kind.program, kind.value, port))
             return
         if raises_limit and kind.source == "step":
             raise Refused("This value raises a limit, so it must be known when the task is saved.")
@@ -643,7 +609,7 @@ class _Checker:
             raise Refused("That input is optional, so it can be given only to an optional port.")
         check_value_fits_port(kind, port, raw)
         if given is not None:
-            self.uses.setdefault(given, []).append(InputUse(at, port, raises_limit))
+            self.uses.setdefault(given, []).append(InputUse(at, raises_limit))
 
     def _raw_kind(self, raw: object) -> tuple[Kind | _Pending, str | None]:
         """What `raw` is, and the input it gives, if any."""
@@ -668,12 +634,8 @@ class _Checker:
         step, port, _ = self._output(found)
         if port is None:
             return _Pending(step.id, found.program, found.output)
-        if port.type is Type.OUTCOME:
-            raise Refused(
-                "A step's outcome is read by Unicon itself, and cannot be given to another step."
-            )
-        options = frozenset(port.options) if port.options else None
-        return Kind(port.type, options, "step", port.optional)
+        words = frozenset(port.outcomes) if port.outcomes else None
+        return Kind(port.type, words, "step", port.optional)
 
     def _held(self, pin: int) -> WorkflowFiles | None:
         """The files of pin 0, the workflow being checked, or of pin k."""
@@ -702,16 +664,21 @@ class _Checker:
 
     def _output(self, found: Reference) -> tuple[ResolvedStep, Port | None, Program | None]:
         """The step and the port of the output `found` reads, none for a
-        report of a manifest not read yet, and the program whose manifest
+        value of a manifest not read yet, and the program whose manifest
         declares it, if any.
         """
-        step_id, name, report, output = found.name, found.program, found.output, found.port
-        assert report is not None and output is not None
+        step_id, name, value, output = found.name, found.program, found.output, found.port
+        assert value is not None and output is not None
         step = self.steps.get(step_id)
         if step_id in self.refused:
             raise Refused("")
         if step is None:
             raise Refused(f"There is no step called {step_id} before this one.")
+        if name is None and output == OUTCOME:
+            raise Refused(
+                f"How {step_id} ended is read as ${{{{ steps.{step_id}.ended }}}}; its outcome "
+                "is the platform's own."
+            )
         if name is not None and not (step.programs or PROGRAMS in step.declaration.inputs):
             raise Refused(f"The step {step_id} has no output called {output}.")
         program = step.programs.get(name) if name is not None else step.program
@@ -722,32 +689,30 @@ class _Checker:
         read = manifest.program if isinstance(manifest, WorkflowManifest) else None
         if port is not None:
             declared = (
-                read is not None
-                and report in read.reports
-                and output not in step.declaration.outputs
+                read is not None and value in read.values and output not in step.declaration.outputs
             )
             return step, port, program if declared else None
-        if manifest is not None and read is None and report not in manifest.own_names:
+        if manifest is not None and read is None and value not in manifest.own_names:
             return step, None, program
         if isinstance(manifest, WorkflowManifest):
             raise Refused(
                 f"The step {step_id} has no output called {output}: neither {step.use} gives "
-                f"it nor {manifest.path} reports it."
+                f"it nor {manifest.path} declares it."
             )
         if name is not None:
             raise Refused(
                 f"The step {step_id} has no output called {output}: {step.use} gives no "
-                f"{report} of a program, and {name} is given no manifest that reports one."
+                f"{value} of a program, and {name} is given no manifest that declares one."
             )
         raise Refused(f"The step {step_id} has no output called {output}.")
 
     # The ports only contract 6 has
 
-    def _named_files(self, at: Path, raw: object, port: Port, taken: set[str]) -> None:
+    def _named_files(self, at: Path, raw: object, port: Port) -> None:
         if not isinstance(raw, dict):
             raise Refused(
-                "Give the files as a mapping of the names the program sees them under to files, "
-                "such as input: ${{ inputs.input }}."
+                "Give the files as a mapping of the names the program sees them under to files "
+                "or folders, such as input: ${{ inputs.input }}."
             )
         for name, value in raw.items():
             where = (*at, str(name))
@@ -758,17 +723,6 @@ class _Checker:
                     "and -, not starting with a ., so never a path.",
                 )
                 continue
-            if port.names is not None and name not in port.names:
-                self.refuse(where, f"This port takes only the names {', '.join(port.names)}.")
-                continue
-            if name in taken:
-                self.refuse(
-                    where,
-                    f"{name} is already given to this program. Each name is one file in its "
-                    "working directory.",
-                )
-                continue
-            taken.add(name)
             try:
                 self._named_file(where, value, port)
             except Refused as refused:
@@ -781,18 +735,21 @@ class _Checker:
             raise Refused(str(bad)) from None
         if found is None:
             raise Refused(
-                "Give each file as a reference, such as ${{ inputs.input }}, "
+                "Give each file or folder as a reference, such as ${{ inputs.input }}, "
                 "${{ steps.<id>.<output> }} or ${{ workflow.<path> }}."
             )
         kind = self._kind(found)
         if isinstance(kind, _Pending):
-            raise Refused("A report is a number or text, and a named file is a file.")
-        if kind.type is not Type.FILE:
-            raise Refused(f"A named file is one file, not {type_in_words(kind.type)}.")
+            raise Refused(
+                "A manifest's value is a number, text or an outcome, and a named file is a "
+                "file or a folder."
+            )
+        if kind.type not in (Type.FILE, Type.FOLDER):
+            raise Refused(f"A named file is a file or a folder, not {type_in_words(kind.type)}.")
         if kind.optional:
             raise Refused("That may be missing, and a named file must be there.")
         if found.kind == "inputs":
-            self.uses.setdefault(found.name, []).append(InputUse(at, port, False))
+            self.uses.setdefault(found.name, []).append(InputUse(at, False))
 
     def _programs(
         self,
@@ -801,16 +758,16 @@ class _Checker:
         port: Port,
         raw: object,
         raised: set[str],
-        values: dict[str, _Values],
+        manifests: dict[str, Manifest | None],
     ) -> dict[str, Mapping[str, Any]]:
         """Check a programs value; the programs that read, with their
-        ports' values.
+        ports' values, each one's manifest put in `manifests`.
         """
         if not isinstance(raw, dict) or not raw:
             self.refuse(
                 at,
                 f"Give the programs as a mapping of names to each one's settings, one to "
-                f"{MAX_PROGRAMS}, such as entrant: {{source: ${{{{ inputs.code }}}}}}.",
+                f"{MAX_PROGRAMS}, such as entrant: {{program: ${{{{ inputs.code }}}}}}.",
             )
             return {}
         if len(raw) > MAX_PROGRAMS:
@@ -836,23 +793,20 @@ class _Checker:
             if not isinstance(given, dict):
                 self.refuse(
                     where,
-                    f"Give the program's settings, such as source: "
+                    f"Give the program's settings, such as program: "
                     f"${{{{ inputs.code }}}}. {use} takes {', '.join(inner)}.",
                 )
                 continue
             self._ports(where, use, inner, given)
-            if SELF_REPORTED in given:
-                self.refuse((*where, SELF_REPORTED), SELF_REPORTED_GIVEN)
-            each = values.setdefault(name, _Values())
             for key, value in given.items():
                 inner_port = inner.get(key)
-                if inner_port is None or key == SELF_REPORTED:
+                if inner_port is None:
                     continue
                 if key == MANIFEST:
                     own_names = PROGRAMS_OWN_NAMES | set(port.outputs or {})
-                    each.manifest = self._manifest((*where, key), value, inner_port, own_names)
+                    manifests[name] = self._manifest((*where, key), value, inner_port, own_names)
                 else:
-                    self._value((*where, key), value, inner_port, key in raised, each.file_names)
+                    self._value((*where, key), value, inner_port, key in raised)
             found[name] = given
         return found
 
@@ -893,31 +847,6 @@ class _Checker:
             found.append((writer, reader))
         return found
 
-    def _pipes(self, at: Path, links: list[tuple[str, str]], values: Mapping[str, _Values]) -> None:
-        """Refuse a named file called as one of its program's named pipes:
-        after a program's first link out, `to_<reader>`, and after its first
-        in, `from_<writer>`.
-        """
-        writes: set[str] = set()
-        reads: set[str] = set()
-        pipes: dict[str, list[str]] = {}
-        for writer, reader in links:
-            if writer in writes:
-                pipes.setdefault(writer, []).append(f"to_{reader}")
-            writes.add(writer)
-            if reader in reads:
-                pipes.setdefault(reader, []).append(f"from_{writer}")
-            reads.add(reader)
-        for name, named in pipes.items():
-            given = values.get(name)
-            for pipe in named:
-                if given is not None and pipe in given.file_names:
-                    self.refuse(
-                        (*at, PROGRAMS, name),
-                        f"{name} has a named file {pipe}, the name of one of its pipes from the "
-                        "links. Call the file something else.",
-                    )
-
     def _manifest(
         self, at: Path, raw: object, port: Port, own_names: Iterable[str]
     ) -> Manifest | None:
@@ -932,14 +861,14 @@ class _Checker:
             self.refuse(at, MANIFEST_FROM_STEP)
             return None
         before = len(self.problems)
-        self._value(at, raw, port, False, set())
+        self._value(at, raw, port, False)
         if found is None or found.kind not in ("inputs", "workflow"):
             return None
         names = frozenset(own_names)
         if found.kind == "inputs":
             return InputManifest(found.name, names)
         if len(self.problems) > before:
-            # One that is refused is left unread, so what reads its reports
+            # One that is refused is left unread, so what reads its values
             # is not refused again for it.
             return WorkflowManifest(found.name, None, names)
         held = self._held(found.pin)
@@ -961,45 +890,59 @@ class _Checker:
     def _time_limits(
         self, at: Path, step_id: str, port: Port, programs: Mapping[str, Mapping[str, Any]]
     ) -> None:
-        """A program given a manifest needs a longer time limit than each
-        program given none, refused where both are numbers and recorded
+        """A program given a manifest needs a longer wall time limit than
+        each program given none, refused where both are numbers and recorded
         where one is an input. Two programs given manifests are not
         compared, since neither can be the longer of the two.
         """
-        if TIME_LIMIT not in (port.inputs or {}):
+        inputs = port.inputs or {}
+        wall = inputs.get(WALL_TIME_LIMIT)
+        if wall is None or wall.default_from is None:
             return
+        rule = wall.default_from
+        default = inputs[rule.input].default
         for longer, given in programs.items():
             if MANIFEST not in given:
                 continue
             for shorter, other in programs.items():
                 if MANIFEST in other:
                     continue
-                first, second = (
-                    _limit(given.get(TIME_LIMIT), flat=self.flat),
-                    _limit(other.get(TIME_LIMIT), flat=self.flat),
-                )
+                first, second = self._wall(given, rule, default), self._wall(other, rule, default)
                 if first is None or second is None:
                     continue
-                where = (*at, longer, TIME_LIMIT)
-                if first == second and isinstance(first, str):
+                key = rule.input if first.rule is not None else WALL_TIME_LIMIT
+                where = (*at, longer, key) if key in given else (*at, longer)
+                if first == second and isinstance(first.limit, str):
                     self.refuse(
                         where,
-                        f"{longer} is given a manifest, so it judges, and needs a longer time "
-                        f"limit than {shorter}, which this gives the same input, {first}: each "
-                        f"program's wall clock is twice its time limit and a second, and "
-                        f"{shorter}'s should run out first.",
+                        f"{longer} is given a manifest, so it judges, and needs a longer wall "
+                        f"time limit than {shorter}, which this gives the same input, "
+                        f"{first.limit}: {WALL_LEFT_OUT}, and {shorter}'s should run out first.",
                     )
-                elif isinstance(first, str) or isinstance(second, str):
+                elif isinstance(first.limit, str) or isinstance(second.limit, str):
                     self.time_limits.append(
                         TimeLimitOrder(where, step_id, longer, first, shorter, second)
                     )
-                elif first <= second:
+                elif first.seconds(first.limit) <= second.seconds(second.limit):
                     self.refuse(
                         where,
-                        f"{longer} is given a manifest, so it judges, and needs a longer time "
-                        f"limit than {shorter}'s {second}: each program's wall clock is twice "
-                        f"its time limit and a second, and {shorter}'s should run out first.",
+                        f"{longer} is given a manifest, so it judges, and needs a longer wall "
+                        f"time limit than {shorter}'s "
+                        f"{scalar_to_text(second.seconds(second.limit))} seconds: "
+                        f"{WALL_LEFT_OUT}, and {shorter}'s should run out first.",
                     )
+
+    def _wall(
+        self, given: Mapping[str, Any], rule: DefaultFrom, default: int | Decimal | None
+    ) -> WallLimit | None:
+        """A program's wall time limit, none when not known at the save:
+        given, or following by `rule` from the input it reads, that input's
+        `default` when it too is left out."""
+        if WALL_TIME_LIMIT in given:
+            wall = _limit(given[WALL_TIME_LIMIT], flat=self.flat)
+            return None if wall is None else WallLimit(wall, None)
+        base = _limit(given[rule.input], flat=self.flat) if rule.input in given else default
+        return None if base is None else WallLimit(base, rule)
 
     def _inputs_in(self, values: Iterable[object]) -> set[str]:
         """The workflow inputs that reach `values`: each input they name,
@@ -1031,13 +974,6 @@ class _Checker:
         if found is None or found.kind != "steps" or found.output is None:
             self.refuse(at, _OUTPUT)
             return
-        if found.output in STAFF_OUTPUTS:
-            self.refuse(
-                at,
-                f"{found.output} is only for staff to see, and an output is read by a task and "
-                "by a workflow that nests it. Give another output, or leave this one to staff.",
-            )
-            return
         try:
             step, port, made_by = self._output(found)
         except Refused as refused:
@@ -1058,41 +994,34 @@ class _Checker:
                 f"Only a number takes a unit, and {name} is {type_in_words(port.type)}. "
                 "Remove the unit.",
             )
-        column = port.type in (Type.TEXT, Type.NUMBER)
-        if column:
-            written_by = (
-                step.program
-                if made_by is None
-                and program is None
-                and report in REPORT_TEXTS
-                and step.declaration.outputs_from == MANIFEST
-                and step.program.manifest is not None
-                else None
-            )
+        if port.type in COLUMN_TYPES:
             self.reports[name] = ResolvedReport(
-                name, step.id, program, report, port, title, unit, made_by, written_by
+                name, step.id, program, report, port, title, unit, made_by
             )
         self.outputs[name] = ResolvedOutput(name, step.id, program, report, port, title, unit)
 
 
 _OUTPUT = "An output names a step output of this workflow, such as ${{ steps.<id>.<output> }}."
+COLUMN_TYPES = (Type.NUMBER, Type.TEXT, Type.OUTCOME)
+"""The types of an output that is also a column of the run."""
 
 
-def report_ports(manifest: ProgramManifest, *, every_optional: bool) -> dict[str, Port]:
-    """Each report of `manifest` as the output it becomes; every one
-    optional where the step is accepted whatever the program says.
+def value_ports(manifest: ProgramManifest, *, every_optional: bool) -> dict[str, Port]:
+    """Each value of `manifest` as the output it becomes; every one
+    optional where it is read however the program ended.
     """
     return {
         name: Port.model_validate(
             {
-                "type": report.type,
-                "optional": report.optional or every_optional,
-                "better": report.better,
-                "at_least": report.at_least,
-                "at_most": report.at_most,
+                "type": value.type,
+                "outcomes": value.outcomes,
+                "optional": value.optional or every_optional,
+                "better": value.better,
+                "at_least": value.at_least,
+                "at_most": value.at_most,
             }
         )
-        for name, report in manifest.reports.items()
+        for name, value in manifest.values.items()
     }
 
 
@@ -1133,7 +1062,7 @@ def _references_in(values: Iterable[object], *, flat: bool = False) -> list[Refe
 
 
 __all__ = [
-    "STAFF_OUTPUTS",
+    "COLUMN_TYPES",
     "Deferred",
     "InputManifest",
     "InputUse",
@@ -1144,9 +1073,10 @@ __all__ = [
     "ResolvedStep",
     "RunWorkflowCheck",
     "TimeLimitOrder",
+    "WallLimit",
     "WorkflowFiles",
     "WorkflowManifest",
     "check_run_workflow",
     "manifest_paths",
-    "report_ports",
+    "value_ports",
 ]

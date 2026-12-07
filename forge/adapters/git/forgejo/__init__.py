@@ -12,7 +12,6 @@ from forge.adapters.git.forgejo.content import ForgejoContent
 from forge.adapters.git.forgejo.identity import ForgejoIdentity
 from forge.adapters.git.forgejo.oauth import OAuth
 from forge.adapters.git.forgejo.orgs import ForgejoOrgs
-from forge.adapters.git.forgejo.primitives import ForgejoPrimitives
 from forge.adapters.git.forgejo.repos import Repos
 from forge.adapters.git.forgejo.teams import Teams
 from forge.adapters.git.forgejo.threads import ForgejoThreads
@@ -68,7 +67,6 @@ class ForgejoForge:
         self.threads = ForgejoThreads(http)
         self.uploads = ForgejoUploads(http, config.admin_token)
         self.workflows = ForgejoWorkflows(repos, users)
-        self.primitives = ForgejoPrimitives(repos)
 
     @property
     def name(self) -> str:

@@ -38,12 +38,11 @@ jobs:
     steps:
       # The tests compare the package's copies with their originals in the
       # repos beside it: the contract schemas with the runner's, the classic
-      # workflow with the one deploy seeds, each primitive version deploy's
-      # images.json pins read at its tag, and a plan the runner's last
-      # release wrote, read at that tag (so those checkouts fetch every
-      # tag), and the contract 6 primitive's declaration and name rules
-      # with exec's own. They fail in CI when a checkout is missing, so the
-      # repos sit beside each other the way they do on a laptop. Deploy is
+      # workflow with the one deploy seeds, exec's declaration with the
+      # release deploy's manifest names (so exec's checkout fetches its tags),
+      # exec's copies of the job files with the goldens, and the name rules
+      # with exec's own. They fail in CI when a checkout is missing, so
+      # the repos sit beside each other the way they do on a laptop. Deploy is
       # main, which carries the workflows before this repo is tagged. The
       # runner and exec are the releases those copies were taken from.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -55,7 +54,6 @@ jobs:
           repository: uniconhq/runner
           ref: v0.13.0
           path: runner
-          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -66,7 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: uniconhq/primitive-exec
-          ref: v4.0.0
+          ref: v5.0.0
           path: primitive-exec
           fetch-depth: 0
           persist-credentials: false
@@ -95,6 +93,85 @@ jobs:
             -c "ALTER SYSTEM SET full_page_writes = off" \
             -c "SELECT pg_reload_conf()"
       - run: uv run pytest -n 4
+
+  # The live tests against a real Forgejo, started as the dev stack starts
+  # it: deploy's compose files and bootstrap, with Forgejo, Garage and
+  # Postgres on the loopback ports compose.dev.yaml publishes. Bootstrap
+  # names exec's image by digest in the dev runners' labels, so exec is
+  # built first, from the release the checks compare against; the runners
+  # are not started. The exec-slot and registry tests stay off, as in
+  # deploy's CI.
+  live:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: forge
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: uniconhq/deploy
+          ref: main
+          path: deploy
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: uniconhq/primitive-exec
+          ref: v5.0.0
+          path: primitive-exec
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@bec219d24cd3e171d82865faccec33120bb574f4 # v10.1.0
+        with:
+          version: 0.12.13
+          enable-cache: true
+          cache-dependency-glob: |
+            forge/uv.lock
+            deploy/uv.lock
+
+      # deploy's build of the exec image, through a builder of the job's own
+      # that keeps its layers in the Actions cache, as deploy's CI does.
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        id: buildx
+        with:
+          use: false
+      - uses: crazy-max/ghaction-github-runtime@04d248b84655b509d8c44dc1d6f990c879747487 # v4.0.0
+
+      - name: start Forgejo, Garage and Postgres as the dev stack does
+        working-directory: deploy
+        env:
+          BUILDER: ${{ steps.buildx.outputs.name }}
+        run: |
+          uv sync --frozen
+          uv run scripts/build-images.py --builder "$BUILDER" --gha-cache
+          uv run bootstrap
+
+      - name: forge's live tests pass against them
+        working-directory: forge
+        run: |
+          # An empty value would skip the tests that need it rather than fail.
+          env_value() {
+            value="$(grep "^$1=" ../deploy/.env | cut -d= -f2-)"
+            if [ -z "$value" ]; then echo "$1 is empty in .env" >&2; return 1; fi
+            echo "$value"
+          }
+          forge_token="$(env_value UNICON_FORGE_ADMIN_TOKEN)"
+          forge_password="$(env_value FORGEJO_BACKEND_PASSWORD)"
+          forge_public_url="$(env_value FORGEJO_PUBLIC_URL)"
+          s3_access_key="$(env_value UNICON_S3_ACCESS_KEY)"
+          s3_secret_key="$(env_value UNICON_S3_SECRET_KEY)"
+          postgres_password="$(env_value POSTGRES_SUPERUSER_PASSWORD)"
+          export UNICON_LIVE_FORGE_URL=http://127.0.0.1:3300
+          export UNICON_LIVE_FORGE_ADMIN_TOKEN="$forge_token"
+          export UNICON_LIVE_FORGE_ADMIN_PASSWORD="$forge_password"
+          export UNICON_LIVE_FORGE_PUBLIC_URL="$forge_public_url"
+          export UNICON_LIVE_S3_ENDPOINT=http://127.0.0.1:3900
+          export UNICON_LIVE_S3_ACCESS_KEY="$s3_access_key"
+          export UNICON_LIVE_S3_SECRET_KEY="$s3_secret_key"
+          export UNICON_TEST_DATABASE_URL="postgresql+psycopg://postgres:$postgres_password@127.0.0.1:55432/postgres"
+          uv sync --frozen
+          uv run pytest -m live -rs tests/live
 
   package:
     runs-on: ubuntu-latest

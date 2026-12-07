@@ -4,8 +4,8 @@ ciphertext under `UNICON_TOKEN_ENCRYPTION_KEY`, unreadable without the key.
 The plaintext of a session's credential is a JSON object with three members,
 `access`, `refresh` and `expires_at`, and it is a stored format: every live
 session row holds one, so renaming a member is a migration of every such row.
-An org account's two tokens and its event secret are stored the same way,
-each as the one string it is, with `encrypt_text` and `decrypt_text`.
+An org's event secret is stored the same way, as the one string it is,
+with `encrypt_text` and `decrypt_text`.
 """
 
 import json

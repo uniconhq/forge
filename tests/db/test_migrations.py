@@ -10,7 +10,8 @@ carried a sentence is given a stock one; and entrants take the place of
 contestants and teams, the rows that named their workspaces gone with
 them, an organiser's invite kept; and a run that reports once drops the
 steps' tables, a row's run user and the org's CI state, and brings them
-back empty.
+back empty; and the org accounts go, each org keeping a row of its own, and
+come back empty.
 """
 
 import base64
@@ -31,7 +32,7 @@ from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.exc import IntegrityError
 
 from forge.db.migrations import alembic_config, downgrade_to_base, upgrade_to_head
-from forge.db.tables import Grading, OrgAccount, metadata
+from forge.db.tables import Grading, Org, metadata
 from forge.runtime.setup import Setup
 from forge.settings import TEST_KEY, decode_key
 
@@ -45,7 +46,7 @@ TABLES = {
     "entrant_members",
     "gradings",
     "uploads",
-    "org_accounts",
+    "orgs",
     "names",
     "invites",
     "marks",
@@ -166,39 +167,24 @@ async def test_a_grading_row_round_trips_with_its_result_exactly(setup: Setup) -
     assert found.run_id == "12/3"
 
 
-async def test_an_org_account_carries_its_ciphertext(setup: Setup) -> None:
+async def test_an_org_carries_its_ciphertext(setup: Setup) -> None:
     async with setup.unit_of_work() as ctx:
-        ctx.db.add(
-            OrgAccount(
-                org_id="acme",
-                username="unicon-ci-acme",
-                forge_token=b"\x01",
-                event_secret=b"\x02",
-            )
-        )
+        ctx.db.add(Org(id="acme", event_secret=b"\x02"))
     async with setup.unit_of_work() as ctx:
-        account = (await ctx.db.execute(select(OrgAccount))).scalar_one()
-    assert (account.forge_token, account.event_secret) == (b"\x01", b"\x02")
-    assert account.forge_user_id is None
-    assert account.created_at is not None
+        org = (await ctx.db.execute(select(Org))).scalar_one()
+    assert (org.id, org.event_secret) == ("acme", b"\x02")
+    assert org.created_at is not None
 
 
 async def test_a_time_reads_back_in_utc_whatever_zone_the_server_is_in(setup: Setup) -> None:
     async with setup.unit_of_work() as ctx:
         zone: str = (await ctx.db.execute(text("SHOW TimeZone"))).scalar_one()
-        ctx.db.add(
-            OrgAccount(
-                org_id="acme",
-                username="unicon-ci-acme",
-                forge_token=b"",
-                event_secret=b"",
-            )
-        )
+        ctx.db.add(Org(id="acme", event_secret=b""))
     async with setup.unit_of_work() as ctx:
-        account = (await ctx.db.execute(select(OrgAccount))).scalar_one()
+        org = (await ctx.db.execute(select(Org))).scalar_one()
 
     assert zone == "UTC"
-    assert account.created_at.utcoffset() == timedelta(0)
+    assert org.created_at.utcoffset() == timedelta(0)
 
 
 def _grading(
@@ -449,7 +435,7 @@ def test_names_and_keys_refuse_a_database_that_already_has_orgs(
         connection.execute(
             text(
                 "INSERT INTO org_accounts (id, org_name, username, forge_token, ci_token, "
-                "event_secret) VALUES (gen_random_uuid(), 'acme', 'unicon-ci-acme', "
+                "event_secret) VALUES (gen_random_uuid(), 'acme', 'acme-account', "
                 "'x', 'x', 'x')"
             )
         )
@@ -697,8 +683,8 @@ def _accounts_before_the_state(database_url: str, token: bytes) -> None:
             text(
                 "INSERT INTO org_accounts (id, org_id, forge_user_id, username, forge_token, "
                 "ci_token, ci_user_id, event_secret, ci_signed_in_at) VALUES "
-                "(gen_random_uuid(), 'acme', 9, 'unicon-ci-acme', :forge, :ci, 4, :secret, :at), "
-                "(gen_random_uuid(), 'beta', NULL, 'unicon-ci-beta', '', '', NULL, :secret, NULL)"
+                "(gen_random_uuid(), 'acme', 9, 'acme-account', :forge, :ci, 4, :secret, :at), "
+                "(gen_random_uuid(), 'beta', NULL, 'beta-account', '', '', NULL, :secret, NULL)"
             ),
             {
                 "forge": _sealed(b"forge-token-acme"),
@@ -1123,7 +1109,7 @@ def test_a_run_that_reports_once_drops_the_steps_and_the_ci_state_and_brings_the
         connection.execute(
             text(
                 "INSERT INTO org_accounts (id, org_id, username, forge_token, ci_state, "
-                "event_secret) VALUES (gen_random_uuid(), 'acme', 'unicon-ci-acme', '\\x01', "
+                "event_secret) VALUES (gen_random_uuid(), 'acme', 'acme-account', '\\x01', "
                 "'\\x03', '\\x02')"
             )
         )
@@ -1170,5 +1156,33 @@ def test_a_run_that_reports_once_drops_the_steps_and_the_ci_state_and_brings_the
         ).scalar_one()
         ci_state: bytes = connection.execute(text("SELECT ci_state FROM org_accounts")).scalar_one()
     assert (tuple(back), steps, objects, ci_state) == ((None, None, None), 0, 0, b"")
+    engine.dispose()
+    upgrade_to_head(migrated_database_url)
+
+
+def test_the_org_accounts_go_and_come_back_empty(migrated_database_url: str) -> None:
+    config = alembic_config(migrated_database_url)
+    command.downgrade(config, "0040")
+    engine = create_engine(migrated_database_url)
+    with engine.begin() as connection:
+        connection.execute(
+            text(
+                "INSERT INTO org_accounts (id, org_id, username, forge_token, event_secret) "
+                "VALUES (gen_random_uuid(), 'acme', 'acme-account', '\\x01', '\\x02')"
+            )
+        )
+
+    def tables() -> set[str]:
+        return {"org_accounts", "orgs"} & set(inspect(engine).get_table_names())
+
+    command.upgrade(config, "0041")
+    assert tables() == {"orgs"}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM orgs")).scalar_one() == 0
+
+    command.downgrade(config, "0040")
+    assert tables() == {"org_accounts"}
+    with engine.connect() as connection:
+        assert connection.execute(text("SELECT count(*) FROM org_accounts")).scalar_one() == 0
     engine.dispose()
     upgrade_to_head(migrated_database_url)

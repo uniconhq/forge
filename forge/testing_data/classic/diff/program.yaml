@@ -1,4 +1,5 @@
-# What the diff script reports, read by exec as its manifest and by the
-# save when it checks a step that reads the score.
-reports:
+# What the diff script writes in its outbox, read by exec as its manifest
+# and by the save when it checks a step that reads them.
+values:
+  verdict: {type: outcome, outcomes: {accepted: green, wrong_answer: red}}
   score: {better: higher, at_least: 0, at_most: 1}

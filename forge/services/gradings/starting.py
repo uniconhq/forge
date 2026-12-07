@@ -8,15 +8,14 @@ from forge.db.tables.gradings import GRADING, SAVE, SCORE
 from forge.domain.ci_files.facts import held_steps, memory_of, minutes_of, step_path
 from forge.domain.errors import Forbidden, Misconfigured, NotFound, PortError, Rejected
 from forge.domain.grading import WORKFLOW_FILES, Dispatch, GradingStatus, RunInput
-from forge.domain.identity import AsOrgAccount
 from forge.domain.ids import PublicationId, SubmissionId, TaskId, VersionId, WorkspaceId, new_id
 from forge.domain.publication_record import Publication
 from forge.domain.run_plan import slot_of
+from forge.domain.step_data import skipped_runs
 from forge.domain.submissions import Submitted
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import org_accounts, pipelines, run_read
-from forge.services.credentials import CannotDecrypt
+from forge.services import pipelines, run_read
 from forge.services.gradings.lookups import (
     changed,
     find,
@@ -27,13 +26,11 @@ from forge.services.gradings.lookups import (
     scored_ended,
 )
 from forge.services.gradings.records import (
-    ACCOUNT_NOT_READY,
     NO_ANSWER,
     NO_RUN,
     NO_SLOT,
     PUBLICATION_GONE,
     REFUSED,
-    WITHDRAWN,
 )
 
 log = get_logger(__name__)
@@ -109,9 +106,9 @@ def new_row(
 
 
 async def start(ctx: Context, grading: uuid.UUID) -> None:
-    """Start the run of a grading that is still `queued`, as its org's
-    account, and record it: the grading is then `dispatched`, waiting for a
-    machine, with its run's id and number. A start that fails ends the
+    """Start the run of a grading that is still `queued` and record it:
+    the grading is then `dispatched`, waiting for a machine, with its run's
+    id and number. A start that fails ends the
     grading in `system_error`, saying why in the platform's words; what the
     CI said goes to the log. A grading with nothing left to run is not
     started: it is concluded at once.
@@ -134,12 +131,7 @@ async def start(ctx: Context, grading: uuid.UUID) -> None:
         if held is not None and held.status == GradingStatus.QUEUED:
             finish(ctx, held, GradingStatus.CANCELLED)
         return
-    try:
-        account = await org_accounts.identity(ctx, org_of(row))
-    except (NotFound, CannotDecrypt) as exc:
-        await _not_started(ctx, grading, exc, ACCOUNT_NOT_READY)
-        return
-    await _start_run(ctx, grading, row, account)
+    await _start_run(ctx, grading, row)
 
 
 async def _superseded(ctx: Context, row: Grading) -> bool:
@@ -171,21 +163,23 @@ def _on_line(row: Grading) -> ColumnElement[bool]:
     return and_(Grading.pipeline == row.pipeline, Grading.submission_id == row.submission_id)
 
 
-async def _start_run(ctx: Context, grading: uuid.UUID, row: Grading, account: AsOrgAccount) -> None:
-    """`start` once the org's account is read: the steps the run would do
-    read from the publication's plan, then the run started on the smallest
-    machine that holds them, unless one of them runs an image the platform
-    has withdrawn.
+async def _start_run(ctx: Context, grading: uuid.UUID, row: Grading) -> None:
+    """`start` once the row is read: the steps the run would do
+    read from the publication's plan, each holding the memory the
+    submission's choices need, such as its language's compile, then the run
+    started on the smallest machine that holds them.
     """
     try:
         plan, _ = await run_read.plan_of(ctx, row)
-        skipped = await run_read.skipped_of(ctx, row, plan)
+        inputs = await run_read.submitted_of(ctx, row)
     except Misconfigured as exc:
         await _not_started(ctx, grading, exc, NO_RUN)
         return
     except PortError as exc:
         await _not_started(ctx, grading, exc, NO_ANSWER)
         return
+    plan = plan.chosen(inputs)
+    skipped = skipped_runs(plan, inputs)
     left = [
         held
         for held in plan.pipeline(kind_of(row))
@@ -194,11 +188,6 @@ async def _start_run(ctx: Context, grading: uuid.UUID, row: Grading, account: As
     if not left:
         await _nothing_to_run(ctx, grading)
         return
-    for held in left:
-        image = plan.steps[held.step].image
-        if ctx.settings.withdraws(image):
-            await _not_started(ctx, grading, None, WITHDRAWN.format(image=image))
-            return
     slot = slot_of(left, ctx.settings.slot_sizes)
     if slot is None:
         await _not_started(ctx, grading, None, NO_SLOT)
@@ -228,7 +217,7 @@ async def _start_run(ctx: Context, grading: uuid.UUID, row: Grading, account: As
     )
     await ctx.db.commit()
     try:
-        run = await ctx.forge.grading.start(account, dispatch, given)
+        run = await ctx.forge.grading.start(dispatch, given)
     except PortError as exc:
         await _not_started(ctx, grading, exc, _start_failure(exc))
         return

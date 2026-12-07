@@ -18,7 +18,6 @@ from typing import Any
 from forge.domain import exact_json
 from forge.domain.ci_files.jobs import (
     BASE_LABEL,
-    ORG_TOKEN,
     UPLOAD,
     Repo,
     StepJob,
@@ -26,32 +25,31 @@ from forge.domain.ci_files.jobs import (
     step_job,
 )
 from forge.domain.ci_files.main_file import (
-    ENVIRONMENT,
+    LOCK_FILE,
     MAIN_FILE,
     PrimitiveUse,
     WorkflowUse,
-    copy_path,
     typed_value,
 )
 from forge.domain.content import in_ci_folder
 from forge.domain.definitions.basics import TASK_FILE
 from forge.domain.types import declared
+from forge.domain.uploads import ATTRIBUTES_FILE
+from forge.domain.workflow_definition import EXEC
 from forge.domain.yaml_models import dump_yaml, load_yaml
 
-LOCK_FILE = "lock.json"
 GRADE_PATH = ".forgejo/workflows/grade.yml"
 SAVE_PATH = ".forgejo/workflows/save.yml"
 SCORE_PATH = ".forgejo/workflows/score.yml"
 FORGE_PATHS = (TASK_FILE, LOCK_FILE, GRADE_PATH, SAVE_PATH, SCORE_PATH)
 """The files of a task repo forge builds."""
-LOCK = exact_json.dumps({"task": f"/{LOCK_FILE}"})
-"""The value of every `environment` port: the task's lock."""
 
 
 def forge_writes(path: str) -> bool:
     """Whether forge writes the task's file or folder at `path`: one it
-    builds, or anything in the CI's folders. No person changes one."""
-    return path in FORGE_PATHS or in_ci_folder(path)
+    builds, the list of the task's uploads, or anything in the CI's
+    folders. No person changes one."""
+    return path == ATTRIBUTES_FILE or path in FORGE_PATHS or in_ci_folder(path)
 
 
 FETCH = "fetch"
@@ -69,13 +67,6 @@ store's own origin and scheme, with no redirect."""
 
 
 @dataclass(frozen=True, slots=True)
-class CopyUse:
-    """A private copy of a workflow in the task repo (6.7), by its name."""
-
-    name: str
-
-
-@dataclass(frozen=True, slots=True)
 class Call:
     """One call of the workflow: the value of each of its inputs the task
     gives."""
@@ -87,12 +78,10 @@ class Call:
 class OwnJob:
     """A job of the task's own, not the workflow's: a `build-*` step at the
     save or an `exec-*` value program, by its path, with each port's
-    value."""
+    value. Both run exec."""
 
     path: str
-    use: str
     primitive: PrimitiveUse
-    image: str
     ports: Mapping[str, str]
 
 
@@ -104,7 +93,7 @@ class TaskFacts:
     first, `results_max` the most bytes `fetch` takes, and `results_origin`
     the origin of the store's links, the only one it takes them from."""
 
-    workflow: WorkflowUse | CopyUse | None = None
+    workflow: WorkflowUse | None = None
     grade: Call = Call()
     checks: Sequence[Call] = ()
     lock: Mapping[str, Any] | None = None
@@ -121,7 +110,7 @@ def _entrant(text: str) -> bool:
 
 
 def _task_yaml(request: Mapping[str, Any], facts: TaskFacts) -> bytes:
-    if not isinstance(facts.workflow, WorkflowUse):
+    if facts.workflow is None:
         return dump_yaml(dict(request))
     settings = {name for name, text in facts.grade.values.items() if not _entrant(text)}
     kept: dict[str, Any] = {}
@@ -136,19 +125,16 @@ def _task_yaml(request: Mapping[str, Any], facts: TaskFacts) -> bytes:
 def _call(facts: TaskFacts, call: Call, prefix: str, needs: Sequence[str] = ()) -> dict[str, Any]:
     job: dict[str, Any] = {"needs": list(needs)} if needs else {}
     sha = ""
-    if isinstance(facts.workflow, WorkflowUse):
+    if facts.workflow is not None:
         job["uses"] = f"{facts.workflow.repo}/{MAIN_FILE}@{facts.workflow.sha}"
         sha = facts.workflow.sha
-    elif isinstance(facts.workflow, CopyUse):
-        job["uses"] = f"./{copy_path(facts.workflow.name)}"
     given = {
         "workflow_sha": sha,
         "prefix": prefix,
         "run": "${{ inputs.run }}",
-        **({ENVIRONMENT: LOCK} if facts.lock is not None else {}),
         **call.values,
     }
-    return job | {"with": given, "secrets": {"checkout": ORG_TOKEN}}
+    return job | {"with": given}
 
 
 def _dispatch(*names: str) -> dict[str, Any]:
@@ -156,25 +142,20 @@ def _dispatch(*names: str) -> dict[str, Any]:
 
 
 def _own(facts: TaskFacts, job: OwnJob, needs: str) -> dict[str, Any]:
-    ports = dict(job.ports)
-    if ENVIRONMENT in job.primitive.ports and facts.lock is not None:
-        ports[ENVIRONMENT] = LOCK
     return step_job(
         StepJob(
             step=job.path,
-            use=job.use,
+            use=str(EXEC),
             needs=(needs,) if needs else (),
             boxed=job.primitive.boxed,
             cache=job.primitive.cache,
             command=job.primitive.command,
-            token=ORG_TOKEN,
             types=job.primitive.ports,
-            ports=ports,
+            ports=job.ports,
             repos={
                 index: Repo(f"pins/{index}", pin.repo, pin.sha)
                 for index, pin in enumerate(facts.pins)
             },
-            image=job.image,
             own=True,
         )
     )

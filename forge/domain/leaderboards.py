@@ -104,7 +104,8 @@ class LeaderboardCell:
     whether it is hidden from the viewer, told as its counts are, so a
     cell with no number on another row says no more; the submissions it
     counted; and those it left out as still waiting, both empty unless
-    told."""
+    told; its text, or for an outcome's word its `outcome`, `{word,
+    colour}`."""
 
     column: str
     number: Fraction | None
@@ -112,6 +113,7 @@ class LeaderboardCell:
     waiting: tuple[Counted, ...] = ()
     hidden: bool = False
     text: str | None = None
+    outcome: Mapping[str, str] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +307,7 @@ def results_seen(
     grade (item 97). Every other value is held back."""
     numbers = dict(own)
     texts: dict[str, str] = {}
+    colours: dict[str, str] = {}
     waiting: set[str] = set()
     for value in values:
         if value.waiting:
@@ -313,6 +316,9 @@ def results_seen(
             numbers[value.name] = value.number
         elif value.text is not None:
             texts[value.name] = value.text
+        elif value.outcome is not None:
+            texts[value.name] = value.outcome["word"]
+            colours[value.name] = value.outcome["colour"]
     shown = {value.name for value in values}
     waiting |= {name for name in every if name in listed and name not in shown}
     hidden = {name for name in every if name not in shown and name not in listed}
@@ -320,7 +326,7 @@ def results_seen(
         numbers["compiled"] = Fraction(compiled)
     else:
         (waiting if compiled_listed else hidden).add("compiled")
-    return Submitted(number, numbers, frozenset(waiting), frozenset(hidden), texts)
+    return Submitted(number, numbers, frozenset(waiting), frozenset(hidden), texts, colours)
 
 
 def grading_seen(
@@ -510,13 +516,20 @@ class _Read:
                 # alike (item 127).
                 cells.append(LeaderboardCell(name, None, hidden=told))
                 continue
+            text = None if cell.number is not None else cell.text
+            outcome = (
+                {"word": text, "colour": cell.colour}
+                if text is not None and cell.colour is not None
+                else None
+            )
             cells.append(
                 LeaderboardCell(
                     name,
                     cell.number,
                     _counted(cell.counted) if told else (),
                     _counted(cell.waiting) if told else (),
-                    text=None if cell.number is not None else cell.text,
+                    text=None if outcome is not None else text,
+                    outcome=outcome,
                 )
             )
         held = sum(count for task, count in row.held.items() if task in self.tasks)

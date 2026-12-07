@@ -139,6 +139,12 @@ class ContentPort(Protocol):
         the change creates. `Conflict`, with nothing written, when any of
         them has changed since or exists when none was expected. `author`
         is who the change is recorded as made by, as for `write_file`.
+        Every file is written as given, a pointer as the pointer. When the
+        change carries the list of large files
+        (`forge.domain.uploads.ATTRIBUTES_FILE`), that list applies to none
+        of this change's files, and a change that writes a pointer carries
+        the list, since one written while the list names its path is stored
+        as a pointer to the pointer.
         """
         ...
 

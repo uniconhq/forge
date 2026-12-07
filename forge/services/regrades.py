@@ -23,7 +23,7 @@ saying where it stands, set beside that grading's own scores from before.
   regrade did to it (`GradingRecord.change`), narrowed to one change and
   to a member's or an entrant's submissions when asked;
 - `run_summary` gives a regrade by what it changed: each
-  submission whose values or verdicts it changed, old to new, worked out
+  submission whose values it changed, old to new, worked out
   on read as every value is, the earlier attempt under the publication
   it counted under then, a bounded few and the rest counted; how many
   are still running, and how many it cannot compare; and, for a
@@ -54,7 +54,6 @@ from forge.domain.regrades import (
     LeaderboardDiff,
     RegradeCause,
     ValueChange,
-    VerdictChange,
     change_of,
     counted,
     counted_under,
@@ -117,15 +116,13 @@ class Summary:
 class SubmissionChange:
     """One submission a task's regrade changed: its latest attempt of
     the regrade, the submission by id and number, its workspace, and each
-    value and verdict the regrade changed."""
+    value the regrade changed."""
 
     grading: uuid.UUID
     submission: str
     number: int
     workspace: WorkspaceId
     values: tuple[ValueChange, ...]
-    verdicts: tuple[VerdictChange, ...]
-    more_verdicts: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -315,7 +312,7 @@ async def run_summary(
     ctx: Context, organiser: Organiser, task: TaskId, regrade: uuid.UUID
 ) -> RunSummary:
     """What a task's regrade changed (SIMPLER-CORE.md 11.8), for a
-    manager of the task: each submission whose values or verdicts its
+    manager of the task: each submission whose values its
     latest attempt changed against the attempt that counted when the
     regrade began, the latest earlier one that finished with a result,
     worked out under the publication the task's latest then
@@ -395,6 +392,7 @@ async def run_summary(
             held,
         )
         before = None
+        colours_before: Mapping[str, Mapping[str, str]] = {}
         if earlier is not None and then is not None:
             stood = await scores.run_scored(
                 ctx,
@@ -406,7 +404,8 @@ async def run_summary(
                 held,
             )
             before = stood.whole
-        found = run_changes(before, after.whole)
+            colours_before = stood.held.value_colours
+        found = run_changes(before, after.whole, colours_before, after.held.value_colours)
         if not found:
             continue
         if len(changed) >= CHANGED_SHOWN:
@@ -418,9 +417,7 @@ async def run_summary(
                 submission=submission,
                 number=latest_row.submission_number,
                 workspace=WorkspaceId(latest_row.workspace_id),
-                values=found.values,
-                verdicts=found.verdicts,
-                more_verdicts=found.more_verdicts,
+                values=found,
             )
         )
     diffs = (

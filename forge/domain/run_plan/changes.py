@@ -53,8 +53,7 @@ def run_plan_changes(before: Snapshot | None, after: Snapshot) -> tuple[str, ...
     """What changed in a task's plan between the previous publication and
     this one, in words a person reads, for the save's summary only: the
     workflow's version and files, each step added, removed or given other
-    inputs, a release running another image for a primitive, runs added or
-    removed, and a task file a step is given. Empty for a first
+    inputs, runs added or removed, and a task file a step is given. Empty for a first
     publication.
     What a regrade reruns is not decided from this list.
     """
@@ -104,10 +103,6 @@ def _changes(before: Snapshot | None, after: Snapshot, *, programs: bool) -> tup
             changes.append(f"The step {step_id} was added.")
         elif now is None:
             changes.append(f"The step {step_id} was removed.")
-        elif was.primitive != now.primitive:
-            changes.append(f"The step {step_id} now uses {now.primitive}.")
-        elif was.image != now.image:
-            changes.append(f"The step {step_id} runs another image of {now.primitive}.")
         elif not _same(before.compared.given.get(step_id), after.compared.given.get(step_id)):
             changes.append(f"The inputs of the step {step_id} changed.")
     runs_before = {run.id: run for run in old.runs}

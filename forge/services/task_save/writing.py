@@ -9,6 +9,7 @@ from forge.domain.identity import PLATFORM, Identity
 from forge.domain.ids import TaskId, VersionId
 from forge.domain.release import has_started
 from forge.domain.roles import contest_id_of, task_scope
+from forge.domain.uploads import ATTRIBUTES_FILE, attributes_text, may_be_pointer, upload_info
 from forge.domain.yaml_models import InvalidDefinition, Problem
 from forge.log import get_logger
 from forge.runtime.context import Context
@@ -69,9 +70,55 @@ async def _write(
     if not files:
         return head.version
     expected: dict[str, ConflictToken | None] = {path: edit.token for path, edit in written.items()}
+    listing = await _listing(ctx, task, head, files)
+    if listing is not None:
+        files[ATTRIBUTES_FILE] = listing.content
+        expected[ATTRIBUTES_FILE] = listing.token
     return await ctx.forge.content.save_files(
         PLATFORM, task, files, expected=expected, message=message, author=organiser.user.id
     )
+
+
+async def _listing(
+    ctx: Context, task: TaskId, head: FileSet, files: Mapping[str, bytes | None]
+) -> WrittenEdit | None:
+    """The task's `ATTRIBUTES_FILE` for a change writing `files` over
+    `head`, naming every upload the task holds after it, so a job's checkout
+    of the task gets the files themselves and not their pointers; a removal
+    when it names none. None when the list stays the same and the change
+    writes no upload, since the forge stores an upload written while the
+    list names its path as a pointer to its pointer, and the list is taken
+    out and put back around the files only when the change carries it.
+    """
+    kept = [
+        path
+        for path in head.tokens
+        if path not in files
+        and path != ATTRIBUTES_FILE
+        and (path not in head.sizes or may_be_pointer(head.sizes[path]))
+    ]
+    held = ATTRIBUTES_FILE in head.tokens
+    read = [*kept, ATTRIBUTES_FILE] if held else kept
+    tokens = [head.tokens[path] for path in read]
+    blobs = await ctx.forge.content.read_blobs(PLATFORM, task, tokens) if tokens else {}
+    contents: dict[str, bytes] = {}
+    for path in read:
+        found = blobs.get(head.tokens[path])
+        if found is None:
+            found = (
+                await ctx.forge.content.read_file(PLATFORM, task, path, at=head.version)
+            ).content
+        contents[path] = found
+    uploads = [path for path in kept if upload_info(contents[path]) is not None]
+    uploaded = [
+        path
+        for path, content in files.items()
+        if content is not None and upload_info(content) is not None
+    ]
+    listed = attributes_text([*uploads, *uploaded]) if uploads or uploaded else None
+    if listed == contents.get(ATTRIBUTES_FILE) and not uploaded:
+        return None
+    return WrittenEdit(listed, head.tokens.get(ATTRIBUTES_FILE))
 
 
 async def _landed_under(
@@ -84,13 +131,15 @@ async def _landed_under(
 ) -> bool:
     """Whether the change at `version` sits on something other than `head`:
     a file this save did not write differs from the head it checked, so
-    another save landed between the check and the write.
+    another save landed between the check and the write. The list of
+    uploads is left out, since the change itself writes it whenever it
+    changes (`_listing`).
     """
     after = await ctx.forge.content.list_files(as_, task, at=version)
     return any(
         head.tokens.get(path) != after.tokens.get(path)
         for path in head.tokens.keys() | after.tokens.keys()
-        if path not in written
+        if path not in written and path != ATTRIBUTES_FILE
     )
 
 

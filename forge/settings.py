@@ -34,7 +34,6 @@ from pydantic_settings import (
 )
 
 from forge.domain.grading import SLOT_NAME, Slot
-from forge.domain.primitives import IMAGE
 
 KEY_BYTES = 32
 
@@ -45,6 +44,7 @@ FORGE_PUBLIC_URL = "UNICON_FORGE_PUBLIC_URL"
 FORGEJO_VARIABLES = {
     "internal_url": "UNICON_FORGE_INTERNAL_URL",
     "admin_token": "UNICON_FORGE_ADMIN_TOKEN",
+    "admin_password": "UNICON_FORGE_ADMIN_PASSWORD",
     "oauth_client_id": "UNICON_FORGE_OAUTH_CLIENT_ID",
     "oauth_client_secret": "UNICON_FORGE_OAUTH_CLIENT_SECRET",
     "registration_open": "UNICON_FORGE_REGISTRATION_OPEN",
@@ -85,13 +85,15 @@ class ForgejoSettings(BaseModel):
     `FORGEJO_VARIABLES` names. `internal_url` is where the package reaches
     Forgejo, the public URL unless given. `platform_account` is the Forgejo
     account the admin token belongs to, the one account protected versions
-    are reserved for.
+    are reserved for. `admin_password` is that account's password, which
+    Forgejo asks for to make and delete each grading's token.
     """
 
     model_config = ConfigDict(frozen=True)
 
     internal_url: HttpUrl
     admin_token: SecretStr
+    admin_password: SecretStr
     oauth_client_id: str
     oauth_client_secret: SecretStr
     registration_open: bool = False
@@ -212,14 +214,7 @@ class Settings(BaseSettings):
     `s3`, the object store's settings, is
     required with `forgejo`; the fake keeps its store in memory.
     `mail`, the mail server's settings, is optional, and without it nothing
-    is mailed. `withdrawn_images`, by digest and
-    comma separated, are images no step may run any more, such as an `exec`
-    image found with a fault in its walls, dropped at once rather than kept
-    while a publication names it, each matched by its digest under any name
-    (`withdraws`): a save whose primitive names one is refused, and a
-    grading whose steps run one ends in `system_error` saying so, graded
-    again once the task is saved with a fixed version. The deployment leaves
-    them out of the images the CI lets run privileged too. `slot_sizes` are
+    is mailed. `slot_sizes` are
     the sizes of the grading machines' slots, `<name>:<cores>:<memory MB>`
     comma separated, from deploy's one table of them, at least one, required
     with `forgejo`: a step may take the biggest, and each pipeline is fitted
@@ -274,7 +269,6 @@ class Settings(BaseSettings):
     forgejo: ForgejoSettings | None = None
     s3: S3Settings | None = None
     mail: MailSettings | None = None
-    withdrawn_images: Annotated[frozenset[str], NoDecode] = frozenset()
     slot_sizes: Annotated[tuple[Slot, ...], NoDecode] = ()
     artifact_max: PositiveInt | None = None
 
@@ -362,22 +356,6 @@ class Settings(BaseSettings):
             values["internal_url"] = data["forge_public_url"]
         return {**data, "forgejo": values}
 
-    @field_validator("withdrawn_images", mode="before")
-    @classmethod
-    def _listed(cls, value: object) -> object:
-        """A list given as one variable, comma separated, empty for none."""
-        if isinstance(value, str):
-            return frozenset(each.strip() for each in value.split(",") if each.strip())
-        return value
-
-    @field_validator("withdrawn_images")
-    @classmethod
-    def _each_by_digest(cls, value: frozenset[str]) -> frozenset[str]:
-        for image in value:
-            if not IMAGE.match(image):
-                raise ValueError(f"{image} is not an image by digest")
-        return value
-
     @field_validator("slot_sizes", mode="before")
     @classmethod
     def _slots_listed(cls, value: object) -> object:
@@ -446,13 +424,6 @@ class Settings(BaseSettings):
     @classmethod
     def _thirty_two_bytes_base64url(cls, value: SecretStr) -> SecretStr:
         return require_key(value)
-
-    def withdraws(self, image: str) -> bool:
-        """Whether `image` is one of `withdrawn_images`, matched by its
-        digest whatever name it is under, a registry's or a tag's beside
-        it: the digest is what is run."""
-        digest = image.partition("@")[2]
-        return bool(digest) and digest in {each.partition("@")[2] for each in self.withdrawn_images}
 
     @property
     def token_encryption_key_bytes(self) -> bytes:

@@ -24,6 +24,7 @@ COMPLETE = {
     "UNICON_SESSION_SIGNING_KEY": "dW5pY29uIHRlc3Qgc2Vzc2lvbiBzaWduaW5nIGtleSE",
     "UNICON_FORGE_PUBLIC_URL": "http://localhost:3300",
     "UNICON_FORGE_ADMIN_TOKEN": "admin-token",
+    "UNICON_FORGE_ADMIN_PASSWORD": "admin-password",
     "UNICON_FORGE_OAUTH_CLIENT_ID": "client-id",
     "UNICON_FORGE_OAUTH_CLIENT_SECRET": "client-secret",
     "UNICON_FORGE_PLATFORM_ACCOUNT": "unicon-backend",
@@ -64,6 +65,7 @@ def test_a_complete_environment_loads(environment: None) -> None:
     assert settings.forgejo is not None
     assert str(settings.forgejo.internal_url) == "http://localhost:3300/"
     assert settings.forgejo.admin_token.get_secret_value() == "admin-token"
+    assert settings.forgejo.admin_password.get_secret_value() == "admin-password"
     assert settings.forgejo.platform_account == "unicon-backend"
     assert settings.forgejo.registration_open is False
 
@@ -288,26 +290,6 @@ def test_a_mail_server_without_a_sender_is_named_by_its_variable(
         load_settings()
 
     assert "UNICON_MAIL_FROM: Field required" in capsys.readouterr().err
-
-
-def test_withdrawn_images_are_listed_by_digest_comma_separated(
-    environment: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    first = "ghcr.io/uniconhq/primitive-exec@sha256:" + "a" * 64
-    second = "ghcr.io/acme/judge@sha256:" + "b" * 64
-    assert load_settings().withdrawn_images == frozenset()
-    monkeypatch.setenv("UNICON_WITHDRAWN_IMAGES", "")
-    assert load_settings().withdrawn_images == frozenset()
-    monkeypatch.setenv("UNICON_WITHDRAWN_IMAGES", f"{first}, {second}")
-    assert load_settings().withdrawn_images == {first, second}
-    assert load_settings().withdraws("mirror.example/exec:v2@sha256:" + "a" * 64)
-    assert not load_settings().withdraws("ghcr.io/uniconhq/primitive-exec@sha256:" + "c" * 64)
-    assert not load_settings().withdraws("ghcr.io/uniconhq/primitive-exec:v2")
-
-    monkeypatch.setenv("UNICON_WITHDRAWN_IMAGES", "ghcr.io/uniconhq/primitive-exec:v1")
-    with pytest.raises(SystemExit):
-        load_settings()
-    assert "is not an image by digest" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize("variable", ["UNICON_SLOT_SIZES", "UNICON_ARTIFACT_MAX"])

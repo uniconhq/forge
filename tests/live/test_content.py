@@ -26,6 +26,7 @@ from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import ContestId, OrgId, TaskId
 from forge.domain.publication_record import write_note
 from forge.domain.roles import Role, Scope
+from forge.domain.uploads import ATTRIBUTES_FILE, attributes_text, pointer_text
 from tests.live.conftest import (
     LIVE,
     PASSWORD,
@@ -314,3 +315,44 @@ async def test_a_save_is_one_commit_of_the_persons_and_a_publication_tags_it(
     assert tags["published/1"]["message"].strip() == write_note(False, ()).strip()
     old = await forge.content.read_file(as_manager, task, "task.yaml", at=head.version)
     assert old.content.startswith(b"name: Sum\n")
+
+
+async def test_a_tasks_list_of_large_files_comes_out_before_its_files_and_back_after(
+    forge: ForgejoForge, org: str
+) -> None:
+    # The forge stores a pointer written under the list as a pointer to the
+    # pointer, so a second upload to a path the list names must not be.
+    task = TaskId(f"{org}/spring/sum")
+    path = "!bang.bin"
+    listed = attributes_text([path])
+    first = pointer_text("a" * 64, 7)
+    await forge.content.save_files(
+        PLATFORM, task, {path: first, ATTRIBUTES_FILE: listed}, expected={}, message="Upload"
+    )
+    held = await forge.content.list_files(PLATFORM, task)
+    again = pointer_text("b" * 64, 8)
+
+    await forge.content.save_files(
+        PLATFORM,
+        task,
+        {path: again, ATTRIBUTES_FILE: listed},
+        expected={path: held.tokens[path], ATTRIBUTES_FILE: held.tokens[ATTRIBUTES_FILE]},
+        message="Upload again",
+    )
+
+    saved = await forge.content.list_files(PLATFORM, task)
+    blobs = await forge.content.read_blobs(
+        PLATFORM, task, [saved.tokens[path], saved.tokens[ATTRIBUTES_FILE]]
+    )
+    assert blobs[saved.tokens[path]] == again
+    assert blobs[saved.tokens[ATTRIBUTES_FILE]] == listed
+
+    await forge.content.save_files(
+        PLATFORM,
+        task,
+        {path: None, ATTRIBUTES_FILE: None},
+        expected={path: saved.tokens[path], ATTRIBUTES_FILE: saved.tokens[ATTRIBUTES_FILE]},
+        message="Remove",
+    )
+    removed = await forge.content.list_files(PLATFORM, task)
+    assert path not in removed.tokens and ATTRIBUTES_FILE not in removed.tokens

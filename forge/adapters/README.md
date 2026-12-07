@@ -45,7 +45,7 @@ when a service changes.
 | History and rollback | Git log; a rollback is a new commit | Commits list; a rollback is a new commit |
 | Threads with labels and comments for announcements and clarifications | Issues with labels and comments | Issues with labels and notes |
 | Big files | Git LFS with the object store behind it | Git LFS with the object store behind it |
-| A searchable mark on a workflow, with stars, and who reads a workflow changed by the platform's account for a person the host says may write it | Topics `unicon-workflow` and `unicon-primitive`, set by the platform; stars; visibility and read collaborators set by the platform after the person's own read of the repository shows `push` | Project topics; stars; visibility and Reporter members set by the admin |
+| A searchable mark on a workflow, with stars, and who reads a workflow changed by the platform's account for a person the host says may write it | Topic `unicon-workflow`, set by the platform; stars; visibility and read collaborators set by the platform after the person's own read of the repository shows `push` | Project topics; stars; visibility and Reporter members set by the admin |
 | A copy of a workflow from a version, without a fork relationship | A new repository created from the source tree at that version | A new project created from the source tree at that version |
 | Event push to the platform | One org-level webhook, signed, allowed only to the backend's hostname | Group webhooks are a paid feature, emulated with a per-project webhook created with each project |
 | Accounts that can be deactivated reversibly and deleted with what they own | Admin API: `active` flag; their repositories deleted, then the account without purge, so their questions and answers stay under the ghost user | Admin API: block and unblock; delete with hard delete |
@@ -54,7 +54,7 @@ when a service changes.
 
 | Requirement | Forgejo Actions |
 |---|---|
-| A CI the grading port sits in front of. It runs the task's `grade.yml`, `save.yml` or `score.yml` at a publication's tag, dispatched by the org's account, on a machine carrying the label it is given, and checks out only that org's repositories with the org's key. It reads one run's status and times, lists its artifacts, and serves each artifact's zip | Workflow dispatch at `published/<n>`; runner labels; `GET runs/{id}`, its artifacts and their zips |
+| A CI the grading port sits in front of. It runs the task's `grade.yml`, `save.yml` or `score.yml` at a publication's tag, dispatched by the platform, on a machine carrying the label it is given. A job checks the task and the workflows out with its own token, and a grading's submission with a token made for that grading alone, which reads its one repo and is deleted once the grading ends. It reads one run's status and times, lists its artifacts, and serves each artifact's zip | Workflow dispatch at `published/<n>`; runner labels; the job token; a `read:repository` token of the platform's account limited to one repo, made and deleted with its password; `GET runs/{id}`, its artifacts and their zips |
 
 ## The object store and the mail server
 

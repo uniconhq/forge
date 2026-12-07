@@ -44,12 +44,12 @@ async def test_a_request_is_checked_as_a_version_would_be_at_its_paths(
     named = copy.deepcopy(draft.request)
     named["inputs"]["Bad"] = {"type": "number"}
     wired = copy.deepcopy(draft.request)
-    wired["steps"][1]["with"]["files"]["output"] = "${{ steps.solver.output }}"
+    wired["steps"][1]["with"]["data"]["output"] = "${{ steps.solver.output }}"
 
     assert await workflows.check(setup, bob, draft.request) == ()
     assert [p["path"] for p in await workflows.check(setup, bob, named)] == [("inputs", "Bad")]
     assert [p["path"] for p in await workflows.check(setup, bob, wired)] == [
-        ("steps", 1, "with", "files", "output")
+        ("steps", 1, "with", "data", "output")
     ]
 
 

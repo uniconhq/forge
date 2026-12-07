@@ -8,7 +8,7 @@ release rules itself before it hands anything on.
 
 A task with no publication has nothing to show. A publication whose plan
 holds steps done at the save is not the task's until its save row ends
-`done` with every run accepted (`forge.services.pipelines`), so while it is
+`done` and passed (`forge.services.pipelines`), so while it is
 checked, once it is refused, or when its save failed before its row was
 written, the task is as the publication before froze it, and with none
 before it has nothing to show (`live`). A task whose latest publication
@@ -36,6 +36,7 @@ from forge.db.tables import Grading, Release
 from forge.db.tables.gradings import PASSED, SAVE
 from forge.db.tables.releases import RELEASED
 from forge.domain import run_showing
+from forge.domain.blocks.check import column_given
 from forge.domain.blocks.evaluate import Column
 from forge.domain.checks import check_only
 from forge.domain.content import check_path
@@ -63,7 +64,7 @@ from forge.domain.workflow_definition import RunOutput, RunWorkflow, run_workflo
 from forge.domain.yaml_models import InvalidDefinition
 from forge.log import get_logger
 from forge.runtime.context import Context
-from forge.services import names, org_accounts, planning, task_files, workflow_boxes
+from forge.services import names, org_rows, planning, task_files, workflow_boxes
 
 log = get_logger(__name__)
 
@@ -150,8 +151,8 @@ async def live(
 ) -> list[Publication]:
     """The task's publications that are its own, oldest first, from `made`
     when the caller has listed them: every one but one that its
-    save row has not let take over, its latest attempt not `done` with every
-    run accepted, told in the query; and one its note says is checked first
+    save row has not let take over, its latest attempt not `done` and
+    passed, told in the query; and one its note says is checked first
     (`Publication.checked_first`) is held back until such a row passed,
     even with no row at all, as a save that failed after publishing leaves
     it. `NotFound` for no such task.
@@ -219,9 +220,11 @@ class RunsHeld:
     set for each run, the steps whose compile error `compiled` reads
     (`run_results.compilers`), the values that read a column the
     entrant could set, as its save checked them (#504), the task's
-    settings, the inputs it gives that the entrant does not, but for its
-    `secrets`, which are never shown, each workflow input's type, so
+    settings, the inputs it gives that the entrant does not, each workflow
+    input's type, so
     `show` tells a file or folder as one, and every output of the workflow.
+    `colours` is each outcome column's words' colours, and `value_colours`
+    those of each value that gives an outcome column's word.
     """
 
     runs: tuple[Run, ...]
@@ -232,8 +235,16 @@ class RunsHeld:
     meanings: Mapping[str, tuple[str | None, str | None]] = field(default_factory=dict)
     settings: Mapping[str, object] = field(default_factory=dict)
     kinds: Mapping[str, Type] = field(default_factory=dict)
-    secrets: frozenset[str] = frozenset()
     outputs: tuple[str, ...] = ()
+    value_colours: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+
+    @property
+    def colours(self) -> dict[str, Mapping[str, str]]:
+        return {
+            name: column.outcomes
+            for name, column in self.columns.items()
+            if column.outcomes is not None
+        }
 
 
 async def runs_held(ctx: Context, published: PublishedTask) -> RunsHeld:
@@ -256,9 +267,7 @@ def held(
     """A task's runs as its results read them, from its definition, runs
     file, plan and the workflow the plan pinned."""
     given = {name: value for name, value in definition.inputs.items() if name not in plan.entrant}
-    secrets = frozenset(
-        name for name, value in given.items() if isinstance(value, Mapping) and "secret" in value
-    )
+    values = definition.scoring.values
     return RunsHeld(
         runs.runs,
         {name: entry.column() for name, entry in plan.reports.items()},
@@ -270,10 +279,15 @@ def held(
             for name, output in workflow.outputs.items()
             if isinstance(output, RunOutput)
         },
-        {name: value for name, value in given.items() if name not in secrets},
+        given,
         {name: each.type for name, each in workflow.inputs.items()},
-        secrets,
         tuple(workflow.outputs),
+        {
+            name: outcomes
+            for name in values
+            if (column := column_given(name, values)) in plan.reports
+            and (outcomes := plan.reports[column].outcomes) is not None
+        },
     )
 
 
@@ -574,7 +588,7 @@ async def every_contest(ctx: Context) -> list[tuple[ContestId, ContestDefinition
     an org hold none.
     """
     found: list[tuple[ContestId, ContestDefinition]] = []
-    orgs = await org_accounts.org_ids(ctx)
+    orgs = await org_rows.org_ids(ctx)
     await ctx.let_go()
     for org in orgs:
         try:

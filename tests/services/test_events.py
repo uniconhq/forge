@@ -13,7 +13,7 @@ import pytest
 from forge.domain.errors import Forbidden
 from forge.domain.ids import OrgId
 from forge.runtime.context import Context
-from forge.services import events, org_accounts, orgs
+from forge.services import events, org_rows, orgs
 from forge.settings import Settings
 from forge.testing import logged
 
@@ -24,8 +24,7 @@ async def test_a_signed_event_passes_and_a_bad_or_unknown_one_is_refused(
     ctx: Context, caplog: pytest.LogCaptureFixture
 ) -> None:
     caplog.set_level(logging.INFO)
-    await org_accounts.ensure_row(ctx, OrgId("acme"))
-    secret = await org_accounts.event_secret_of(ctx, OrgId("acme"))
+    secret = await org_rows.add(ctx, OrgId("acme"))
     good = hmac.new(secret, BODY, hashlib.sha256).hexdigest()
 
     await events.check(ctx, OrgId("acme"), BODY, good)
@@ -47,7 +46,7 @@ async def test_a_signed_event_passes_and_a_bad_or_unknown_one_is_refused(
 async def test_a_signature_that_is_not_plain_text_is_refused_like_any_wrong_one(
     ctx: Context,
 ) -> None:
-    await org_accounts.ensure_row(ctx, OrgId("acme"))
+    await org_rows.add(ctx, OrgId("acme"))
 
     with pytest.raises(Forbidden):
         await events.check(ctx, OrgId("acme"), BODY, "é" * 64)

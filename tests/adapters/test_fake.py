@@ -11,7 +11,7 @@ import pytest
 from forge.adapters.fakes import FakeForge
 from forge.domain.content import ConflictToken
 from forge.domain.errors import Conflict, Forbidden, NotFound, Rejected
-from forge.domain.identity import PLATFORM, AsUser, OrgAccountRef, Platform
+from forge.domain.identity import PLATFORM, AsUser, Platform
 from forge.domain.ids import (
     ContestId,
     OrgId,
@@ -325,41 +325,19 @@ async def test_a_deleted_users_questions_still_read_as_nobodys(fake: FakeForge) 
     assert [comment.body for comment in listed.comments] == ["A", "Thanks"]
 
 
-async def test_a_service_account_is_made_placed_and_set_up_at_the_ci(
+async def test_an_account_is_made_and_found_by_its_name_in_any_case(
     fake: FakeForge,
 ) -> None:
-    await fake.orgs.create_org(OrgId("acme"), description="Acme")
-    await fake.orgs.create_roles(OrgId("acme"))
-
     account = await fake.identity.create_user(
-        "unicon-ci-acme", "unicon-ci-acme@unicon.invalid", "pw-1", must_change_password=False
+        "carol", "carol@unicon.invalid", "pw-1", must_change_password=False
     )
     assert account.id == 9
-    assert await fake.identity.find_user_by_username("Unicon-CI-Acme") == account
+    assert await fake.identity.find_user_by_username("Carol") == account
     with pytest.raises(Conflict):
-        await fake.identity.create_user("unicon-ci-acme", "x@y", "pw", must_change_password=False)
+        await fake.identity.create_user("carol", "x@y", "pw", must_change_password=False)
     with pytest.raises(NotFound):
         await fake.identity.find_user_by_username("nobody")
     assert "pw-1" not in str(fake.calls_to("create_user")[0].arguments)
-
-    assert await fake.orgs.ensure_account_membership(OrgId("acme"), account.id) is True
-    assert await fake.orgs.ensure_account_membership(OrgId("acme"), account.id) is False
-    assert fake.state.orgs["acme"].account_members == {account.id}
-
-    token = await fake.identity.mint_token("unicon-ci-acme", "pw-1", name="unicon", scopes=["a"])
-    assert fake.state.tokens[token] == account.id
-    with pytest.raises(Forbidden):
-        await fake.identity.mint_token("unicon-ci-acme", "wrong", name="unicon", scopes=["a"])
-    await fake.grading.set_up_org(
-        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-1")
-    )
-    await fake.grading.set_up_org(
-        OrgId("acme"), OrgAccountRef("unicon-ci-acme", account.id, "pw-1")
-    )
-    assert fake.ci.checkout_keys == {OrgId("acme"): "unicon-ci-acme"}
-
-    await fake.grading.tear_down_org(OrgId("acme"))
-    assert fake.ci.checkout_keys == {}
 
 
 async def test_anyones_roles_are_read_as_the_platform(fake: FakeForge) -> None:
@@ -377,17 +355,15 @@ async def test_anyones_roles_are_read_as_the_platform(fake: FakeForge) -> None:
         await fake.orgs.roles_of_user(99)
 
 
-async def test_holders_are_listed_whatever_their_name_and_every_one_can_be_revoked(
-    fake: FakeForge,
-) -> None:
+async def test_every_holder_is_listed_and_every_one_can_be_revoked(fake: FakeForge) -> None:
     await fake.orgs.create_org(OrgId("acme"), description="Acme")
-    lookalike = fake.add_user(9, "unicon-ci-acme")
+    other = fake.add_user(9, "carol")
     await fake.orgs.grant_role(7, Scope("acme"), Role.ADMIN)
-    await fake.orgs.grant_role(lookalike.id, Scope("acme"), Role.ADMIN)
+    await fake.orgs.grant_role(other.id, Scope("acme"), Role.ADMIN)
 
     holders = await fake.orgs.holders_of(Scope("acme"), Role.ADMIN)
     assert [holder.id for holder in holders] == [7, 9]
-    await fake.orgs.revoke_role(lookalike.id, Scope("acme"), Role.ADMIN)
+    await fake.orgs.revoke_role(other.id, Scope("acme"), Role.ADMIN)
     await fake.orgs.revoke_role(7, Scope("acme"), Role.ADMIN)
     assert await fake.orgs.holders_of(Scope("acme"), Role.ADMIN) == ()
 
@@ -582,23 +558,15 @@ async def test_a_former_member_on_a_workspace_repo_is_taken_off(fake: FakeForge)
     assert (desk.readers, desk.writers) == ({8}, set())
 
 
-async def test_the_fake_refuses_to_delete_an_org_with_a_place_or_an_account_in_its_place() -> None:
+async def test_the_fake_refuses_to_delete_an_org_with_a_place() -> None:
     fake = FakeForge()
     await fake.orgs.create_org(OrgId("acme"), description="Acme")
     await fake.content.create_contest(OrgId("acme"), "spring", {"contest.yaml": b"name: S\n"})
-    account = await fake.identity.create_user(
-        "unicon-ci-acme", "ci@unicon.invalid", "pw", must_change_password=False
-    )
-    await fake.orgs.ensure_account_membership(OrgId("acme"), account.id)
 
     with pytest.raises(Rejected):
         await fake.orgs.delete_org(OrgId("acme"))
-    with pytest.raises(Rejected):
-        await fake.identity.delete_user(account.id)
 
     await fake.content.delete_place(ContestId("acme/spring"))
-    await fake.orgs.remove_account_membership(OrgId("acme"), account.id)
-    await fake.identity.delete_user(account.id)
     await fake.orgs.delete_org(OrgId("acme"))
     await fake.orgs.delete_org(OrgId("acme"))
     await fake.content.delete_place(ContestId("acme/spring"))

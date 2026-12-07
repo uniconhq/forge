@@ -11,21 +11,18 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from forge.domain.blocks.catalogue import EXEC
-from forge.domain.blocks.evaluate import blocks_in
 from forge.domain.ci_files.facts import size_problems, task_facts
 from forge.domain.ci_files.main_file import WorkflowUse, workflow_repo
 from forge.domain.ci_files.task_file import TaskFacts
 from forge.domain.content import FileSet, WrittenEdit, blob_id, named_by
 from forge.domain.definitions import TaskDefinition, task_of
-from forge.domain.environment import PLATFORMS, Environment, EnvironmentLock
+from forge.domain.environment import PLATFORMS, Asked, EnvironmentLock
 from forge.domain.errors import Forbidden, NotFound
 from forge.domain.grading import run_machine
 from forge.domain.identity import PLATFORM, Identity
 from forge.domain.ids import TaskId, VersionId, WorkflowId
-from forge.domain.primitives import PrimitiveDeclaration
+from forge.domain.primitives import exec_declaration
 from forge.domain.run_plan import (
-    PROGRAM_USES,
     Compared,
     FileFact,
     RunPlan,
@@ -33,7 +30,7 @@ from forge.domain.run_plan import (
     files_named,
     plan_runs,
 )
-from forge.domain.run_plan.environment_plan import languages_of, with_environment
+from forge.domain.run_plan.environment_plan import asked_of, fitted
 from forge.domain.run_plan.models import PinnedWorkflow
 from forge.domain.run_task import RunsFile, RunTask, check_run_task, manifest_files
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
@@ -41,18 +38,17 @@ from forge.domain.uploads import may_be_pointer, upload_info
 from forge.domain.workflow_definition import (
     RunWorkflow,
     WorkflowRef,
-    parse_workflow_ref,
     run_workflow_of,
 )
 from forge.domain.yaml_models import InvalidDefinition, Path, Problem, path_text
 from forge.runtime.context import Context
-from forge.services import names, primitives, task_files
+from forge.services import names, task_files
 from forge.services.workflow_boxes import (
     Expanded,
     expand,
     files_at,
     primitive_use,
-    version_at,
+    request_at,
 )
 
 
@@ -169,15 +165,13 @@ async def _content(
 class _Found:
     """A workflow as read, its request, the forge's id for it, the commit
     its version stood at when it was read, which every later read of its
-    files in the same check is pinned to, and each primitive step's image
-    its `main.yml` pins.
+    files in the same check is pinned to.
     """
 
     definition: RunWorkflow
     request: dict[str, Any]
     workflow: WorkflowId
     at: VersionId
-    images: dict[str, str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,36 +196,9 @@ async def _workflow(ctx: Context, as_: Identity, ref: WorkflowRef) -> _Opened:
         pins = {f"{ref.owner}/{ref.name}": await ctx.forge.workflows.workflow_key(workflow)}
     except NotFound, Forbidden:
         return _Opened(None, {}, [_unopened(ref)])
-    request, images = await version_at(ctx, as_, workflow, at)
+    request = await request_at(ctx, as_, workflow, at)
     definition = run_workflow_of(request)
-    return _Opened(_Found(definition, request, workflow, at, images), pins, [])
-
-
-async def _primitives(
-    ctx: Context, as_: Identity, definition: TaskDefinition, *, reading: bool
-) -> tuple[dict[str, PrimitiveDeclaration], tuple[Problem, ...]]:
-    """The declarations a value's `exec` program is compiled and run with
-    (`PROGRAM_USES`) when a value has one, read at their versions as `as_`,
-    and a problem at `scoring` for each that cannot be read, is not a
-    primitive, or does not validate.
-    """
-    found: dict[str, PrimitiveDeclaration] = {}
-    problems: list[Problem] = []
-    if any(blocks_in(tree, EXEC) for tree in definition.scoring.values.values()):
-        for use in PROGRAM_USES:
-            declaration, problem = await primitives.declaration(
-                ctx, as_, parse_workflow_ref(use), reading=reading
-            )
-            if problem is not None:
-                problems.append(
-                    Problem(
-                        path=("scoring",),
-                        message=f"A value's exec program cannot run: {problem}",
-                    )
-                )
-            elif declaration is not None:
-                found[use] = declaration
-    return found, tuple(problems)
+    return _Opened(_Found(definition, request, workflow, at), pins, [])
 
 
 async def _task_facts(
@@ -401,26 +368,14 @@ async def _check_runs(
     if reading:
         # A publication still reads once the slots shrink; its grading's start refuses it.
         machine = replace(machine, memory_mb=sys.maxsize)
-    expanded = await expand(
-        ctx, as_, workflow, own=read.workflow, own_images=read.images, reading=reading
-    )
+    expanded = await expand(ctx, as_, workflow, own=read.workflow)
     if expanded.flat is None:
         return Checked(
             definition,
             tuple(_workflow_problem(definition.workflow, problem) for problem in expanded.problems),
             pins,
         )
-    unrun = _cannot_run(definition, workflow, expanded) or [
-        Problem(
-            path=("workflow",),
-            message=(
-                f"In the workflow {definition.workflow}, the step {step} runs an image the "
-                "platform has withdrawn. Use a version of the workflow saved after the fix."
-            ),
-        )
-        for step, image in expanded.images.items()
-        if not reading and ctx.settings.withdraws(image)
-    ]
+    unrun = _cannot_run(definition, workflow, expanded)
     if unrun:
         return Checked(definition, tuple(unrun), pins)
     flat = expanded.flat
@@ -438,10 +393,6 @@ async def _check_runs(
         moved = await refusals.moved(definition, pins)
         if moved:
             return Checked(definition, tuple(moved), pins)
-    programs, unresolved = await _primitives(ctx, as_, definition, reading=reading)
-    if unresolved:
-        return Checked(definition, unresolved, pins)
-    primitives = {**expanded.primitives, **programs}
     ref = definition.workflow
     try:
         files = await files_at(ctx, as_, read.workflow, read.at, workflow)
@@ -449,7 +400,7 @@ async def _check_runs(
         return Checked(definition, (_unopened(ref),), pins)
     resolved = check_run_workflow(
         flat.workflow,
-        primitives,
+        expanded.primitives,
         files,
         inner_files=expanded.inner_files,
         boxes=flat.boxes,
@@ -476,7 +427,6 @@ async def _check_runs(
         manifests,
         previous=previous,
         submitted=refusals is not None and await refusals.submitted(),
-        secrets=frozenset(),
         machine=machine,
     )
     problems = list(found.problems)
@@ -501,6 +451,7 @@ async def _check_runs(
                     expanded.inner_files[index],
                     named.inner.get(index, ()),
                 ),
+                environment=pin.environment,
             )
         )
     planned = plan_runs(
@@ -516,17 +467,18 @@ async def _check_runs(
             ctx, as_, read.workflow, read.at, files, named.workflow
         ),
         inner_workflows=tuple(inners),
-        images=expanded.images,
         machine=machine,
-        programs={use: primitives[use] for use in PROGRAM_USES if use in primitives},
     )
     if planned.plan is None:
         return Checked(definition, tuple(planned.problems), pins)
-    asked = (definition.environment or Environment()).covering(
-        languages_of(planned.plan, found.task.entrant)
-    )
+    asked = asked_of(planned.plan, definition.environment, found.task.entrant)
     locked = matching(lock, asked)
-    plan = with_environment(planned.plan, locked, found.task.entrant) if locked else planned.plan
+    plan = planned.plan
+    if locked:
+        built = fitted(plan, locked, found.task.entrant, machine)
+        if built.plan is None:
+            return Checked(definition, tuple(built.problems), pins)
+        plan = built.plan
     hiding = await refusals.hiding(definition, found.task) if refusals is not None else []
     own = _repo(read.workflow, read.at)
     facts = task_facts(
@@ -538,7 +490,7 @@ async def _check_runs(
             own,
             *(_repo(pin.workflow, pin.at) for pin in expanded.pins),
         ),
-        uses={use: primitive_use(declaration) for use, declaration in primitives.items()},
+        exec_use=primitive_use(exec_declaration()),
         lock=locked,
         results_origin=ctx.forge.objects.link_origin(),
     )
@@ -566,21 +518,22 @@ async def published_at(ctx: Context, task: TaskId, at: VersionId) -> Published:
     return await ctx.memo.remembered(f"published.{task}.{at}", task_files.KEPT, work)
 
 
-def matching(lock: EnvironmentLock | None, asked: Environment | None) -> EnvironmentLock | None:
-    """`lock` when it is prepared for exactly what `asked` asks."""
-    if asked is None or lock is None:
+def matching(lock: EnvironmentLock | None, asked: Asked) -> EnvironmentLock | None:
+    """`lock` when it is prepared for exactly what each set `asked` asks."""
+    if lock is None or set(lock.sets) != set(asked):
         return None
-    expected = asked.requirements()
-    if set(lock.platforms) != set(PLATFORMS):
-        return None
-    for languages in lock.platforms.values():
-        if set(languages) != set(expected):
+    for key, environment in asked.items():
+        expected = environment.requirements()
+        if set(lock.sets[key]) != set(PLATFORMS):
             return None
-        if any(
-            not entry.conda or entry.asked != expected[language]
-            for language, entry in languages.items()
-        ):
-            return None
+        for languages in lock.sets[key].values():
+            if set(languages) != set(expected):
+                return None
+            if any(
+                not entry.conda or entry.asked != expected[language]
+                for language, entry in languages.items()
+            ):
+                return None
     return lock
 
 

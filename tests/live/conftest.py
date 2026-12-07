@@ -23,11 +23,10 @@ from forge.adapters.ci.fake import FakeCi
 from forge.adapters.fake_world import FakeWorld
 from forge.adapters.git.forgejo import ForgejoConfig, ForgejoForge
 from forge.adapters.mail.smtp import NoMail
-from forge.adapters.objects.s3 import NoStore
+from forge.adapters.objects.fake import FakeObjects
 from forge.domain.ci_files.task_file import TaskFacts, build_task
 from forge.domain.identity import AsUser, Credential
 from forge.domain.keys import key_from_name
-from forge.port import ObjectStore
 from forge.runtime.setup import Setup
 from forge.settings import Settings
 from forge.testing import APP_URL, CALLBACK_PATH, classic_task
@@ -97,15 +96,12 @@ async def live_setup(migrated_database_url: str, admin: httpx.Client) -> AsyncIt
         await built.stop()
 
 
-def live_forge(config: ForgejoConfig, objects: ObjectStore | None = None) -> JoinedForge:
-    """The live forge joined with the fake CI as the runtime joins its
-    parts, with no object store or mail server unless `objects` is one.
-    """
+def live_forge(config: ForgejoConfig) -> JoinedForge:
+    """The live forge joined with the fake CI and the fake object store, as
+    the runtime joins its parts, with no mail server."""
+    world = FakeWorld()
     return JoinedForge(
-        git=ForgejoForge(config),
-        ci=FakeCi(FakeWorld()),
-        objects=objects if objects is not None else NoStore(),
-        mail=NoMail(),
+        git=ForgejoForge(config), ci=FakeCi(world), objects=FakeObjects(world.clock), mail=NoMail()
     )
 
 

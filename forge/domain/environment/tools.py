@@ -32,6 +32,9 @@ VERSIONS = {
 ships for both platforms, and Node's LTS beside its current release. R
 offers 4.5 too, since R packages such as `r-testthat` may not be built for
 the newest R yet."""
+EDITIONS = {"rust": ("2024", "2021", "2018", "2015")}
+"""The editions a language may name, newest first, the newest taken when
+none is named; the others take none."""
 COMPANIONS = {"typescript": "javascript", "kotlin": "java", "rust": "c"}
 """The language whose toolchain another's needs, at that language's own
 versions: Node runs TypeScript's output, a JVM runs Kotlin's, and gcc links

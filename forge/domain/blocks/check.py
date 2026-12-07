@@ -15,7 +15,7 @@ read of a leaderboard works every value of every submission out.
 
 A value holds one `entered` block at most, its bounds numbers written
 out, the lower first, and one `exec` block at most, its program a folder,
-its language one `unicon/exec@v4` takes and its limits numbers more
+its language one `unicon/exec` takes and its limits numbers more
 than 0; the save checks the folder and its `program.yaml`
 (`run_task`).
 
@@ -34,7 +34,6 @@ from forge.domain.blocks.catalogue import (
     ENTERED,
     EXEC,
     FACTS,
-    FIRST_NOT_PASSED,
     LANGUAGES,
     LEAVES,
     NUMBERS,
@@ -88,12 +87,14 @@ class Reads:
 @dataclass(frozen=True, slots=True)
 class ValuesCheck:
     """Every problem with a task's values, each at its path below
-    `scoring`, and what each value that is there reads directly.
+    `scoring`, what each value that is there reads directly, what it gives,
+    and the words of each that gives an outcome column's word as it is.
     """
 
     problems: Found
     reads: Mapping[str, Reads] = field(default_factory=dict)
     kinds: Mapping[str, Kind] = field(default_factory=dict)
+    words: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
     def through(self, name: str) -> Reads:
         """What the value `name` reads, directly or through the values it
@@ -135,7 +136,7 @@ def same_value(first: object, second: object) -> bool:
 
 def check_names(groups: Iterable[str], values: Iterable[str]) -> Found:
     """Group and value names: each written as a value's name is, none
-    `all` or `first_not_passed`, which `show` picks runs by, none named like
+    `all`, which `show` picks runs by, none named like
     a fact, none a word a formula reads as an
     operator or a constant, and none both a group and a value.
     """
@@ -154,14 +155,6 @@ def check_names(groups: Iterable[str], values: Iterable[str]) -> Found:
                 )
             elif name == ALL:
                 found.append((at, "all is every run, which every task has. Choose another name."))
-            elif name == FIRST_NOT_PASSED:
-                found.append(
-                    (
-                        at,
-                        f"{FIRST_NOT_PASSED} is the run show picks for each submission, the "
-                        "first that did not pass. Choose another name.",
-                    )
-                )
             elif name in FACTS:
                 found.append(
                     (
@@ -190,14 +183,15 @@ def check_values(
     columns: Mapping[str, str | None],
     keys: Mapping[str, Sequence[object]],
     texts: Collection[str] = (),
+    words: Mapping[str, Sequence[str]] | None = None,
 ) -> ValuesCheck:
     """Check each of a task's values, `groups` the task's groups besides
     `all`, `columns` each column of a run, with none for a number a fold may
     read and the reason for any other, `texts` the columns that are text a
-    formula may read (`verdict` and the text of an input set for each run; a
-    step's text output is not among them), and `keys` each task's own
-    value set for each run, with the values its runs take, which `weights`
-    may name.
+    formula may read (the text of an input set for each run and an
+    outcome's word; a step's text output is not among them), `words` each
+    outcome column's words, and `keys` each task's own value set for each
+    run, with the values its runs take, which `weights` may name.
     """
     too_many: Found = [
         (
@@ -213,7 +207,7 @@ def check_values(
     ]
     if too_many:
         return ValuesCheck(too_many)
-    checker = _Checker(values, set(groups) | {ALL}, columns, keys, set(texts))
+    checker = _Checker(values, set(groups) | {ALL}, columns, keys, set(texts), words or {})
     reads: dict[str, Reads] = {}
     for name, tree in values.items():
         checker.reading = _Reading()
@@ -250,7 +244,32 @@ def check_values(
             )
     checker.problems.extend(_loops(reads))
     kinds = {name: checker._value_kind(name, set()) for name in values}
-    return ValuesCheck(checker.problems, reads, kinds)
+    given = {
+        name: tuple(said)
+        for name in values
+        if (column := column_given(name, values)) is not None
+        and (said := (words or {}).get(column))
+    }
+    return ValuesCheck(checker.problems, reads, kinds, given)
+
+
+def column_given(name: str, values: Mapping[str, object]) -> str | None:
+    """The run column a value gives as it is, a picked run's or through
+    another such value, followed without loops; none otherwise."""
+    seen: set[str] = set()
+    while name not in seen:
+        seen.add(name)
+        leaf = leaf_of(tree) if isinstance(tree := values.get(name), dict) else None
+        if leaf is None:
+            return None
+        kind, named = leaf
+        if kind == "value" and isinstance(named, str):
+            name = named
+            continue
+        if kind == "run" and isinstance(named, list) and len(named) == 2:
+            return str(named[1])
+        return None
+    return None
 
 
 @dataclass
@@ -282,15 +301,19 @@ class _Checker:
         columns: Mapping[str, str | None],
         keys: Mapping[str, Sequence[object]],
         texts: set[str],
+        words: Mapping[str, Sequence[str]],
     ) -> None:
         self.values = values
         self.groups = groups
         self.columns = columns
         self.keys = keys
         self.texts = texts
+        self.words = words
         self.value_kinds: dict[str, Kind] = {}
         self.problems: Found = []
         self.reading = _Reading()
+        # The innermost fold's `missing`, and where it is given.
+        self.missing: tuple[Path, object] | None = None
 
     def refuse(self, at: Path, message: str) -> None:
         self.problems.append((at, message))
@@ -313,7 +336,7 @@ class _Checker:
         ):
             got = self._tree_gives(node, set())
             if not _fits_kind(wanted.kind, got):
-                self.refuse(at, _kind_message(node, got))
+                self.refuse(at, _kind_message(node, got, self.columns))
                 return
         match wanted.kind:
             case Kind.RUNS:
@@ -455,12 +478,47 @@ class _Checker:
         elif form.gives is Kind.RUN:
             inner = self._fold_group(node.get("from"))
         self._mixed(at, form, node)
+        if block.name in ("eq", "ne"):
+            self._unlisted((*at, "of"), node.get("of"))
+        outer = self.missing
+        if form.fold:
+            self.missing = ((*at, "missing"), node.get("missing"))
         for key, wanted in form.inputs.items():
             if key not in node:
                 if not wanted.optional:
                     self.refuse((*at, key), f"{block.name} needs its input {key}.")
                 continue
             self._given(block, (*at, key), node[key], wanted, inner if wanted.per_run else over)
+        self.missing = outer
+
+    def _unlisted(self, at: Path, given: object) -> None:
+        """Refuse a word compared with an outcome column that never gives it."""
+        if not isinstance(given, list) or len(given) != 2:
+            return
+        for index, (one, other) in enumerate([(given[1], given[0]), (given[0], given[1])]):
+            column = self._outcome_column(one)
+            word = other.get("text") if isinstance(other, dict) and set(other) == {"text"} else None
+            if column is None or not isinstance(word, str) or word in self.words[column]:
+                continue
+            self.refuse(
+                (*at, index),
+                f"{column} is never {word}: its words are {', '.join(self.words[column])}.",
+            )
+
+    def _outcome_column(self, node: object) -> str | None:
+        """The outcome column `node` reads as it is, none otherwise."""
+        leaf = leaf_of(node) if isinstance(node, dict) else None
+        column: str | None = None
+        if (
+            leaf is not None
+            and leaf[0] == "run"
+            and isinstance(leaf[1], list)
+            and len(leaf[1]) == 2
+        ):
+            column = str(leaf[1][1])
+        elif leaf is not None and leaf[0] == "value" and isinstance(leaf[1], str):
+            column = column_given(leaf[1], self.values)
+        return column if column in self.words else None
 
     def _given(
         self, block: Block, at: Path, given: object, wanted: BlockInput, over: str | None
@@ -566,6 +624,14 @@ class _Checker:
             return
         if not self._readable(at, column, text=text):
             return
+        if column in self.words and self.missing is not None and is_number(self.missing[1]):
+            refused = (
+                self.missing[0],
+                f"{column} is an outcome, a word, so a missing one cannot count as a number. "
+                f"Give {SKIP} to leave the run out, or leave missing out.",
+            )
+            if refused not in self.problems:
+                self.refuse(*refused)
         self.reading.groups.add(group)
         self.reading.columns.add((group, column))
 
@@ -746,13 +812,16 @@ def _hint(node: object) -> str | None:
     return None
 
 
-def _kind_message(node: object, got: Kind) -> str:
-    """Why `node`, which gives `got`, is refused where a different kind is read."""
+def _kind_message(node: object, got: Kind, columns: Mapping[str, str | None]) -> str:
+    """Why `node`, which gives `got`, is refused where a different kind is
+    read: a run column's own reason when it reads one."""
     if got is Kind.TEXT:
         named = node.get("value") if isinstance(node, dict) else None
         if isinstance(node, dict) and isinstance(node.get("run"), list):
             column = node["run"][1]
             if isinstance(column, str):
+                if reason := columns.get(column):
+                    return reason
                 named = column
         what = named if isinstance(named, str) else "This"
         return f"{what} is text, and this reads a number."
@@ -798,29 +867,38 @@ def forms_words(block: Block, leaving_out: Scope) -> str:
     )
 
 
-def text_values_of(document: Mapping[str, object], declared: Mapping[str, str]) -> tuple[str, ...]:
+def values_given(
+    document: Mapping[str, object],
+    declared: Mapping[str, str],
+    words: Mapping[str, Sequence[str]],
+) -> tuple[tuple[str, ...], dict[str, tuple[str, ...]]]:
     """The names of a task's values that give text, in the file's order, as
-    a save's check reads them: a text, a value that gives text, or a run's
-    `verdict` or an input set for each run that `declared` calls text. A workflow output
-    stays a number. None of them when the document names no values.
+    a save's check reads them: a text, a value that gives text, a run's
+    input set for each run that `declared` calls text, or an outcome column
+    of `words`; and the words of each value that gives an outcome column's
+    word as it is, which a check may expect. Any other workflow output stays
+    a number. None of them when the document names no values.
     """
     scoring = document.get("scoring")
     if not isinstance(scoring, Mapping):
-        return ()
+        return (), {}
     values = scoring.get("values")
     if not isinstance(values, Mapping):
-        return ()
+        return (), {}
     groups = scoring.get("groups")
     group_names = (
         [name for name in groups if isinstance(name, str)] if isinstance(groups, Mapping) else []
     )
-    texts = {"verdict"}
+    texts: set[str] = set(words)
     rows = document.get("runs")
     for row in rows if isinstance(rows, list) else []:
         if isinstance(row, Mapping):
             texts |= {name for name in row if declared.get(name) == "text"}
-    checked = check_values(values, groups=group_names, columns={}, keys={}, texts=texts)
-    return tuple(name for name, kind in checked.kinds.items() if kind is Kind.TEXT)
+    checked = check_values(
+        values, groups=group_names, columns={}, keys={}, texts=texts, words=words
+    )
+    given = tuple(name for name, kind in checked.kinds.items() if kind is Kind.TEXT)
+    return given, dict(checked.words)
 
 
 def tree_size(tree: object) -> tuple[int, int]:
@@ -947,6 +1025,7 @@ __all__ = [
     "ValuesCheck",
     "check_names",
     "check_values",
+    "column_given",
     "direct_reads",
     "form_of",
     "forms_words",

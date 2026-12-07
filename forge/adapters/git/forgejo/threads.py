@@ -13,7 +13,6 @@ The event Forgejo pushes for an issue or a comment names the repository by
 its owner and name and the issue by its number, which is all a change needs.
 """
 
-import contextlib
 from datetime import datetime
 from typing import Any
 
@@ -168,13 +167,13 @@ class ForgejoThreads:
 
     async def unmark_answered(self, as_: Identity, thread: ThreadId) -> None:
         org, repo, number = parse_thread(thread)
-        label = await self._label(org, ANSWERED)
-        with contextlib.suppress(NotFound):
-            await self._http.call(
-                as_,
-                "DELETE",
-                f"/api/v1/repos/{segment(org)}/{segment(repo)}/issues/{number}/labels/{label}",
-            )
+        issue = f"/api/v1/repos/{segment(org)}/{segment(repo)}/issues/{number}"
+        labels = json_of(await self._http.call(as_, "GET", issue)).get("labels") or []
+        kept = [int(label["id"]) for label in labels if label.get("name") != ANSWERED]
+        if len(kept) < len(labels):
+            # Forgejo 17 refuses to take an org's label off an issue by its
+            # id, so the issue's other labels replace them all.
+            await self._http.call(as_, "PUT", f"{issue}/labels", json={"labels": kept})
         await self._patch(as_, thread, {"state": "open"})
 
     def read_event(self, kind: str, body: bytes) -> ThreadChange | None:

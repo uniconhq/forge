@@ -32,13 +32,11 @@ async def list_publications(
     require(organiser, task_scope(task), Role.OBSERVER)
     made = await ctx.forge.workspaces.list_publications(task)
     found = await pipelines.checks(ctx, task, made)
+    checked = [replace(each, check=found.get(each.id)) for each in made]
     failed = await pipelines.failed(
-        ctx, task, [name for name, check in found.items() if check == "refused"]
+        ctx, task, [each for each in checked if each.check == "refused"]
     )
-    return tuple(
-        replace(each, check=found.get(each.id), failed_checks=failed.get(each.id, ()))
-        for each in made
-    )
+    return tuple(failed.get(each.id, each) for each in checked)
 
 
 async def _held_pointer(

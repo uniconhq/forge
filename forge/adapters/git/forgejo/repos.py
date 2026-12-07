@@ -42,7 +42,7 @@ from forge.domain.content import (
 from forge.domain.errors import Conflict, Forbidden, NotFound, Unavailable
 from forge.domain.identity import PLATFORM, Identity, Platform, User
 from forge.domain.ids import VersionId, is_commit
-from forge.domain.uploads import Door
+from forge.domain.uploads import ATTRIBUTES_FILE, Door
 
 DEFAULT_BRANCH = "main"
 CREATE_MESSAGE = "Create"
@@ -54,6 +54,9 @@ BLOBS_URL_BUDGET = 1900
 """The most characters of blob shas, commas included, one read of several
 blobs names: Forgejo asks a `GetBlobs` URL to stay within about 2,083."""
 WRITE_ATTEMPTS = 4
+MADE_MEANWHILE_LOOKS = 6
+"""Looks for a repository another maker is making, the last about six
+seconds after the first at the client's backoff."""
 
 
 SEARCH_PATH = "/api/v1/repos/search"
@@ -112,8 +115,10 @@ class Repos:
         once exactly one fills it and the other is `Conflict`. Two makers at
         the same moment, as an entrant's first upload and the place made
         ahead for them, can have the loser answered with a 500 rather than
-        the refusal; the repository is looked for again, and the failure
-        stands only when there is still none.
+        the refusal, before the winner's repository can be read. When the
+        answer says the repository's files already exist, it is looked for
+        a few times (`_made_meanwhile`), and the failure stands only when
+        there is still none. Any other failure stands at once.
         """
         body = {
             "name": name,
@@ -131,19 +136,36 @@ class Repos:
         except Conflict:
             if not files or await self._existing(PLATFORM, owner, name) is not None:
                 raise
-        except Unavailable:
-            if not await self.exists(owner, name):
+        except Unavailable as failure:
+            if "files already exist" not in failure.detail or not await self._made_meanwhile(
+                owner, name
+            ):
                 raise
             if not files or await self._existing(PLATFORM, owner, name) is not None:
                 raise Conflict(f"{owner}/{name} is there already") from None
         if files:
             await self._write_first(as_, owner, name, files, author)
 
+    async def _made_meanwhile(self, owner: str, name: str) -> bool:
+        """Whether a repository of this name turns up within a few seconds.
+        Forgejo refuses a second maker once the first has put the
+        repository's files on disk, which is before the first's repository
+        can be read, so one look straight after can miss it.
+        """
+        for attempt in range(MADE_MEANWHILE_LOOKS):
+            if await self.exists(owner, name):
+                return True
+            if attempt < MADE_MEANWHILE_LOOKS - 1:
+                await self._http.pause(attempt)
+        return False
+
     async def _write_first(
         self, as_: Identity, owner: str, name: str, files: Files, author: User | None
     ) -> None:
         """The repository's first commit, which makes its default branch:
-        `Conflict` when the branch is there already, whoever made it.
+        `Conflict` when the branch is there already, whoever made it. Forgejo
+        refuses the later of two first commits at once as a rejected push,
+        a 403, whose git says the branch's reference already exists.
         """
         if await self._existing(as_, owner, name) is not None:
             raise Conflict(f"{owner}/{name} has a first commit already")
@@ -151,18 +173,23 @@ class Repos:
             {"operation": "create", "path": path, "content": _encoded(content)}
             for path, content in sorted(files.items())
         ]
-        await self._http.call(
-            as_,
-            "POST",
-            f"/api/v1/repos/{segment(owner)}/{segment(name)}/contents",
-            json={
-                "branch": DEFAULT_BRANCH,
-                "new_branch": DEFAULT_BRANCH,
-                "message": CREATE_MESSAGE,
-                "files": operations,
-                **_identity(author, self._no_reply),
-            },
-        )
+        try:
+            await self._http.call(
+                as_,
+                "POST",
+                f"/api/v1/repos/{segment(owner)}/{segment(name)}/contents",
+                json={
+                    "branch": DEFAULT_BRANCH,
+                    "new_branch": DEFAULT_BRANCH,
+                    "message": CREATE_MESSAGE,
+                    "files": operations,
+                    **_identity(author, self._no_reply),
+                },
+            )
+        except Forbidden as refused:
+            if "reference already exists" not in refused.detail:
+                raise
+            raise Conflict(f"{owner}/{name} has a first commit already") from None
 
     async def delete(self, owner: str, name: str) -> None:
         """Delete the repository, as the platform, with everything in it. One
@@ -211,7 +238,7 @@ class Repos:
                     raise exc from None
             else:
                 return True
-        if not platform_only or all(found.get(key) == value for key, value in wanted.items()):
+        if not platform_only or _as_wanted(found, wanted):
             return False
         await self._http.call(PLATFORM, "PATCH", found_at, json=wanted)
         return True
@@ -345,6 +372,18 @@ class Repos:
                         "sha": str(token),
                     }
                 )
+        # The host applies a `.gitattributes` as it stands at each file it
+        # writes, and stores a pointer written under one as a pointer to
+        # itself, so the old list goes before every file and the new one
+        # after them all.
+        listing = next((each for each in operations if each["path"] == ATTRIBUTES_FILE), None)
+        if listing is not None:
+            operations.remove(listing)
+            if listing["operation"] != "create":
+                old = {"operation": "delete", "path": ATTRIBUTES_FILE, "sha": listing["sha"]}
+                operations.insert(0, old)
+            if listing["operation"] != "delete":
+                operations.append(listing)
         written = await self._http.call(
             as_,
             "POST",
@@ -627,7 +666,7 @@ class Repos:
                     raise exc from None
             else:
                 return True
-        if list(found.get("whitelist_usernames") or []) == allowed:
+        if _names_no_one_else(found.get("whitelist_usernames"), allowed):
             return False
         await self._http.call(PLATFORM, "PATCH", f"{path}/{found['id']}", json=wanted)
         return True
@@ -950,3 +989,24 @@ def _change(commit: dict[str, Any], platform_account: str) -> Change:
         at=datetime.fromisoformat(str(at)),
         author=str(author["login"]) if author.get("login") else None,
     )
+
+
+def _as_wanted(found: dict[str, Any], wanted: dict[str, Any]) -> bool:
+    """Whether a protection read back says what `wanted` does, a list of
+    who may push or merge as `_names_no_one_else`."""
+    for key, value in wanted.items():
+        if key.endswith("_usernames"):
+            if not _names_no_one_else(found.get(key), value):
+                return False
+        elif found.get(key) != value:
+            return False
+    return True
+
+
+def _names_no_one_else(found: list[str] | None, allowed: list[str]) -> bool:
+    """Whether a list of who may push, merge or tag, as Forgejo reads it
+    back, names no one but `allowed`. Forgejo names only the repository's
+    readers there, so the platform's account, which reads a person's
+    repository as a site admin and not as a collaborator, is left out
+    though it is kept."""
+    return set(found or ()) <= set(allowed)

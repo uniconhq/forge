@@ -15,7 +15,7 @@ from forge.adapters.git.fake.orgs import FakeOrgs
 from forge.adapters.git.fake.state import State
 from forge.adapters.git.fake.threads import FakeThreads
 from forge.adapters.git.fake.uploads import FakeUploads
-from forge.adapters.git.fake.workflows import FakePrimitives, FakeWorkflows
+from forge.adapters.git.fake.workflows import FakeWorkflows
 from forge.adapters.git.fake.workspaces import FakeWorkspaces
 from forge.domain.identity import Credential, User
 
@@ -40,7 +40,6 @@ class FakeGitHost:
         self.workspaces = FakeWorkspaces(self.state, self.uploads)
         self.threads = FakeThreads(self.state)
         self.workflows = FakeWorkflows(self.state, self.uploads)
-        self.primitives = FakePrimitives(self.state)
 
     @property
     def name(self) -> str:
