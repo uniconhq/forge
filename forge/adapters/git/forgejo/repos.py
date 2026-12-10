@@ -54,6 +54,9 @@ BLOBS_URL_BUDGET = 1900
 """The most characters of blob shas, commas included, one read of several
 blobs names: Forgejo asks a `GetBlobs` URL to stay within about 2,083."""
 WRITE_ATTEMPTS = 4
+MADE_ALREADY = ("files already exist", "UQE_repository_s")
+"""What Forgejo's 500 says when another maker made the repository at the
+same moment: its files on disk, or its name in Forgejo's table."""
 MADE_MEANWHILE_LOOKS = 6
 """Looks for a repository another maker is making, the last about six
 seconds after the first at the client's backoff."""
@@ -116,7 +119,7 @@ class Repos:
         the same moment, as an entrant's first upload and the place made
         ahead for them, can have the loser answered with a 500 rather than
         the refusal, before the winner's repository can be read. When the
-        answer says the repository's files already exist, it is looked for
+        answer says the repository's files or its name already exist, it is looked for
         a few times (`_made_meanwhile`), and the failure stands only when
         there is still none. Any other failure stands at once.
         """
@@ -137,9 +140,8 @@ class Repos:
             if not files or await self._existing(PLATFORM, owner, name) is not None:
                 raise
         except Unavailable as failure:
-            if "files already exist" not in failure.detail or not await self._made_meanwhile(
-                owner, name
-            ):
+            made = any(words in failure.detail for words in MADE_ALREADY)
+            if not made or not await self._made_meanwhile(owner, name):
                 raise
             if not files or await self._existing(PLATFORM, owner, name) is not None:
                 raise Conflict(f"{owner}/{name} is there already") from None

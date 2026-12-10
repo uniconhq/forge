@@ -375,8 +375,15 @@ async def test_a_protection_that_fails_with_none_made_meanwhile_still_fails(
     assert f"PUT {repo}/collaborators/bob" not in recorder.calls()
 
 
+@pytest.mark.parametrize(
+    "said",
+    [
+        "CreateRepository: repository files already exist",
+        'CreateRepository: pq: duplicate key value violates unique constraint "UQE_repository_s"',
+    ],
+)
 async def test_a_place_another_maker_made_at_the_same_moment_counts_as_made(
-    forgejo: ForgejoForge, recorder: Recorder
+    forgejo: ForgejoForge, recorder: Recorder, said: str
 ) -> None:
     recorder.on("GET", "/api/v1/users/search", ok({"data": [{**USER, "id": 8, "login": "bob"}]}))
     repo = f"/api/v1/repos/acme/spring.sum.{U8}.sub"
@@ -385,7 +392,7 @@ async def test_a_place_another_maker_made_at_the_same_moment_counts_as_made(
     recorder.on(
         "POST",
         "/api/v1/orgs/acme/repos",
-        ok({"message": "CreateRepository: repository files already exist"}, 500),
+        ok({"message": said}, 500),
     )
     recorder.on("GET", f"{repo}/branch_protections/main", ok({"branch_name": "main"}))
     recorder.on(
