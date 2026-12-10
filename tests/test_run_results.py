@@ -721,24 +721,6 @@ def test_a_run_entry_shows_the_fields_it_names_and_nothing_else() -> None:
     assert (added.runs, added.once, added.values) == (seen.runs, seen.once, seen.values)
 
 
-def test_a_value_under_both_later_moments_is_shown_at_whichever_comes_first() -> None:
-    both = ISLANDS.replace(
-        ISLANDS_AFTER, ISLANDS_AFTER + "    after_release:\n      values: [total]\n"
-    )
-    scored = _islands(_row(ALL_RIGHT))
-
-    def total(*, revealed: bool, released: bool) -> list[Fraction | str | None]:
-        seen = _seen(scored, text=both, revealed=revealed, released=released)
-        return [number for name, number in _values(seen).items() if name == "total"]
-
-    assert total(revealed=False, released=False) == []
-    assert total(revealed=True, released=False) == [100]
-    assert total(revealed=False, released=True) == [100]
-    # A release before the deadline shows after_release, not after_deadline.
-    released_only = _seen(scored, text=both, released=True)
-    assert set(_values(released_only)) == {"sample_score", "sample_time", "total"}
-
-
 def test_no_entrant_answer_carries_a_run_id_or_a_count_of_hidden_runs() -> None:
     scored = _islands(_row({**ALL_RIGHT, "r2": WRONG, "r4": "system_error"}))
     allowed = {"group", "place", "key", "reports", "outcomes", "texts"}

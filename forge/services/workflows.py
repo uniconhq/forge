@@ -64,6 +64,7 @@ from forge.domain.content import (
     check_written_path,
     joint_token,
 )
+from forge.domain.declared_inputs import DeclaredInput, declared_inputs
 from forge.domain.errors import (
     Conflict,
     Forbidden,
@@ -197,9 +198,12 @@ class Draft:
 
 @dataclass(frozen=True, slots=True)
 class VersionDefinition:
-    """The workflow's request at a version, read back from its files."""
+    """The workflow's request at a version, read back from its files, and
+    the inputs it declares as a task's form shows them, none when the
+    request no longer reads as a workflow."""
 
     request: dict[str, Any]
+    inputs: tuple[DeclaredInput, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,7 +408,17 @@ async def read_version(ctx: Context, session: Session, ref: str) -> VersionDefin
     in. `NotFound` when there is no such version.
     """
     found = parse_workflow_ref(ref)
-    return VersionDefinition(await _read_at(ctx, await _as_user(ctx, session), found))
+    as_ = await _as_user(ctx, session)
+    request = await _read_at(ctx, as_, found)
+    try:
+        definition = run_workflow_of(request)
+    except InvalidDefinition:
+        return VersionDefinition(request)
+    expanded = await workflow_boxes.expand(
+        ctx, as_, definition, own=await names.workflow_id(ctx, found)
+    )
+    flat = expanded.flat.workflow if expanded.flat is not None else None
+    return VersionDefinition(request, declared_inputs(definition, flat))
 
 
 @action

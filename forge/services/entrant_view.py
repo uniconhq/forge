@@ -54,7 +54,7 @@ from forge.domain.errors import InvalidPath, NotFound, PortError, PublicFileTooL
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId, VersionId, WorkflowId
 from forge.domain.publication_record import Publication
-from forge.domain.run_plan import RunPlan
+from forge.domain.run_plan import RunPlan, language_inputs
 from forge.domain.run_results import compilers
 from forge.domain.run_task import Run, RunsFile
 from forge.domain.submissions import Field, run_fields_of
@@ -321,7 +321,10 @@ async def form(ctx: Context, published: PublishedTask) -> TaskForm:
     async def read() -> TaskForm:
         planned = await plan_at(ctx, published.id, published.publication.version)
         parts = {name: each.parts for name, each in planned.entrant.items() if each.parts}
-        return TaskForm(run_fields_of(planned.entrant, published.definition.inputs), parts)
+        fields = run_fields_of(
+            planned.entrant, published.definition.inputs, language_inputs(planned)
+        )
+        return TaskForm(fields, parts)
 
     key = f"published.form.{published.id}.{published.publication.version}"
     return await ctx.memo.remembered(key, FORM_KEPT, read)

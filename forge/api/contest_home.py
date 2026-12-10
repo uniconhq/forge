@@ -4,7 +4,7 @@ inputs its `show` shows, and the types they come back as.
 """
 
 from forge.domain.definitions import ContestVisibility, Rate, State, Submissions
-from forge.domain.submissions import Field
+from forge.domain.submissions import Field, Option
 from forge.domain.types import Type
 from forge.services.contest_home import (
     ContestHome,
@@ -25,6 +25,7 @@ __all__ = [
     "ContestSummary",
     "ContestVisibility",
     "Field",
+    "Option",
     "PublicFile",
     "Rate",
     "ShownInput",

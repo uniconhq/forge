@@ -8,8 +8,10 @@ the plan, `effect` says what a publication changes, `writing` writes it,
 TASK-FORMAT.md section 2 and SIMPLER-CORE.md.
 """
 
+from forge.domain.declared_inputs import DeclaredInput
 from forge.services.planning import Checked
 from forge.services.task_save.checking import check
+from forge.services.task_save.guards import shown_now
 from forge.services.task_save.listing import list_publications
 from forge.services.task_save.records import (
     CHANGED_CONTENT,
@@ -24,7 +26,7 @@ from forge.services.task_save.records import (
 )
 from forge.services.task_save.save_flow import save
 from forge.services.task_save.stored_facts import RUNS_UNREAD
-from forge.services.task_save.task_form import DeclaredInput, WorkflowForm, workflow_form
+from forge.services.task_save.task_form import WorkflowForm, workflow_form
 
 __all__ = [
     "CHANGED_CONTENT",
@@ -43,5 +45,6 @@ __all__ = [
     "check",
     "list_publications",
     "save",
+    "shown_now",
     "workflow_form",
 ]

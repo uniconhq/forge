@@ -6,7 +6,14 @@ from decimal import Decimal
 from forge.domain import exact_json
 from forge.domain.blocks.catalogue import ALL, SHOWN_FACTS
 from forge.domain.blocks.check import ValuesCheck, same_value
-from forge.domain.definitions import AFTER_RELEASE, ALWAYS, Scoring, Shown, ShowTimes
+from forge.domain.definitions import (
+    AFTER_DEADLINE,
+    AFTER_RELEASE,
+    ALWAYS,
+    Scoring,
+    Shown,
+    ShowTimes,
+)
 from forge.domain.port_values import scalar_to_text
 from forge.domain.run_task.records import OPENNESS, RELEASED_OPENNESS, SHOWN_WORDS
 from forge.domain.run_task.task_helpers import key_json
@@ -19,6 +26,7 @@ _ALWAYS_SHOWN = (
     "{name} is already shown always, which shows it after the deadline and once results "
     "are released too. Remove this one."
 )
+_OTHER_MOMENT = "{name} is already shown {moment}. Show it at one moment: remove this one."
 
 
 def run_id_of(canonical_key: str) -> str:
@@ -150,19 +158,21 @@ class ShowNames:
 
 def show_problems(show: ShowTimes, names: ShowNames) -> list[tuple[Path, str]]:
     """Each entry of `show` that names nothing it may show, at its path
-    below `scoring.show`: the same name twice in one list, or a name under a
-    later moment that `always` already shows; a value, a setting, a group
-    or a run's field the task does not have; and an output that is a file,
-    since `show` shows numbers and text. A name may be listed under both
-    later moments, to show at whichever comes first. Whether an output is
-    given once or for each run is the planner's to check (`once_problems`).
+    below `scoring.show`: the same name twice in one list, or a name an
+    earlier moment already lists, since a name has one moment; a value, a
+    setting, a group or a run's field the task does not have; and an output
+    that is a file, since `show` shows numbers and text. Whether an output
+    is given once or for each run is the planner's to check
+    (`once_problems`).
     """
     found: list[tuple[Path, str]] = []
     always = show.always
+    deadline = show.after_deadline
     for moment, shown in show.moments().items():
         later = moment != ALWAYS
         for kind in KINDS:
             sooner = set(getattr(always, kind)) if later else set()
+            other = set(getattr(deadline, kind)) if moment == AFTER_RELEASE else set()
             seen: set[str] = set()
             for index, name in enumerate(getattr(shown, kind)):
                 at: Path = (moment, kind, index)
@@ -170,10 +180,17 @@ def show_problems(show: ShowTimes, names: ShowNames) -> list[tuple[Path, str]]:
                     found.append((at, _LISTED.format(name=name)))
                 elif name in sooner:
                     found.append((at, _ALWAYS_SHOWN.format(name=name)))
+                elif name in other:
+                    found.append((at, _after_deadline(name)))
                 elif (problem := _name_problem(kind, name, names)) is not None:
                     found.append((at, problem))
                 seen.add(name)
         shown_always = {entry.of: set(entry.fields) for entry in always.runs} if later else {}
+        shown_deadline = (
+            {entry.of: set(entry.fields) for entry in deadline.runs}
+            if moment == AFTER_RELEASE
+            else {}
+        )
         picked: set[str] = set()
         for index, entry in enumerate(shown.runs):
             at = (moment, "runs", index)
@@ -201,10 +218,16 @@ def show_problems(show: ShowTimes, names: ShowNames) -> list[tuple[Path, str]]:
                     found.append((spot, _LISTED.format(name=name)))
                 elif name in shown_always.get(entry.of, ()):
                     found.append((spot, _ALWAYS_SHOWN.format(name=name)))
+                elif name in shown_deadline.get(entry.of, ()):
+                    found.append((spot, _after_deadline(name)))
                 elif (problem := _field_problem(name, names)) is not None:
                     found.append((spot, problem))
                 seen.add(name)
     return found
+
+
+def _after_deadline(name: str) -> str:
+    return _OTHER_MOMENT.format(name=name, moment=SHOWN_WORDS[AFTER_DEADLINE])
 
 
 def _name_problem(kind: str, name: str, names: ShowNames) -> str | None:
@@ -437,13 +460,30 @@ def openness(*, released: bool, revealed: bool) -> Mapping[str, int]:
     return RELEASED_OPENNESS if released and not revealed else OPENNESS
 
 
-def most_shown(shown: Iterable[ShownUnder]) -> ShownUnder:
-    """Everything any of `shown` shows, with every moment one shows it at."""
-    found: dict[Key, frozenset[str]] = {}
-    for each in shown:
-        for key, moments in each.shown.items():
-            found[key] = found.get(key, frozenset()) | moments
-    return ShownUnder(found)
+def hidden(
+    before: ShownUnder,
+    scoring: Scoring,
+    keys: Mapping[str, Mapping[str, object]],
+    rank: Mapping[str, int] = OPENNESS,
+) -> dict[Key, tuple[str, str | None]]:
+    """Each thing `before` holds that `scoring`'s `show` drops or shows later
+    by `rank` (`openness`, SIMPLER-CORE.md 9.4 and 16), with the moment it
+    was shown at and the one it would be shown at, none when dropped. The
+    runs are those `keys` holds as the save leaves them: a run no longer
+    there has nothing left to show. A run's field is compared run by run,
+    whichever entry shows it.
+    """
+    now = shown_under(scoring, keys)
+    found: dict[Key, tuple[str, str | None]] = {}
+    for key, moments in before.shown.items():
+        if key[0] == "runs" and key[1] not in keys:
+            continue
+        then = _soonest(moments, rank)
+        listed_now = now.shown.get(key)
+        at_now = _soonest(listed_now, rank) if listed_now else None
+        if at_now is None or rank[at_now] < rank[then]:
+            found[key] = (then, at_now)
+    return found
 
 
 def hidden_again(
@@ -452,32 +492,19 @@ def hidden_again(
     keys: Mapping[str, Mapping[str, object]],
     rank: Mapping[str, int] = OPENNESS,
 ) -> list[Problem]:
-    """A problem at `scoring`'s `show` for each thing `before` holds, with
-    the moments it was shown at under a publication that graded a
-    submission, that `show` drops or shows later by `rank` (`openness`,
-    SIMPLER-CORE.md 9.4 and 16), the runs being those `keys` holds as the
-    save leaves them: a run no longer there has nothing left to show. A
-    run's field is compared run by run, whichever entry shows it, and the
-    runs of one field hidden at once are told together.
+    """A problem at `scoring`'s `show` for each thing `hidden` finds, the
+    runs of one field hidden at once told together.
     """
-    now = shown_under(scoring, keys)
-    hidden: dict[tuple[str, str, str, str | None], int] = {}
-    for key, moments in before.shown.items():
-        if key[0] == "runs" and key[1] not in keys:
-            continue
-        then = _soonest(moments, rank)
-        moments_now = now.shown.get(key)
-        was = _soonest(moments_now, rank) if moments_now else None
-        if was is not None and rank[was] >= rank[then]:
-            continue
-        told = (key[0], key[1] if key[0] != "runs" else key[2], then, was)
-        hidden[told] = hidden.get(told, 0) + 1
+    told: dict[tuple[str, str, str, str | None], int] = {}
+    for key, (then, at_now) in hidden(before, scoring, keys, rank).items():
+        each = (key[0], key[1] if key[0] != "runs" else key[2], then, at_now)
+        told[each] = told.get(each, 0) + 1
     problems: list[Problem] = []
-    for (kind, name, then, was), count in hidden.items():
+    for (kind, name, then, at_now), count in told.items():
         entry = f"{name} of {count} {'run' if count == 1 else 'runs'}" if kind == "runs" else name
         problems.append(
             Problem(
-                path=("scoring", "show", was) if was else ("scoring", "show"),
+                path=("scoring", "show", at_now) if at_now else ("scoring", "show"),
                 message=f"Entrants have been shown {entry} {SHOWN_WORDS[then]}, and what they "
                 "have been shown may have been seen or kept; it would now be hidden or shown "
                 "later.",

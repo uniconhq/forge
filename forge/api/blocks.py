@@ -4,7 +4,7 @@ forms with their inputs, kinds and where each may be used, the one list
 the editor offers and the forge runs; with the leaves a value and a
 column may hold, the facts each may read, the word a fold's `missing`
 takes to leave a run out, and the languages an `exec` block's program may
-be written in. It holds nothing of any task, so any caller may read it.
+be written in, each with its name. It holds nothing of any task, so any caller may read it.
 `Better` is not a value's nor a column's, which have no direction (#490):
 it is which way a run port's report is better, given here for the
 backend's workflow and publication schemas to read.
@@ -26,6 +26,7 @@ from forge.domain.blocks.catalogue import (
     Scope,
 )
 from forge.domain.blocks.numbers import Better
+from forge.domain.environment.tools import language_name
 
 __all__ = [
     "CATALOGUE",
@@ -42,4 +43,5 @@ __all__ = [
     "Form",
     "Kind",
     "Scope",
+    "language_name",
 ]

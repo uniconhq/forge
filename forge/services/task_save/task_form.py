@@ -1,7 +1,8 @@
 from collections.abc import Mapping
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 from forge.domain.blocks.check import values_given
+from forge.domain.declared_inputs import DeclaredInput, declared_inputs
 from forge.domain.definitions import DEFAULT_RATE, DEFAULT_SUBMISSIONS
 from forge.domain.errors import InvalidName
 from forge.domain.ids import TaskId
@@ -13,27 +14,6 @@ from forge.runtime.context import Context
 from forge.services import task_files, workflows
 from forge.services.access import Organiser, require
 from forge.services.planning import _workflow
-from forge.services.task_save import sources
-
-
-@dataclass(frozen=True, slots=True)
-class DeclaredInput:
-    """One input a workflow declares, as the task form shows it: its id, its
-    type, its options on an enum, whether a task may leave it out, and the
-    title, line of help and unit the workflow gives the organiser for it,
-    each none when it gives none. Who gives it, and whether it repeats, are
-    the task's (SIMPLER-CORE.md 8), so the form reads each as given once by
-    the task until it says. A workflow gives no defaults: an entrant input's
-    `default` is the task's, in `task.yaml`.
-    """
-
-    id: str
-    type: str
-    options: tuple[str, ...] | None
-    optional: bool
-    title: str | None = None
-    help: str | None = None
-    unit: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,9 +31,8 @@ class WorkflowForm:
     """What the task form is built from: the workflow the task's `task.yaml`
     names, as written, and the inputs it declares, in the order the
     workflow gives them, or `problem`, the reason there are none: no
-    workflow named, or one that cannot be read or is in an old form;
-    `graded`, whether the task has
-    a graded submission; and `newer`, the workflow's latest version when it
+    workflow named, or one that cannot be read or is in an old form; and
+    `newer`, the workflow's latest version when it
     comes after the one the task names, which the task keeps until someone
     saves it naming another (Task 10.6.5). `text_values` names the values
     that give text, in the file's order, and `value_words` the words of each
@@ -64,7 +43,6 @@ class WorkflowForm:
     workflow: str | None
     inputs: tuple[DeclaredInput, ...] = ()
     problem: str | None = None
-    graded: bool = False
     newer: str | None = None
     text_values: tuple[str, ...] = ()
     value_words: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
@@ -79,14 +57,8 @@ async def workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> Wor
     organiser, the way a save reads it. Needs the observer role at the task.
     A task that names no workflow, or one that cannot be read, is answered
     with the reason and nothing else, since the form is how it is mended.
-    Either way it says whether the task has a graded submission.
     """
     require(organiser, task_scope(task), Role.OBSERVER)
-    graded = bool(await sources._graded_under(ctx, task))
-    return replace(await _workflow_form(ctx, organiser, task), graded=graded)
-
-
-async def _workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> WorkflowForm:
     head = await ctx.forge.content.list_files(organiser.identity, task)
     document = (await task_files.read_at(ctx, task, head.version)).request
     named = document.get("workflow")
@@ -129,16 +101,5 @@ async def _workflow_form(ctx: Context, organiser: Organiser, task: TaskId) -> Wo
         yanked=yanked,
         text_values=texts,
         value_words=value_words,
-        inputs=tuple(
-            DeclaredInput(
-                id=name,
-                type=declared.type.value,
-                options=declared.options,
-                optional=declared.optional,
-                title=declared.title,
-                help=declared.help,
-                unit=declared.unit,
-            )
-            for name, declared in workflow.inputs.items()
-        ),
+        inputs=declared_inputs(workflow, resolved[1] if resolved is not None else None),
     )

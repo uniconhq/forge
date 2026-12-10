@@ -55,6 +55,7 @@ from forge.domain.definitions import (
     title_of,
 )
 from forge.domain.environment import TASK_SET
+from forge.domain.environment.tools import language_name, tool_words
 from forge.domain.errors import Conflict, NotFound, PortError
 from forge.domain.identity import PLATFORM
 from forge.domain.ids import ContestId, TaskId, VersionId
@@ -89,7 +90,12 @@ LIST_TRIES = 3
 
 @dataclass(frozen=True, slots=True)
 class Toolchain:
-    picked: str
+    """A language a task's toolchain is prepared for, as people say it:
+    its `name`, the `tool` picked with its version, `gcc 14.3.0`, and the
+    `version` the task named, none for the newest."""
+
+    name: str
+    tool: str
     version: str | None
 
 
@@ -276,7 +282,9 @@ async def state(ctx: Context, organiser: Organiser, task: TaskId) -> TaskState:
     locked = await at(ctx, task, latest.version) if latest is not None else None
     toolchains = {
         language: Toolchain(
-            entry.picked, str(entry.asked["version"]) if "version" in entry.asked else None
+            language_name(language),
+            tool_words(entry.picked),
+            str(entry.asked["version"]) if "version" in entry.asked else None,
         )
         for language, entry in (locked.sets[TASK_SET]["linux-64"] if locked else {}).items()
     }

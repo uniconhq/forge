@@ -103,6 +103,33 @@ async def test_a_version_reads_as_its_request(setup: Setup, acme: Acme) -> None:
 
     assert read.request["inputs"]["code"] == {"type": "folder", "title": "Solution"}
     assert read.request["outputs"]["score"] == "${{ steps.compare.score }}"
+    [language] = [each for each in read.inputs if each.id == "language"]
+    assert language.options is not None
+    assert [(option.id, option.name) for option in language.options][:3] == [
+        ("c", "C"),
+        ("cpp", "C++"),
+        ("java", "Java"),
+    ]
+
+
+async def test_a_version_names_the_languages_an_input_gives_a_box(setup: Setup, acme: Acme) -> None:
+    inputs = {**CLASSIC_REQUEST["inputs"], "colour": {"type": "enum", "options": ["cpp", "red"]}}
+    given = {name: f"${{{{ inputs.{name} }}}}" for name in CLASSIC_REQUEST["inputs"]}
+    request = {
+        "inputs": inputs,
+        "steps": [{"id": "run", "use": "unicon/classic@v6", "with": given}],
+        "outputs": {"score": "${{ steps.run.score }}"},
+    }
+    bob = await _own(setup, acme)
+    draft = await workflows.read_draft(setup, bob, "bob", "tuned")
+    await workflows.save(setup, bob, "bob", "tuned", request, draft.token)
+    await workflows.create_version(setup, bob, "bob", "tuned", "v1")
+
+    read = await workflows.read_version(setup, bob, "bob/tuned@v1")
+
+    named = {each.id: each.options for each in read.inputs if each.options is not None}
+    assert [option.name for option in named["language"]][:2] == ["C", "C++"]
+    assert [option.name for option in named["colour"]] == ["cpp", "red"]
 
 
 async def test_a_key_the_request_does_not_know_is_refused_at_save(setup: Setup, acme: Acme) -> None:

@@ -60,7 +60,30 @@ NAMES = {
     "rust": "Rust",
     "r": "R",
     "ruby": "Ruby",
+    "ipynb": "Jupyter notebook",
 }
+TOOL_NAMES = {
+    "gcc": "gcc",
+    "gxx": "gcc",
+    "openjdk": "OpenJDK",
+    "nodejs": "Node.js",
+    "dotnet": ".NET",
+}
+"""A toolchain's package as people know it, where the language's name does
+not already say it."""
+
+
+def language_name(name: str) -> str:
+    """What people call a language a program may be written in."""
+    return NAMES.get(name, name)
+
+
+def tool_words(picked: str) -> str:
+    """A toolchain as it was picked, `gxx 14.3.0`, as people say it:
+    `gcc 14.3.0`, or `3.14.3` for Python, whose name says the tool."""
+    tool, _, version = picked.partition(" ")
+    named = TOOL_NAMES.get(tool)
+    return f"{named} {version}" if named else version
 
 
 def language(name: str) -> str:

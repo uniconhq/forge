@@ -14,7 +14,7 @@ from forge.domain.run_plan.changes import (
     scores_only,
     steps_run_again,
 )
-from forge.domain.run_plan.environment_plan import builds_packages
+from forge.domain.run_plan.environment_plan import builds_packages, language_inputs
 from forge.domain.run_plan.models import (
     FileFact,
     FilesNamed,
@@ -69,6 +69,7 @@ __all__ = [
     "builds_packages",
     "compared_of",
     "files_named",
+    "language_inputs",
     "once_steps",
     "order_problems",
     "pin_moved",

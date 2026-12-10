@@ -40,8 +40,6 @@ from forge.domain.run_task import (
     hidden_again,
     manifest_files,
     members,
-    most_shown,
-    openness,
     self_reported_question,
     shown_under,
     unreleased,
@@ -1370,21 +1368,23 @@ def test_each_scoring_refusal_names_its_path(
     assert any(words in message for message in at(found, path)), found.problems
 
 
-def test_a_name_under_both_later_moments_is_shown_at_whichever_comes_first(
+def test_a_name_under_both_later_moments_is_refused_at_the_second(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     both = ISLANDS.replace(
-        "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n",
-        "      runs: [{of: all, fields: [verdict, score, time_ms]}]\n"
-        "    after_release:\n"
+        ISLANDS_AFTER,
+        ISLANDS_AFTER + "    after_release:\n"
         "      values: [st1]\n"
-        "      inputs: [time_limit]\n"
         "      runs: [{of: all, fields: [score]}]\n",
     )
 
-    task = ok(islands(primitives, both))
+    found = islands(primitives, both)
 
-    assert task.show.after_release.values == ["st1"]
+    said = "st1 is already shown after the deadline. Show it at one moment: remove this one."
+    assert at(found, "scoring.show.after_release.values[0]") == [said]
+    assert at(found, "scoring.show.after_release.runs[0].fields[0]") == [
+        said.replace("st1", "score")
+    ]
 
 
 def test_a_number_is_one_key_however_it_is_written(
@@ -1599,38 +1599,6 @@ def test_what_was_shown_cannot_be_hidden_or_shown_later() -> None:
     assert len(hidden_again(before, _scoring(later), {"r3": ISLANDS_KEYS["r3"]})) == 3
 
 
-def test_what_was_shown_is_every_moment_any_publication_showed_it_at() -> None:
-    first = ShownUnder(
-        {("values", "a"): frozenset({ALWAYS}), ("values", "b"): frozenset({AFTER_RELEASE})}
-    )
-    second = ShownUnder({("values", "b"): frozenset({AFTER_DEADLINE})})
-
-    assert most_shown([first, second]) == ShownUnder(
-        {
-            ("values", "a"): frozenset({ALWAYS}),
-            ("values", "b"): frozenset({AFTER_DEADLINE, AFTER_RELEASE}),
-        }
-    )
-
-
-def test_a_name_under_both_later_moments_counts_as_shown_at_whichever_came_first() -> None:
-    both = ISLANDS.replace(
-        ISLANDS_AFTER, ISLANDS_AFTER + "    after_release:\n      values: [total]\n"
-    )
-    before = shown_under(_scoring(both), ISLANDS_KEYS)
-    deadline_only = _scoring(ISLANDS)
-
-    assert before.shown[("values", "total")] == {AFTER_DEADLINE, AFTER_RELEASE}
-    # Before the deadline, with results released, the release came first.
-    assert [
-        problem["message"].split(",")[0]
-        for problem in hidden_again(
-            before, deadline_only, ISLANDS_KEYS, openness(released=True, revealed=False)
-        )
-    ] == ["Entrants have been shown total once results are released"]
-    assert hidden_again(before, deadline_only, ISLANDS_KEYS) == []
-
-
 def test_what_after_release_listed_counts_as_not_shown_without_a_release() -> None:
     shown = ShownUnder(
         {
@@ -1695,7 +1663,8 @@ def test_a_value_listed_sooner_than_what_it_reads_is_refused(
     # A name show does not list is free to read, and so is one listed as
     # soon or sooner.
     ok(islands(primitives, RELEASING))
-    ok(islands(primitives, RELEASING.replace("values: [st2]", "values: [st1, st2, total]")))
+    together = RELEASING.replace("      values: [st1]\n", "", 1)
+    ok(islands(primitives, together.replace("values: [st2]", "values: [st1, st2, total]")))
 
 
 def test_an_entered_mark_under_after_release_is_not_given_away_by_a_value_shown_sooner(

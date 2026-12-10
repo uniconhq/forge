@@ -71,6 +71,17 @@ def languages_in(
     return {"python" if each == "ipynb" else each for each in found}
 
 
+def language_inputs(plan: RunPlan) -> set[str]:
+    """The entrant inputs that give a program's language."""
+    return {
+        program[LANGUAGE]["entrant"]
+        for step in plan.steps.values()
+        for inputs in _inputs_of(step)
+        for program in programs_in(inputs)
+        if "entrant" in program.get(LANGUAGE, {})
+    }
+
+
 def _inputs_of(step: RunStep) -> list[Mapping[str, Any]]:
     if step.inputs is not None:
         return [step.inputs]

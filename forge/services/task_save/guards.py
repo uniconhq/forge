@@ -1,5 +1,6 @@
 import builtins
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
@@ -27,9 +28,9 @@ from forge.domain.release import in_words
 from forge.domain.roles import contest_id_of, task_scope
 from forge.domain.run_task import (
     RunTask,
+    ShownUnder,
     fewer_runs,
     hidden_again,
-    most_shown,
     openness,
     shown_under,
     unreleased,
@@ -52,51 +53,63 @@ async def _shown_before_runs(
     definition: TaskDefinition,
     run_task: RunTask | None,
 ) -> list[str]:
-    """Warnings for T7 and T10: what `show` showed entrants under a
-    publication that graded or was served, values, inputs, outputs and
-    each run's fields, that the save hides again or shows later. The runs
-    are each publication's, from its runs file, and those the save leaves.
-    A take-back does not undo an earlier exposure.
+    """Warnings for T7 and T10: what entrants are shown now (`shown_now`)
+    that the save hides again or shows later, and each value shown during
+    the contest that would read fewer runs. A take-back does not undo an
+    earlier exposure.
     """
-    publications = await ctx.forge.workspaces.list_publications(task)
-    counted = await sources._graded_under(ctx, task) | await _served(ctx, task, publications)
-    if not counted:
+    now = await shown_now(ctx, task)
+    if now is None:
         return []
-    periods = await timelines.released_periods(ctx, task)
-    own = await entrant_view.live(ctx, task, publications)
-    shown_by_release = {
-        publication.id
-        for index, publication in enumerate(own)
-        for start, end in periods
-        if (end is None or publication.at <= end)
-        and (index + 1 == len(own) or own[index + 1].at > start)
-    }
-    rank = openness(released=bool(periods), revealed=await _task_revealed(ctx, task))
-    shown = []
-    read = []
-    for publication in publications:
-        if publication.id not in counted:
-            continue
-        found = await sources._definition_of(ctx, task, publication)
-        if found is None:
-            continue
-        runs = await sources._runs_file_of(ctx, task, publication)
-        held = {run.id: run.key for run in runs.runs} if runs is not None else {}
-        each = shown_under(found.scoring, held)
-        if publication.id not in shown_by_release:
-            each = unreleased(each)
-        shown.append(each)
-        if run_task is not None and runs is not None:
-            read.append((each, runs.reads))
     keys = {run.id: run.key for run in run_task.runs} if run_task is not None else {}
-    problems = hidden_again(most_shown(shown), definition.scoring, keys, rank)
-    if run_task is not None:
-        problems += fewer_runs(read, run_task)
-    since = min(publication.at for publication in publications if publication.id in counted)
+    problems = hidden_again(now.shown, definition.scoring, keys, now.rank)
+    if run_task is not None and now.reads is not None:
+        problems += fewer_runs([(now.shown, now.reads)], run_task)
     return [
-        f"Under publications saved since {in_words(since)}: {problem['message']}"
+        f"Under the publication entrants are on, saved {in_words(now.live.at)}: "
+        f"{problem['message']}"
         for problem in problems
     ]
+
+
+@dataclass(frozen=True, slots=True)
+class ShownNow:
+    """What entrants are shown now: the live publication, what its `show`
+    shows of its runs with the moments, the runs each value read, and how
+    soon each moment shows (`openness`)."""
+
+    live: Publication
+    shown: ShownUnder
+    reads: Mapping[str, frozenset[str]] | None
+    rank: Mapping[str, int]
+
+
+async def shown_now(ctx: Context, task: TaskId) -> ShownNow | None:
+    """What entrants are shown now, under the live publication, the one they
+    are on, not a newer one not yet taken over; none while nothing was
+    shown, no submission graded and the task never served, or while the
+    live publication does not read. What `after_release` lists counts only
+    if the live publication was the task's own during a release.
+    """
+    publications = await ctx.forge.workspaces.list_publications(task)
+    own = await entrant_view.live(ctx, task, publications)
+    if not own:
+        return None
+    if not (await sources._graded_under(ctx, task) or await _served(ctx, task, publications)):
+        return None
+    live = own[-1]
+    definition = await sources._definition_of(ctx, task, live)
+    if definition is None:
+        return None
+    runs = await sources._runs_file_of(ctx, task, live)
+    shown = shown_under(
+        definition.scoring, {run.id: run.key for run in runs.runs} if runs is not None else {}
+    )
+    periods = await timelines.released_periods(ctx, task)
+    if not any(end is None or live.at <= end for _, end in periods):
+        shown = unreleased(shown)
+    rank = openness(released=bool(periods), revealed=await _task_revealed(ctx, task))
+    return ShownNow(live, shown, runs.reads if runs is not None else None, rank)
 
 
 async def _task_revealed(ctx: Context, task: TaskId) -> bool:

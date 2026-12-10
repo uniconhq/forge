@@ -34,7 +34,7 @@ finds the submission it made instead of making a second.
 
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
@@ -45,6 +45,7 @@ import yaml
 from forge.domain import exact_json
 from forge.domain.contracts import violation
 from forge.domain.definitions import DEFAULT_MAX_SIZE, ENTRANT, Form, Part
+from forge.domain.environment.tools import language_name
 from forge.domain.errors import InvalidInputs
 from forge.domain.ids import SubmissionId, VersionId
 from forge.domain.run_task import Run
@@ -71,6 +72,15 @@ class FieldPart:
 
 
 @dataclass(frozen=True, slots=True)
+class Option:
+    """One option of an enum input: its `id`, what a submission gives, and
+    its `name`, what the form shows, a language by its name."""
+
+    id: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
 class Field:
     """One input the entrant gives: what the plan declares of it, its type
     and an enum's options, the task's form details, its label, default,
@@ -80,7 +90,7 @@ class Field:
     id: str
     type: Type
     label: str
-    options: tuple[str, ...] | None = None
+    options: tuple[Option, ...] | None = None
     default: Any = None
     min: int | Decimal | None = None
     max: int | Decimal | None = None
@@ -92,11 +102,14 @@ class Field:
         return self.type in FILES
 
 
-def run_fields_of(entrant: Mapping[str, Any], inputs: Mapping[str, Any]) -> tuple[Field, ...]:
+def run_fields_of(
+    entrant: Mapping[str, Any], inputs: Mapping[str, Any], languages: Collection[str] = ()
+) -> tuple[Field, ...]:
     """A task's entrant inputs, each from its run plan's `entrant` entry
     and the form details `task.yaml` gives an input made the entrant's,
     `{entrant: {...}}`: in the order `inputs` lists them, then the rest by
-    name. A file's most size is the plan's.
+    name. A file's most size is the plan's. The options of an input in
+    `languages`, which gives a program's language, are named as languages.
     """
     order = [name for name in inputs if name in entrant]
     order += sorted(name for name in entrant if name not in order)
@@ -112,7 +125,11 @@ def run_fields_of(entrant: Mapping[str, Any], inputs: Mapping[str, Any]) -> tupl
                 id=name,
                 type=Type(declared.type),
                 label=form.label or name,
-                options=tuple(form.options or declared.options or ()) or None,
+                options=tuple(
+                    Option(option, language_name(option) if name in languages else option)
+                    for option in form.options or declared.options or ()
+                )
+                or None,
                 default=form.default,
                 min=form.min,
                 max=form.max,
@@ -467,8 +484,9 @@ def value_problem(entry: Field, value: object) -> str | None:
             if not isinstance(value, bool):
                 return "This must be true or false."
         case Type.ENUM:
-            if value not in (entry.options or ()):
-                return f"Choose one of {', '.join(entry.options or ())}."
+            options = entry.options or ()
+            if value not in [option.id for option in options]:
+                return f"Choose one of {', '.join(option.name for option in options)}."
         case _:
             return "This input does not take a value."
     return None

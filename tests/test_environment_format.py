@@ -4,7 +4,13 @@ import pytest
 from pydantic import ValidationError
 
 from forge.domain.environment import Environment
-from forge.domain.environment.tools import LANGUAGES, SOURCES, VERSIONS
+from forge.domain.environment.tools import (
+    LANGUAGES,
+    SOURCES,
+    VERSIONS,
+    language_name,
+    tool_words,
+)
 from forge.domain.yaml_models import path_text, problems_of
 
 
@@ -162,3 +168,16 @@ def test_c_and_cpp_versions_must_agree(monkeypatch: pytest.MonkeyPatch) -> None:
     assert refusals({"c": {"version": "16"}, "cpp": {"version": "15"}}) == [
         ("cpp.version", "C version 16 and C++ version 15 must agree")
     ]
+
+
+def test_a_language_and_its_toolchain_are_named_as_people_say_them() -> None:
+    assert [language_name(name) for name in ("cpp", "csharp", "ipynb", "elixir")] == [
+        "C++",
+        "C#",
+        "Jupyter notebook",
+        "elixir",
+    ]
+    assert [
+        tool_words(picked)
+        for picked in ("gxx 14.3.0", "nodejs 24.1.0", "python 3.14.3", "r-base 4.5.1")
+    ] == ["gcc 14.3.0", "Node.js 24.1.0", "3.14.3", "4.5.1"]

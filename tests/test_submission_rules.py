@@ -21,6 +21,7 @@ from forge.domain.run_task import Run
 from forge.domain.submissions import (
     Field,
     FieldPart,
+    Option,
     SubmittedInput,
     UploadedFile,
     key_is_valid,
@@ -148,14 +149,17 @@ def test_the_form_is_the_plans_inputs_with_the_tasks_details_in_its_order() -> N
         id="language",
         type=Type.ENUM,
         label="Language",
-        options=("python", "cpp"),
+        options=(Option("python", "python"), Option("cpp", "cpp")),
         default="python",
     )
     assert by_id["submission"].max_size == 1024 and by_id["submission"].label == "Your solution"
     assert (by_id["alpha"].min, by_id["alpha"].max, by_id["alpha"].default) == (0, 1, 0.5)
     assert (by_id["note"].label, by_id["note"].max_size) == ("note", DEFAULT_MAX_SIZE)
     workflows = run_fields_of({"language": ENTRANT["language"]}, {})
-    assert workflows[0].options == ("c", "cpp", "java", "python")
+    assert [option.id for option in workflows[0].options or ()] == ["c", "cpp", "java", "python"]
+    # An input that gives a program's language names each option.
+    named = run_fields_of({"language": ENTRANT["language"]}, {}, {"language"})
+    assert [option.name for option in named[0].options or ()] == ["C", "C++", "Java", "Python"]
 
 
 FIELDS = run_fields_of(ENTRANT, INPUTS)

@@ -140,7 +140,8 @@ from forge.domain.release import Extension
 from forge.domain.roles import Role, contest_id_of, task_scope
 from forge.domain.run_plan import RunPlan
 from forge.domain.run_showing import TextAt, ValueShown
-from forge.domain.run_task import ShowNames, draft_problems
+from forge.domain.run_task import RunTask, ShowNames, draft_problems, hidden
+from forge.domain.run_task.show_rules import KINDS
 from forge.domain.sample import samples
 from forge.domain.sessions import Session
 from forge.domain.step_data import RESULT_VERSION
@@ -154,6 +155,7 @@ from forge.domain.uploads import (
     pointer_text,
     read_pointer,
 )
+from forge.domain.workflow_definition import RunWorkflow
 from forge.domain.yaml_models import (
     InvalidDefinition,
     Problem,
@@ -1006,20 +1008,7 @@ async def preview(
             TASK_FILE,
             [Problem(path=("moment",), message=f"Preview at {joined(list(PREVIEW_MOMENTS))}.")],
         )
-    head = await ctx.forge.content.list_files(PLATFORM, task)
-    request = (await task_files.read_at(ctx, task, head.version)).request
-    checked = await ctx.memo.remembered(
-        f"preview.checked.{task}.{head.version}",
-        CHECKED_KEPT,
-        lambda: task_save.check(ctx, PLATFORM, task, head, {}, request),
-    )
-    if checked.errors:
-        raise InvalidDefinition(TASK_FILE, list(checked.errors))
-    definition, run_task, plan = checked.definition, checked.run_task, checked.run_plan
-    assert definition is not None and run_task is not None and plan is not None
-    workflow = await entrant_view.workflow_of(ctx, plan)
-    held = entrant_view.held(definition, run_task.runs_file(), plan, workflow)
-    definition = _with_show(definition, plan, held, show)
+    definition, run_task, plan, workflow = await _drafted(ctx, task, show)
     # The runs shown during the contest follow the draft's show.
     held = entrant_view.held(
         definition, replace(run_task, show=definition.scoring.show).runs_file(), plan, workflow
@@ -1039,6 +1028,67 @@ async def preview(
         preview=True,
     )
     return ShowPreview(moment, result.hidden or 0, result, tuple(samples(held.runs, plan)))
+
+
+async def _drafted(
+    ctx: Context, task: TaskId, show: Mapping[str, Any]
+) -> tuple[TaskDefinition, RunTask, RunPlan, RunWorkflow]:
+    """The task as saved, checked as its save checks it, with the draft
+    `show` in place of its own (`_with_show`), its run task, plan and
+    workflow. `InvalidDefinition` for a saved task or a draft that does not
+    read.
+    """
+    head = await ctx.forge.content.list_files(PLATFORM, task)
+    request = (await task_files.read_at(ctx, task, head.version)).request
+    checked = await ctx.memo.remembered(
+        f"preview.checked.{task}.{head.version}",
+        CHECKED_KEPT,
+        lambda: task_save.check(ctx, PLATFORM, task, head, {}, request),
+    )
+    if checked.errors:
+        raise InvalidDefinition(TASK_FILE, list(checked.errors))
+    definition, run_task, plan = checked.definition, checked.run_task, checked.run_plan
+    assert definition is not None and run_task is not None and plan is not None
+    workflow = await entrant_view.workflow_of(ctx, plan)
+    held = entrant_view.held(definition, run_task.runs_file(), plan, workflow)
+    return _with_show(definition, plan, held, show), run_task, plan, workflow
+
+
+@dataclass(frozen=True, slots=True)
+class ShowHidden:
+    """What a draft `show` hides of what entrants are shown now, or shows
+    later: each value, setting and output by its name, and each field of a
+    run hidden of at least one run.
+    """
+
+    values: tuple[str, ...] = ()
+    inputs: tuple[str, ...] = ()
+    outputs: tuple[str, ...] = ()
+    runs: tuple[str, ...] = ()
+
+
+@action
+async def show_hidden(
+    ctx: Context, organiser: Organiser, task: TaskId, show: Mapping[str, Any]
+) -> ShowHidden:
+    """What the draft `show` would hide of what entrants are shown now, the
+    question the save asks (`task_save.shown_now`, `hidden`), for the task
+    as saved. Nothing while nothing has been shown. Needs the observer role
+    at the task. `InvalidDefinition` as the preview's.
+    """
+    require(organiser, task_scope(task), Role.OBSERVER)
+    definition, run_task, _, _ = await _drafted(ctx, task, show)
+    now = await task_save.shown_now(ctx, task)
+    if now is None:
+        return ShowHidden()
+    scoring = definition.scoring
+    keys = {run.id: run.key for run in run_task.runs}
+    found = hidden(now.shown, scoring, keys, now.rank)
+    named = {
+        kind: tuple(dict.fromkeys(key[-1] for key in found if key[0] == kind))
+        for kind in (*KINDS, "runs")
+    }
+    return ShowHidden(named["values"], named["inputs"], named["outputs"], named["runs"])
 
 
 def _with_show(

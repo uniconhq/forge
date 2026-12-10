@@ -433,6 +433,7 @@ async def test_released_files_moving_between_release_and_reveal_warn_only_when_h
     assert len(before) == 3
     assert all("of 2 runs once results are released" in line for line in before)
     assert any("input of 2 runs" in line for line in before)
+    await _checked_again(setup, acme)
     clock.set(AFTER_CLOSE)
     # After the deadline all shows the rest anyway: only the inputs move.
     after = await _warn_save(setup, acme, islands.task, RELEASING)

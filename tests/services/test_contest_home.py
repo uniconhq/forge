@@ -22,6 +22,7 @@ from forge.domain.ids import ContestId, TaskId
 from forge.domain.registration import Status
 from forge.domain.release import Closed
 from forge.domain.roles import Role, Scope
+from forge.domain.submissions import Option
 from forge.domain.types import Type
 from forge.runtime.setup import Setup
 from forge.services import contest_home, contests, entrants
@@ -170,7 +171,7 @@ async def test_a_task_page_gives_the_published_statement_caps_and_form(
     assert (page.submissions.max, page.submissions.rate) == (50, Rate(count=1, per=30))
     assert [(field.id, field.type, field.label, field.options) for field in page.inputs] == [
         ("code", Type.FOLDER, "Your solution", None),
-        ("language", Type.ENUM, "Language", ("python",)),
+        ("language", Type.ENUM, "Language", (Option("python", "Python"),)),
     ]
 
 

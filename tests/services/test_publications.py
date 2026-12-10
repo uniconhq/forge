@@ -1256,19 +1256,20 @@ async def test_the_task_form_reads_the_inputs_its_workflow_declares(
         ("time_limit", "number"),
         ("memory_limit", "number"),
     ]
-    assert form.inputs[1].options == (
-        "c",
-        "cpp",
-        "java",
-        "kotlin",
-        "python",
-        "javascript",
-        "typescript",
-        "csharp",
-        "rust",
-        "r",
-        "ruby",
-    )
+    assert form.inputs[1].options is not None
+    assert [(option.id, option.name) for option in form.inputs[1].options] == [
+        ("c", "C"),
+        ("cpp", "C++"),
+        ("java", "Java"),
+        ("kotlin", "Kotlin"),
+        ("python", "Python"),
+        ("javascript", "JavaScript"),
+        ("typescript", "TypeScript"),
+        ("csharp", "C#"),
+        ("rust", "Rust"),
+        ("r", "R"),
+        ("ruby", "Ruby"),
+    ]
     assert [(field.title, field.unit) for field in form.inputs] == [
         ("Solution", None),
         ("Language", None),

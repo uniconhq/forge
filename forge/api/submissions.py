@@ -4,8 +4,8 @@ shows it, the files one was made with and the door to download one; any
 row's submission as organisers read it, everything filled in; a text a
 result shows, to whoever is shown it, an entrant by where it is shown
 (`TextAt`), and a file or folder input of a run it shows, by the run's
-group and place; the staff preview of a draft `show` at a moment; and the
-types they take and come back as.
+group and place; the staff preview of a draft `show` at a moment, and
+what it would hide; and the types they take and come back as.
 """
 
 from forge.domain.grading import GradingStatus
@@ -16,6 +16,7 @@ from forge.services.entrant_view import ShownInput
 from forge.services.submissions import (
     PREVIEW_MOMENTS,
     Result,
+    ShowHidden,
     ShowPreview,
     Submission,
     SubmittedFiles,
@@ -29,6 +30,7 @@ from forge.services.submissions import (
     preview,
     read_organised_text,
     read_text,
+    show_hidden,
     shown_input,
     submit,
 )
@@ -37,6 +39,7 @@ __all__ = [
     "PREVIEW_MOMENTS",
     "GradingStatus",
     "Result",
+    "ShowHidden",
     "ShowPreview",
     "ShownInput",
     "Submission",
@@ -55,6 +58,7 @@ __all__ = [
     "preview",
     "read_organised_text",
     "read_text",
+    "show_hidden",
     "shown_input",
     "submit",
 ]
