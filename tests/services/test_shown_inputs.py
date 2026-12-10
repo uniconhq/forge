@@ -290,7 +290,7 @@ async def test_the_preview_takes_an_output_given_once_under_its_ports_name(
     # Nothing is published yet: the preview reads the saved draft.
     assert (await submissions.preview(setup, acme.ada, task, {}, "always")).result.runs == ()
     [save] = await _rows(setup, "save")
-    for step in ("build-game-judge", "build-decide"):
+    for step in ("build-entrant+judge-judge", "build-decide"):
         await _step(setup, acme, save.id, "save", step, _built())
     assert await _report(setup, save.id, "save") is GradingStatus.DONE
     await setup.settle()

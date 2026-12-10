@@ -28,10 +28,10 @@ from forge.domain.run_workflow import (
     WallLimit,
     WorkflowFiles,
     WorkflowManifest,
-    check_run_workflow,
     manifest_paths,
 )
 from forge.domain.types import Type
+from forge.domain.workflow_boxes import FlatWorkflow, flatten
 from forge.domain.workflow_definition import (
     PIPELINE_STEPS,
     REFERENCE_ALONE,
@@ -50,7 +50,7 @@ from forge.domain.yaml_models import (
     name_rule,
     path_text,
 )
-from forge.testing import CLASSIC, CLASSIC_REQUEST, RUN_WORKFLOWS
+from forge.testing import CLASSIC, CLASSIC_REQUEST, RUN_WORKFLOWS, check_written
 from tests.conftest import sibling
 
 CLASSIC_V4 = "unicon/classic@v6"
@@ -98,7 +98,7 @@ def checked(
     given: dict[str, Any],
     workflow_files: WorkflowFiles | None,
 ) -> RunWorkflowCheck:
-    return check_run_workflow(run_workflow_of(given), primitives, workflow_files)
+    return check_written(run_workflow_of(given), primitives, workflow_files)[1]
 
 
 def problems(
@@ -130,7 +130,7 @@ def test_each_built_in_run_workflow_parses_and_types(
     workflow = run_workflow_of(document(ref))
 
     assert isinstance(workflow, RunWorkflow)
-    assert check_run_workflow(workflow, primitives, files(ref)).problems == []
+    assert check_written(workflow, primitives, files(ref))[1].problems == []
 
 
 def test_references_read_a_workflows_files_and_a_programs_outputs() -> None:
@@ -138,7 +138,10 @@ def test_references_read_a_workflows_files_and_a_programs_outputs() -> None:
     assert parse_reference("workflow.diff/program.yaml") == Reference(
         "workflow", "diff/program.yaml"
     )
-    entrant = parse_reference("steps.game.entrant.time_ms")
+    with pytest.raises(BadReference):
+        parse_reference("steps.game.entrant.time_ms")
+    # Only forge's flat workflow names a linked step's program in its group.
+    entrant = parse_reference("steps.game.entrant.time_ms", flat=True)
     assert entrant == Reference("steps", "game", "time_ms", "entrant")
     assert entrant.port == "entrant.time_ms"
     assert str(entrant) == "${{ steps.game.entrant.time_ms }}"
@@ -167,8 +170,7 @@ def test_a_bad_reference_lists_the_forms_a_reference_has() -> None:
             parse_reference(bad)
         assert str(raised.value) == (
             f"Unicon cannot read ${{{{ {bad} }}}}. Write ${{{{ inputs.<id> }}}}, "
-            "${{ steps.<id>.<output> }}, ${{ steps.<id>.<program>.<output> }} or "
-            "${{ workflow.<path> }}."
+            "${{ steps.<id>.<output> }} or ${{ workflow.<path> }}."
         )
     with pytest.raises(BadReference) as spaced:
         parse_reference("workflow.diff/ x")
@@ -289,22 +291,17 @@ def test_a_step_cannot_take_the_name_of_a_step_unicon_adds(name: str) -> None:
     ]
 
 
-def test_a_program_setting_named_by_a_number_is_refused_beside_unknown_names(
+def test_an_unknown_setting_of_a_linked_step_is_refused_at_it(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    judge = step(given, "game")["with"]["programs"]["judge"]
-    judge[7] = "x"
-    judge["zeta"] = "x"
+    step(given, "judge")["with"]["zeta"] = "x"
 
     assert problems(primitives, given, INTERACTIVE_V2) == [
         {
-            "path": ("steps", 0, "with", "programs", "judge", "7"),
-            "message": "7 is not an input's name. Remove it.",
-        },
-        {
-            "path": ("steps", 0, "with", "programs", "judge", "zeta"),
+            "path": ("steps", 1, "with", "zeta"),
             "message": "unicon/exec has no input called zeta. Remove it.",
+            "step": "judge",
         },
     ]
 
@@ -324,15 +321,16 @@ def test_a_run_workflow_has_no_test_fields(primitives: dict[str, PrimitiveDeclar
 
 def test_a_step_output_cannot_raise_a_limit(primitives: dict[str, PrimitiveDeclaration]) -> None:
     given = document(INTERACTIVE_V2)
-    step(given, "decide")["with"]["memory_limit"] = "${{ steps.game.judge.memory_kb }}"
-    step(given, "decide")["with"]["cpu_time_limit"] = "${{ steps.game.entrant.time_ms }}"
+    step(given, "decide")["with"]["memory_limit"] = "${{ steps.judge.memory_kb }}"
+    step(given, "decide")["with"]["cpu_time_limit"] = "${{ steps.entrant.time_ms }}"
 
     found = problems(primitives, given, INTERACTIVE_V2)
 
     assert found == [
         {
-            "path": ("steps", 1, "with", limit),
+            "path": ("steps", 2, "with", limit),
             "message": "This value raises a limit, so it must be known when the task is saved.",
+            "step": "decide",
         }
         for limit in ("cpu_time_limit", "memory_limit")
     ]
@@ -765,8 +763,8 @@ def test_a_programs_reports_are_marked_per_program(
     found = checked(primitives, document(INTERACTIVE_V2), files(INTERACTIVE_V2))
 
     assert found.problems == []
-    assert found.steps["game"].programs["judge"].controlled_by == {"judge"}
-    assert found.steps["game"].programs["entrant"].controlled_by == {"code"}
+    assert found.steps["entrant+judge"].programs["judge"].controlled_by == {"judge"}
+    assert found.steps["entrant+judge"].programs["entrant"].controlled_by == {"code"}
     assert found.steps["decide"].program.controlled_by == frozenset()
 
 
@@ -774,10 +772,8 @@ def test_a_programs_reports_are_its_outputs_and_may_be_missing(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    step(given, "game")["with"]["programs"]["judge"]["manifest"] = (
-        "${{ workflow.judge/program.yaml }}"
-    )
-    given["outputs"]["score"] = "${{ steps.game.judge.score }}"
+    step(given, "judge")["with"]["manifest"] = "${{ workflow.judge/program.yaml }}"
+    given["outputs"]["score"] = "${{ steps.judge.score }}"
     judge_files = files(
         INTERACTIVE_V2,
         {"judge/program.yaml": b"values:\n  score: {better: higher, at_least: 0, at_most: 1}\n"},
@@ -786,19 +782,20 @@ def test_a_programs_reports_are_its_outputs_and_may_be_missing(
     found = checked(primitives, given, judge_files)
 
     assert found.problems == []
-    score = found.steps["game"].outputs["judge.score"]
+    score = found.steps["entrant+judge"].outputs["judge.score"]
     assert (score.type, score.optional, score.better) == (Type.NUMBER, True, Better.HIGHER)
     assert found.reports["score"].self_reported_by == {"judge"}
-    step(given, "decide")["with"]["cpu_time_limit"] = "${{ steps.game.judge.score }}"
-    given["outputs"]["oops"] = "${{ steps.game.entrant.score }}"
+    step(given, "decide")["with"]["cpu_time_limit"] = "${{ steps.judge.score }}"
+    given["outputs"]["oops"] = "${{ steps.entrant.score }}"
     assert checked(primitives, given, judge_files).problems == [
         {
-            "path": ("steps", 1, "with", "cpu_time_limit"),
+            "path": ("steps", 2, "with", "cpu_time_limit"),
             "message": "This value raises a limit, so it must be known when the task is saved.",
+            "step": "decide",
         },
         {
             "path": ("outputs", "oops"),
-            "message": "The step game has no output called entrant.score: unicon/exec "
+            "message": "The step entrant has no output called score: unicon/exec "
             "gives no score of a program, and entrant is given no manifest that declares one.",
         },
     ]
@@ -808,12 +805,13 @@ def test_interactive_v2_records_the_entrant_input_reaching_only_the_entrant_prog
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    given["outputs"]["score"] = "${{ steps.game.judge.score }}"
+    given["outputs"]["score"] = "${{ steps.judge.score }}"
 
     found = checked(primitives, given, files(INTERACTIVE_V2))
 
     assert found.problems == []
-    entrant, judge = found.steps["game"].programs["entrant"], found.steps["game"].programs["judge"]
+    game = found.steps["entrant+judge"]
+    entrant, judge = game.programs["entrant"], game.programs["judge"]
     assert entrant.controlled_by == {"code"}
     assert entrant.manifest is None
     assert judge.controlled_by == {"judge"}
@@ -821,12 +819,14 @@ def test_interactive_v2_records_the_entrant_input_reaching_only_the_entrant_prog
     assert judge.manifest.input == "judge_manifest"
     assert "facts" in judge.manifest.own_names
     assert found.reports["score"].self_reported_by == {"judge"}
-    assert found.deferred == [Deferred(("outputs", "score"), "game", "judge", "score", None)]
+    assert found.deferred == [
+        Deferred(("outputs", "score"), "entrant+judge", "judge", "score", None)
+    ]
     rule = DefaultFrom(input="cpu_time_limit", scale=2, add=1)
     assert found.time_limits == [
         TimeLimitOrder(
-            ("steps", 0, "with", "programs", "judge", "cpu_time_limit"),
-            "game",
+            ("steps", 1, "with", "cpu_time_limit"),
+            "entrant+judge",
             "judge",
             WallLimit("judge_time_limit", rule),
             "entrant",
@@ -834,22 +834,20 @@ def test_interactive_v2_records_the_entrant_input_reaching_only_the_entrant_prog
         )
     ]
     assert [use.raises_limit for use in found.uses["judge_time_limit"]] == [True]
-    assert [use.path for use in found.uses["input"]] == [
-        ("steps", 0, "with", "programs", "judge", "data", "input")
-    ]
+    assert [use.path for use in found.uses["input"]] == [("steps", 1, "with", "data", "input")]
 
 
 def test_a_judges_time_limit_must_be_longer_where_the_save_knows_both(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    programs = step(given, "game")["with"]["programs"]
+    programs = {name: step(given, name)["with"] for name in ("entrant", "judge")}
     programs["entrant"]["cpu_time_limit"] = 2
     programs["judge"]["cpu_time_limit"] = 2
 
     [problem] = problems(primitives, given, INTERACTIVE_V2)
 
-    assert path_text(problem["path"]) == "steps[0].with.programs.judge.cpu_time_limit"
+    assert path_text(problem["path"]) == "steps[1].with.cpu_time_limit"
     assert "needs a longer wall time limit than entrant's 5 seconds" in problem["message"]
     programs["judge"]["cpu_time_limit"] = Decimal("4.5")
     assert checked(primitives, given, files(INTERACTIVE_V2)).time_limits == []
@@ -859,20 +857,20 @@ def test_a_judges_time_limit_must_be_longer_where_the_save_knows_both(
     )
     assert [
         path_text(problem["path"]) for problem in problems(primitives, given, INTERACTIVE_V2)
-    ] == ["steps[0].with.programs.judge.cpu_time_limit"]
+    ] == ["steps[1].with.cpu_time_limit"]
 
 
 def test_a_judge_given_no_time_limit_has_the_wall_limit_of_execs_default(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    programs = step(given, "game")["with"]["programs"]
+    programs = {name: step(given, name)["with"] for name in ("entrant", "judge")}
     programs["entrant"]["cpu_time_limit"] = 2
     del programs["judge"]["cpu_time_limit"]
 
     [problem] = problems(primitives, given, INTERACTIVE_V2)
 
-    assert path_text(problem["path"]) == "steps[0].with.programs.judge"
+    assert path_text(problem["path"]) == "steps[1].with"
     assert "needs a longer wall time limit than entrant's 5 seconds" in problem["message"]
     programs["entrant"]["cpu_time_limit"] = 1
     assert problems(primitives, given, INTERACTIVE_V2) == []
@@ -882,14 +880,14 @@ def test_a_judge_needs_a_longer_wall_limit_than_the_wall_limit_its_peer_is_given
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    programs = step(given, "game")["with"]["programs"]
+    programs = {name: step(given, name)["with"] for name in ("entrant", "judge")}
     del programs["entrant"]["cpu_time_limit"]
     programs["entrant"]["wall_time_limit"] = 60
     programs["judge"]["cpu_time_limit"] = 5
 
     [problem] = problems(primitives, given, INTERACTIVE_V2)
 
-    assert path_text(problem["path"]) == "steps[0].with.programs.judge.cpu_time_limit"
+    assert path_text(problem["path"]) == "steps[1].with.cpu_time_limit"
     assert "needs a longer wall time limit than entrant's 60 seconds" in problem["message"]
     programs["judge"]["cpu_time_limit"] = 30
     assert problems(primitives, given, INTERACTIVE_V2) == []
@@ -899,11 +897,12 @@ def test_two_programs_given_manifests_are_not_held_to_each_others_time_limit(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    programs = step(given, "game")["with"]["programs"]
+    programs = {name: step(given, name)["with"] for name in ("entrant", "judge")}
     programs["referee"] = {**programs["judge"], "cpu_time_limit": 3}
+    given["steps"].insert(2, {"id": "referee", "use": "unicon/exec", "with": programs["referee"]})
     programs["judge"]["cpu_time_limit"] = 3
     programs["entrant"]["cpu_time_limit"] = 1
-    step(given, "game")["with"]["links"] += ["referee -> judge", "judge -> referee"]
+    given["links"] += ["referee <-> judge"]
 
     found = checked(primitives, given, files(INTERACTIVE_V2))
 
@@ -913,8 +912,8 @@ def test_two_programs_given_manifests_are_not_held_to_each_others_time_limit(
     assert [
         path_text(problem["path"]) for problem in problems(primitives, given, INTERACTIVE_V2)
     ] == [
-        "steps[0].with.programs.judge.cpu_time_limit",
-        "steps[0].with.programs.referee.cpu_time_limit",
+        "steps[1].with.cpu_time_limit",
+        "steps[2].with.cpu_time_limit",
     ]
 
 
@@ -941,58 +940,86 @@ def test_a_named_file_may_be_a_folder(primitives: dict[str, PrimitiveDeclaration
     assert problems(primitives, given) == []
 
 
-def test_a_programs_value_names_one_to_eight_programs_by_plain_names(
+def test_a_linked_step_is_checked_as_its_own_step(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
     given = document(INTERACTIVE_V2)
-    programs = step(given, "game")["with"]["programs"]
-    entrant = programs["entrant"]
-    programs["Judge"] = dict(entrant)
-    programs["wall_clock"] = dict(entrant)
-    programs["entrant"] = {**entrant, "colour": "blue"}
-    del programs["judge"]["program"]
+    step(given, "entrant")["with"]["colour"] = "blue"
+    del step(given, "judge")["with"]["program"]
 
     paths = [path_text(problem["path"]) for problem in problems(primitives, given, INTERACTIVE_V2)]
 
-    assert paths == [
-        "steps[0].with.programs.entrant.colour",
-        "steps[0].with.programs.judge.program",
-        "steps[0].with.programs.Judge",
-        "steps[0].with.programs.wall_clock",
-    ]
-    for number in range(9):
-        programs[f"p{number}"] = dict(entrant)
-    assert "steps[0].with.programs" in [
-        path_text(problem["path"]) for problem in problems(primitives, given, INTERACTIVE_V2)
+    assert paths == ["steps[0].with.colour", "steps[1].with.program"]
+
+
+def test_a_step_reading_a_step_it_is_linked_with_is_refused() -> None:
+    given = document(INTERACTIVE_V2)
+    step(given, "judge")["with"]["data"]["entrant"] = "${{ steps.entrant.output }}"
+
+    assert flatten(run_workflow_of(given), {}, {}) == [
+        {
+            "path": ("steps", 1, "with", "data", "entrant"),
+            "message": "judge reads entrant, a step it is linked with, and linked steps run at "
+            "the same time. Read it in a later step, or through the pipe.",
+            "step": "judge",
+        }
     ]
 
 
-def test_a_link_joins_two_programs_the_step_runs(
+def between(given: dict[str, Any], reads: str) -> dict[str, Any]:
+    """`given` with a step `prep`, reading `reads`, written between entrant and judge."""
+    prep = {
+        "id": "prep",
+        "use": "unicon/exec",
+        "with": {
+            "program": ["${{ inputs.judge }}"],
+            "language": "python",
+            "cpu_time_limit": 1,
+            "memory_limit": 64,
+            "data": {"read": reads},
+        },
+    }
+    given["steps"].insert(1, prep)
+    return given
+
+
+def run_ids(given: dict[str, Any]) -> list[str]:
+    flat = flatten(run_workflow_of(given), {}, {})
+    assert isinstance(flat, FlatWorkflow), flat
+    return [step.id for step in flat.workflow.steps]
+
+
+def test_a_step_between_linked_steps_that_they_read_runs_before_them(
     primitives: dict[str, PrimitiveDeclaration],
 ) -> None:
-    given = document(INTERACTIVE_V2)
-    step(given, "game")["with"]["links"] += [
-        "entrant -> nobody",
-        "judge -> judge",
-        "judge -> entrant",
-        "entrant->judge",
-    ]
+    given = between(document(INTERACTIVE_V2), "${{ inputs.input }}")
+    step(given, "judge")["with"]["data"]["prep"] = "${{ steps.prep.output }}"
 
-    assert problems(primitives, given, INTERACTIVE_V2) == [
+    assert run_ids(given) == ["prep", "entrant+judge", "decide"]
+    assert problems(primitives, given, INTERACTIVE_V2) == []
+
+
+def test_a_step_between_linked_steps_that_reads_them_runs_after_them(
+    primitives: dict[str, PrimitiveDeclaration],
+) -> None:
+    given = between(document(INTERACTIVE_V2), "${{ steps.entrant.facts }}")
+
+    assert run_ids(given) == ["entrant+judge", "prep", "decide"]
+    assert problems(primitives, given, INTERACTIVE_V2) == []
+
+
+def test_a_step_linked_steps_wait_for_that_reads_them_is_refused() -> None:
+    given = between(document(INTERACTIVE_V2), "${{ steps.entrant.facts }}")
+    step(given, "judge")["with"]["data"]["prep"] = "${{ steps.prep.output }}"
+
+    assert flatten(run_workflow_of(given), {}, {}) == [
         {
-            "path": ("steps", 0, "with", "links", 2),
-            "message": "nobody is not one of the step's programs.",
-        },
-        {"path": ("steps", 0, "with", "links", 3), "message": "judge cannot be linked to itself."},
-        {
-            "path": ("steps", 0, "with", "links", 4),
-            "message": "'judge -> entrant' is already listed above. Remove this one, or change it.",
-        },
-        {
-            "path": ("steps", 0, "with", "links", 5),
-            "message": 'Write each link as "<from> -> <to>", two program names, such as '
-            '"entrant -> judge".',
-        },
+            "path": ("steps", 1, "with", "data", "read"),
+            "message": "prep reads entrant, which runs together with judge, and they wait for "
+            "prep or a step written after it, so no order runs them. Read entrant after them, "
+            "or through the pipe.",
+            "step": "prep",
+        }
     ]
 
 
@@ -1018,7 +1045,7 @@ def test_a_sum_or_a_max_over_the_programs_sizes_the_container(
         "time_ms": 16000,
         "memory_mb": 2112,
         "pids": 1056,
-        "output_mb": 64,
+        "output_mb": 512,
         "gpus": 0,
     }
     small: dict[str, dict[str, int | Decimal]] = {
@@ -1112,15 +1139,5 @@ def test_a_step_giving_inputs_of_no_one_form_is_refused(
         "one (environment, program, language, memory_limit), programs (programs), "
         "build (environment, language)."
     )
-    both = {
-        "steps": [
-            {
-                "id": "run",
-                "use": "unicon/exec",
-                "with": {"program": ["x/"], "programs": {"solo": {"program": ["x/"]}}},
-            }
-        ]
-    }
     neither = {"steps": [{"id": "run", "use": "unicon/exec"}]}
-    assert problems(primitives, both) == [{"path": ("steps", 0, "use"), "message": words}]
     assert problems(primitives, neither) == [{"path": ("steps", 0, "use"), "message": words}]

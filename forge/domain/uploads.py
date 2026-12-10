@@ -263,7 +263,10 @@ def filename_problem(name: str) -> str | None:
         return f"A file name must be 1 to {FILENAME_MAX} characters long."
     if name in (".", "..") or "/" in name:
         return "A file name cannot include a folder."
-    if any(character in UNSAFE_CHARACTERS or ord(character) < 32 for character in name):
+    if any(
+        character in UNSAFE_CHARACTERS or ord(character) < 32 or character == "\x7f"
+        for character in name
+    ):
         return 'A file name cannot hold any of \\ ? # % : * " < > | or control characters.'
     if name != name.strip():
         return "A file name cannot start or end with a space."

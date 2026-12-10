@@ -12,9 +12,11 @@ from forge.domain.errors import InvalidName
 from forge.domain.port_values import stray_units
 from forge.domain.workflow_definition import (
     BadReference,
+    Pipe,
     Reference,
     WorkflowRef,
     parse_workflow_ref,
+    pipes,
     run_workflow_of,
     typed_code,
     whole_reference,
@@ -193,4 +195,141 @@ def test_a_reference_to_a_file_forge_writes_is_refused(path: str) -> None:
         whole_reference(f"${{{{ workflow@1.{path} }}}}", flat=True)
     assert whole_reference("${{ workflow.scorer/values.yaml }}") == Reference(
         "workflow", "scorer/values.yaml"
+    )
+
+
+# Links
+
+
+def linked(*links: str, **withs: dict[str, Any]) -> dict[str, Any]:
+    """Two exec steps, entrant and judge, a box step, and `links`."""
+    run = {"program": ["${{ inputs.code }}"], "language": "python", "memory_limit": 64}
+    return {
+        "inputs": {"code": {"type": "folder"}},
+        "steps": [
+            {"id": "entrant", "use": "unicon/exec", "with": {**run, **withs.get("entrant", {})}},
+            {"id": "judge", "use": "unicon/exec", "with": {**run, **withs.get("judge", {})}},
+            {"id": "boxed", "use": "unicon/classic@v6", "with": {}},
+        ],
+        "links": list(links),
+    }
+
+
+def test_links_join_two_exec_steps_one_way_or_both() -> None:
+    workflow = run_workflow_of(linked("judge -> entrant"))
+    assert workflow.link_pairs() == [("judge", "entrant")]
+    both = run_workflow_of(linked("entrant <-> judge", judge={"stops_others": True}))
+    assert both.link_pairs() == [("entrant", "judge"), ("judge", "entrant")]
+
+
+def test_each_link_that_cannot_be_is_refused_at_it() -> None:
+    found = refused(
+        linked(
+            "entrant -> nobody",
+            "entrant -> boxed",
+            "judge -> judge",
+            "entrant->judge",
+            "entrant <-> judge",
+            "judge -> entrant",
+        )
+    )
+
+    assert found == [
+        {
+            "path": ("links", 0),
+            "message": "nobody is not a step of this workflow, and a link joins two of its steps.",
+        },
+        {
+            "path": ("links", 1),
+            "message": "boxed uses unicon/classic@v6, and a link joins steps that use unicon/exec.",
+        },
+        {"path": ("links", 2), "message": "A link joins two different steps."},
+        {
+            "path": ("links", 3),
+            "message": "Write a link as a -> b, or a <-> b for both ways, a and b two step ids.",
+        },
+        {
+            "path": ("links", 5),
+            "message": "judge and entrant are linked above already, and judge <-> entrant "
+            "links them both ways.",
+        },
+    ]
+
+
+def test_a_one_way_link_and_its_reverse_are_written_as_one_link() -> None:
+    [problem] = refused(linked("entrant -> judge", "judge -> entrant"))
+
+    assert problem == {
+        "path": ("links", 1),
+        "message": "judge and entrant are linked above already, and judge <-> entrant "
+        "links them both ways.",
+    }
+
+
+def test_a_linked_steps_id_names_its_pipes() -> None:
+    document = linked("entrant -> judge-2")
+    document["steps"][1]["id"] = "judge-2"
+
+    [problem] = refused(document)
+
+    assert problem["message"].startswith("A linked step's id names its pipes")
+
+
+def test_each_link_makes_a_pipe_each_way_it_runs_and_a_draft_s_others_are_skipped() -> None:
+    document = linked("judge -> nobody", "broken", "entrant -> judge")
+
+    assert pipes(document) == [
+        Pipe(2, "entrant", "judge", "/pipes/to_judge", "/pipes/from_entrant"),
+    ]
+    assert pipes(linked("entrant <-> judge")) == [
+        Pipe(0, "entrant", "judge", "/pipes/to_judge", "/pipes/from_entrant"),
+        Pipe(0, "judge", "entrant", "/pipes/to_entrant", "/pipes/from_judge"),
+    ]
+
+
+def test_a_linked_step_is_not_called_wall_clock() -> None:
+    document = linked("entrant -> wall_clock")
+    document["steps"][1]["id"] = "wall_clock"
+
+    [problem] = refused(document)
+
+    assert problem["message"] == (
+        "wall_clock is what Unicon says stopped linked steps that ran out of time. "
+        "Rename wall_clock."
+    )
+
+
+def test_a_step_may_be_written_between_linked_steps() -> None:
+    document = linked("entrant -> judge")
+    document["steps"].insert(1, {**document["steps"][0], "id": "between"})
+
+    run_workflow_of(document)
+
+
+def test_a_workflow_links_steps_in_its_links_alone() -> None:
+    document = linked(entrant={"programs": {}, "links": []}, judge={"stops_others": True})
+
+    assert paths(refused(document)) == [
+        "steps[0].with.programs",
+        "steps[0].with.links",
+        "steps[1].with.stops_others",
+    ]
+
+
+def test_at_most_eight_steps_are_linked_together() -> None:
+    document = linked()
+    run = document["steps"][0]["with"]
+    document["steps"][2:2] = [
+        {"id": f"p{number}", "use": "unicon/exec", "with": run} for number in range(8)
+    ]
+    document["links"] = ["entrant -> judge", *(f"judge -> p{number}" for number in range(6))]
+    run_workflow_of(document)
+    document["links"].append("judge -> p6")
+
+    [problem] = refused(document)
+
+    assert problem["path"] == ("links",)
+    assert problem["message"] == (
+        "Linked steps run together, at most 8 at once, and entrant, judge, p0, p1, p2, p3, "
+        "p4, p5, p6 are 9. Link fewer."
     )

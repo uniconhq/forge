@@ -37,7 +37,7 @@ from forge.domain.ci_files.jobs import (
 from forge.domain.environment import TASK_SET, Environment, own_set
 from forge.domain.errors import InvalidName
 from forge.domain.port_values import scalar_to_text
-from forge.domain.primitives import FILE_NAME, PROGRAM, PROGRAM_NAME, PROGRAMS, exec_declaration
+from forge.domain.primitives import FILE_NAME, PROGRAM, PROGRAMS, exec_declaration
 from forge.domain.run_plan.records import EXEC_USE
 from forge.domain.types import FILES, Type
 from forge.domain.workflow_definition import (
@@ -46,7 +46,12 @@ from forge.domain.workflow_definition import (
     VALUES_FILE,
     BadReference,
     Reference,
+    link_pairs,
+    linked_groups,
     parse_workflow_ref,
+    run_order,
+    step_reads,
+    steps_of,
     typed_code,
     whole_reference,
 )
@@ -122,28 +127,6 @@ class MainFacts:
 def lock_pointer(key: str) -> str:
     """The value of an `environment` port: the set `key` of the task's lock."""
     return exact_json.dumps({"task": f"/{LOCK_FILE}", "set": key})
-
-
-def _or_empty(value: object) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def steps_of(request: Mapping[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
-    """Each step's id, use and `with`, as far as a half-done request gives them."""
-    found: list[tuple[str, str, dict[str, Any]]] = []
-    steps = request.get("steps")
-    for step in steps if isinstance(steps, list) else []:
-        if not isinstance(step, dict):
-            continue
-        given = step.get("with")
-        found.append(
-            (
-                _or_empty(step.get("id")),
-                _or_empty(step.get("use")),
-                given if isinstance(given, dict) else {},
-            )
-        )
-    return found
 
 
 def _reference(value: object) -> Reference | None:
@@ -265,17 +248,15 @@ def _reference_problems(
     if found.kind == "inputs":
         return [Problem(path=at, message="A reference names an input by its name.")]
     if found.kind != "steps" or (
-        _STEP_ID.fullmatch(found.name)
-        and REPORT_NAME.fullmatch(found.output or "")
-        and (found.program is None or PROGRAM_NAME.fullmatch(found.program))
+        _STEP_ID.fullmatch(found.name) and REPORT_NAME.fullmatch(found.output or "")
     ):
         return []
     return [
         Problem(
             path=at,
             message=(
-                "A reference names a step by its id, and its program and output by "
-                "lowercase letters, digits and _."
+                "A reference names a step by its id, and its output by lowercase letters, "
+                "digits and _."
             ),
         )
     ]
@@ -400,6 +381,7 @@ class _Writer:
     facts: MainFacts
     calls: Mapping[str, str]
     own: str | None
+    group_of: Mapping[str, str]
 
     def value(self, raw: Any, needs: list[str], text: bool = True) -> str:
         """`raw` as one JSON text, or a whole expression, adding to `needs`
@@ -413,7 +395,7 @@ class _Writer:
         if found.kind == "steps":
             key = self.calls.get(found.name)
             if key is None:
-                return _step_pointer(found.name, found.port)
+                return self.pointer(found)
             needs.append(key)
             return f"${{{{ needs.{key}.outputs.{found.port} }}}}"
         return exact_json.dumps({"workflow": f"/{found.name}"})
@@ -487,12 +469,19 @@ class _Writer:
             return lock_pointer(TASK_SET)
         return lock_pointer(self.own) if self.own is not None else None
 
+    def pointer(self, found: Reference) -> str:
+        """A step's output, a linked step's read from its group's job."""
+        group = self.group_of.get(found.name)
+        if group is None:
+            return _step_pointer(found.name, found.port)
+        return _step_pointer(group, f"{found.name}.{found.output}")
+
     def output(self, found: Reference) -> str:
         if found.kind == "inputs":
             return str(found)
         key = self.calls.get(found.name)
         if key is None:
-            return _step_pointer(found.name, found.port)
+            return self.pointer(found)
         return f"${{{{ jobs.{key}.outputs.{found.port} }}}}"
 
 
@@ -521,16 +510,46 @@ def _own_set(request: Mapping[str, Any]) -> str | None:
         return None
 
 
+def _grouped(
+    request: Mapping[str, Any],
+) -> tuple[list[tuple[str, str, dict[str, Any]]], dict[str, str]]:
+    """The request's steps in the order they run, each linked group made
+    one step of exec's programs form, its id the steps' ids joined by `+`,
+    and the group of each linked step. A draft whose step ids are not each
+    written once stays as written."""
+    steps = steps_of(request)
+    ids = [step for step, _, _ in steps]
+    if len(set(ids)) < len(ids):
+        return steps, {}
+    pairs = link_pairs(request.get("links"), {step: use for step, use, _ in steps})
+    group_of: dict[str, str] = {}
+    for linked in linked_groups(pairs):
+        ordered = [step for step in ids if step in linked]
+        group_of |= dict.fromkeys(ordered, "+".join(ordered))
+    by_id = {step: (use, given) for step, use, given in steps}
+    reads = [(step, [read for _, read in step_reads(given)]) for step, _, given in steps]
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    for key in run_order(reads, group_of):
+        if key not in by_id:
+            members = key.split("+")
+            programs = {each: by_id[each][1] for each in members}
+            links = [f"{first} -> {second}" for first, second in pairs if first in members]
+            found.append((key, by_id[members[0]][0], {PROGRAMS: programs, "links": links}))
+        else:
+            found.append((key, *by_id[key]))
+    return found, group_of
+
+
 def build_main(request: Mapping[str, Any], facts: MainFacts) -> bytes:
     """`main.yml` for the workflow request, as far as it goes: a half-done
-    request builds too (Open question 31)."""
-    steps = steps_of(request)
+    request builds too (Open question 31). A linked group is one job."""
+    steps, group_of = _grouped(request)
     keys = job_keys([step for step, _, _ in steps])
     calls: dict[str, str] = {}
     for (step, use, _), key in zip(steps, keys, strict=True):
         if isinstance(facts.uses.get(use), WorkflowUse):
             calls.setdefault(step, key)
-    writer = _Writer(facts, calls, _own_set(request))
+    writer = _Writer(facts, calls, _own_set(request), group_of)
     jobs: dict[str, Any] = {}
     for index, ((step, use, given), key) in enumerate(zip(steps, keys, strict=True)):
         needs = [keys[index - 1]] if index else []
@@ -558,8 +577,10 @@ def build_main(request: Mapping[str, Any], facts: MainFacts) -> bytes:
     return dump_yaml({"on": {"workflow_call": call}, "jobs": jobs})
 
 
-KEPT = ("description", "environment", "inputs")
+KEPT = ("description", "environment", "inputs", "links")
 """What the values file holds of the request as it was given."""
+ORDER = "order"
+"""The steps' ids as written, kept where linked steps run in another order."""
 
 
 def build_values(request: Mapping[str, Any]) -> bytes:
@@ -567,6 +588,10 @@ def build_values(request: Mapping[str, Any]) -> bytes:
     as declared, and each output's words, or the output as given where it reads no input
     or step, in order."""
     kept: dict[str, Any] = {key: request[key] for key in KEPT if key in request}
+    written = [step for step, _, _ in steps_of(request)]
+    ran = [each for step, _, _ in _grouped(request)[0] for each in step.split("+")]
+    if ran != written:
+        kept[ORDER] = written
     outputs = request.get("outputs")
     if "outputs" in request:
         kept["outputs"] = {
@@ -611,10 +636,17 @@ def read_request(
                 }
             else:
                 use, given = _ports(job, ids)
+            if "+" in ids[key]:
+                steps.extend(
+                    {"id": name, "use": use, "with": each} for name, each in given[PROGRAMS].items()
+                )
+                continue
             step: dict[str, Any] = {"id": ids[key]} if ids[key] else {}
             if use:
                 step["use"] = use
             steps.append({**step, "with": given})
+        if ORDER in kept:
+            steps.sort(key=lambda step: kept[ORDER].index(step.get("id", "")))
         request["steps"] = steps
         if "outputs" in kept:
             wired = document["on"]["workflow_call"].get("outputs", {})
@@ -680,8 +712,11 @@ def _listed(
 
 
 def _step_reference(step: str, port: str) -> str:
-    program, dot, output = port.rpartition(".")
-    return str(Reference("steps", step, output, program if dot else None))
+    """A step's output; a linked group's is its program's step's."""
+    if "+" in step:
+        program, _, output = port.partition(".")
+        return str(Reference("steps", program, output))
+    return str(Reference("steps", step, port))
 
 
 def _read(text: str, ids: Mapping[str, str], typed: Any) -> Any:

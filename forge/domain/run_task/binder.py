@@ -534,9 +534,9 @@ class _Binder:
             at = self.where.get(blamed, ("inputs",)) if blamed is not None else ("inputs",)
             self.refuse(
                 at,
-                f"In the step {order.step}, {order.longer} is given a manifest, so it judges, "
-                f"and needs a longer wall time limit than {order.shorter}: "
-                f"{scalar_to_text(first[0])} seconds is not more than "
+                f"{order.longer} is given a manifest, so it judges, and needs a longer wall "
+                f"time limit than {order.shorter}: {scalar_to_text(first[0])} seconds is not "
+                "more than "
                 f"{scalar_to_text(second[0])}. A wall time limit left out is twice the CPU "
                 f"limit and a second, and {order.shorter}'s should run out first.",
             )
@@ -709,6 +709,7 @@ class _Binder:
                 if not isinstance(program.manifest, InputManifest):
                     continue
                 name = program.manifest.input
+                writer = program.name or step.id
                 types: dict[str, dict[str, str]] = {}
                 bounds: dict[str, dict[tuple[str | None, object, object], str]] = {}
                 words: dict[str, dict[tuple[tuple[str, str], ...], str]] = {}
@@ -729,7 +730,7 @@ class _Binder:
                     self.refuse(
                         self.where.get(name, ("inputs", name)),
                         f"{first} declares {value} as {type_in_words(Type(one))} and {second} as "
-                        f"{type_in_words(Type(other))}, but step {step.id} writes {value} as one "
+                        f"{type_in_words(Type(other))}, but step {writer} writes {value} as one "
                         "output of every run. Give it one type in every file.",
                     )
                 for value, seen_words in sorted(words.items()):
@@ -739,7 +740,7 @@ class _Binder:
                     self.refuse(
                         self.where.get(name, ("inputs", name)),
                         f"{first} and {second} list other words or colours for {value}, but "
-                        f"step {step.id} writes {value} as one output of every run. Give it "
+                        f"step {writer} writes {value} as one output of every run. Give it "
                         "the same outcomes in every file.",
                     )
                 for value, seen_bounds in sorted(bounds.items()):
@@ -763,7 +764,7 @@ class _Binder:
                     self.refuse(
                         self.where.get(name, ("inputs", name)),
                         f"{first} gives {value} the bounds {in_words(one_bound)}, and {second} "
-                        f"gives it {in_words(other_bound)}, but step {step.id} writes {value} as "
+                        f"gives it {in_words(other_bound)}, but step {writer} writes {value} as "
                         "one output of every run. Give it the same bounds in every file.",
                     )
 

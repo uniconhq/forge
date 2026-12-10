@@ -15,15 +15,21 @@ primitives its steps use, every port, type and reference, is the run
 workflow's check (`forge.domain.run_workflow`).
 
 A value in a step's `with` or in the outputs may be or hold a reference,
-`${{ inputs.<id> }}`, `${{ steps.<id>.<output> }}`,
-`${{ steps.<id>.<program>.<output> }}` for one program of a programs-form
-step, or `${{ workflow.<path> }}`, one of the workflow's own files, a
-trailing `/` naming a folder; `references` finds them in a string.
+`${{ inputs.<id> }}`, `${{ steps.<id>.<output> }}`, or
+`${{ workflow.<path> }}`, one of the workflow's own files, a trailing `/`
+naming a folder. Only forge writes `${{ steps.<id>.<program>.<output> }}`,
+in the flat workflow, for one step of a linked group.
+
+`links` join exec steps that run together, each `a -> b` or `a <-> b`
+(#688): a writes `/pipes/to_b` and b reads `/pipes/from_a`. Forge runs a
+linked group as one step of exec's programs form, which no workflow
+writes itself.
 """
 
 import re
-from collections.abc import Mapping
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Annotated, Any, Literal
 
 from pydantic import BeforeValidator, Field, PlainValidator, field_validator, model_validator
@@ -86,6 +92,18 @@ a folder of its name, so no input takes one of these."""
 MAX_USES = 32
 """The most distinct `use:` references one definition holds; each costs a
 read at every check."""
+
+PROGRAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
+"""A program's name in exec's programs form, the contract's `program_name`,
+and so a linked step's id."""
+MAX_PROGRAMS = 8
+"""The most programs exec's programs form runs, and so steps one group links."""
+WRITTEN_LINK = re.compile(r"(\S+) (->|<->) (\S+)")
+"""One link of a workflow, `a -> b` one way or `a <-> b` both."""
+WALL_CLOCK = "wall_clock"
+"""What `stopped_by` says of the wall clock, so no program's name."""
+LINKED_ONLY = ("programs", "links")
+"""What an exec step's `with` never holds: forge builds a linked group's."""
 
 _REF_EXAMPLE = "such as unicon/classic@v6"
 
@@ -230,9 +248,9 @@ def reserved_message(name: str) -> str:
 @dataclass(frozen=True, slots=True)
 class Reference:
     """One `${{ ... }}`: `inputs.<id>`, `steps.<id>.<output>`, or
-    `workflow.<path>`, the path its `name`. A programs-form step's output
-    for one program, `steps.<id>.<program>.<output>`, names that `program`
-    too.
+    `workflow.<path>`, the path its `name`. In the flat workflow, one
+    linked step's output, `steps.<group>.<program>.<output>`, names that
+    `program` too.
     """
 
     kind: Literal["inputs", "steps", "workflow"]
@@ -302,13 +320,12 @@ def parse_reference(expression: str, *, flat: bool = False) -> Reference:
         case ["steps", step, output] if step and output and _step_id(step, flat=flat):
             return Reference("steps", step, output)
         case ["steps", step, program, output] if (
-            step and program and output and _step_id(step, flat=flat)
+            flat and step and program and output and _step_id(step, flat=flat)
         ):
             return Reference("steps", step, output, program)
     raise BadReference(
         f"Unicon cannot read ${{{{ {expression} }}}}. Write ${{{{ inputs.<id> }}}}, "
-        "${{ steps.<id>.<output> }}, ${{ steps.<id>.<program>.<output> }} or "
-        "${{ workflow.<path> }}."
+        "${{ steps.<id>.<output> }} or ${{ workflow.<path> }}."
     )
 
 
@@ -383,8 +400,9 @@ class RunInput(Model):
 class RunStep(Model):
     """One step of a workflow: the primitive it uses and what each of
     its ports is given. A `named_files` port takes a mapping of names to
-    files, a `programs` port a mapping of program names to each program's
-    ports, and a `links` port a list of `"<from> -> <to>"`.
+    files. In the flat workflow, a linked group's `programs` port takes a
+    mapping of program names to each program's ports, and its `links` port
+    a list of `"<from> -> <to>"`.
     """
 
     id: Annotated[str, PlainValidator(_handle)]
@@ -430,15 +448,17 @@ program reads."""
 class RunWorkflow(Model):
     """A workflow request: what it does in a `description` for the pages that
     show it, the packages its own programs use (`environment`), one run's
-    inputs, its steps, at least one, and the outputs it gives. Output names
-    and input names are one set of columns. A number or a text output is a
-    column; a file output is not, and a box may still wire it on.
+    inputs, its steps, at least one, the links between its exec steps, and
+    the outputs it gives. Output names and input names are one set of
+    columns. A number or a text output is a column; a file output is not,
+    and a box may still wire it on.
     """
 
     description: Text | None = None
     environment: Environment | None = None
     inputs: dict[str, RunDeclared] = Field(default_factory=dict)
     steps: tuple[RunStep, ...]
+    links: tuple[str, ...] = ()
     outputs: dict[str, _RunOutputEntry] = Field(default_factory=dict)
 
     @field_validator("steps")
@@ -487,6 +507,7 @@ class RunWorkflow(Model):
                     f"{step.id} is the name of a step Unicon adds to a grading beside the "
                     "workflow's own, so a workflow step cannot take it. Choose another id.",
                 )
+        self._links(problems)
         for name in self.outputs:
             at = ("outputs", name)
             if not REPORT_NAME.fullmatch(name):
@@ -506,6 +527,214 @@ class RunWorkflow(Model):
         problems.raise_any()
         return self
 
+    def _links(self, problems: Problems) -> None:
+        uses = {step.id: step.use for step in self.steps}
+        for index, step in enumerate(self.steps):
+            for key in LINKED_ONLY if step.use == EXEC else ():
+                if key not in step.with_:
+                    continue
+                problems.add(
+                    ("steps", index, "with", key),
+                    "Steps are linked in the workflow's links, each running its own program. "
+                    f"Remove {key}.",
+                )
+        pairs: list[tuple[str, str]] = []
+        joined: set[frozenset[str]] = set()
+        for at, link in enumerate(self.links):
+            found = WRITTEN_LINK.fullmatch(link)
+            if found is None:
+                problems.add(
+                    ("links", at),
+                    "Write a link as a -> b, or a <-> b for both ways, a and b two step ids.",
+                )
+                continue
+            first, arrow, second = found.groups()
+            wrong = [_unlinkable(each, uses) for each in (first, second)]
+            if any(wrong):
+                problems.add(("links", at), " ".join(each for each in wrong if each))
+                continue
+            if first == second:
+                problems.add(("links", at), "A link joins two different steps.")
+                continue
+            if {first, second} in joined:
+                problems.add(
+                    ("links", at),
+                    f"{first} and {second} are linked above already, and {first} <-> {second} "
+                    "links them both ways.",
+                )
+                continue
+            joined.add(frozenset((first, second)))
+            pairs += [(first, second), (second, first)] if arrow == "<->" else [(first, second)]
+        groups = linked_groups(pairs)
+        for group in groups:
+            if len(group) > MAX_PROGRAMS:
+                problems.add(
+                    ("links",),
+                    f"Linked steps run together, at most {MAX_PROGRAMS} at once, and "
+                    f"{', '.join(group)} are {len(group)}. Link fewer.",
+                )
+        linked = {each for group in groups for each in group}
+        for index, step in enumerate(self.steps):
+            if "stops_others" in step.with_ and step.use == EXEC and step.id not in linked:
+                problems.add(
+                    ("steps", index, "with", "stops_others"),
+                    "Only a linked step has others to stop. Link it, or remove stops_others.",
+                )
+
+    def link_pairs(self) -> list[tuple[str, str]]:
+        """Every one-way link, `(writer, reader)`, in the order written."""
+        return link_pairs(self.links, {step.id: step.use for step in self.steps})
+
+
+def link_pairs(links: object, uses: Mapping[str, object]) -> list[tuple[str, str]]:
+    """Every one-way link of `links`, `(writer, reader)`, in the order
+    written, that joins two exec steps of `uses`, each step's id to its use.
+    The rest are skipped, as a draft may hold them."""
+    found: list[tuple[str, str]] = []
+    for link in links if isinstance(links, list | tuple) else ():
+        matched = WRITTEN_LINK.fullmatch(link) if isinstance(link, str) else None
+        if matched is None:
+            continue
+        first, arrow, second = matched.groups()
+        if first == second or any(_unlinkable(each, uses) for each in (first, second)):
+            continue
+        found.append((first, second))
+        if arrow == "<->":
+            found.append((second, first))
+    return found
+
+
+def _unlinkable(step: str, uses: Mapping[str, object]) -> str | None:
+    """Why `step` cannot be linked, if it cannot."""
+    if step not in uses:
+        return f"{step} is not a step of this workflow, and a link joins two of its steps."
+    if str(uses[step]) != str(EXEC):
+        return f"{step} uses {uses[step]}, and a link joins steps that use {EXEC}."
+    if not PROGRAM_NAME.fullmatch(step):
+        return (
+            f"A linked step's id names its pipes, such as /pipes/to_{step}, so it starts with a "
+            f"letter and holds only lower case letters, digits and _. Rename {step}."
+        )
+    if step == WALL_CLOCK:
+        return (
+            f"{WALL_CLOCK} is what Unicon says stopped linked steps that ran out of time. "
+            f"Rename {step}."
+        )
+    return None
+
+
+def linked_groups(pairs: Iterable[tuple[str, str]]) -> list[tuple[str, ...]]:
+    """The steps the links join, each group in the order its steps were first named."""
+    groups: list[list[str]] = []
+    for pair in pairs:
+        touched = [group for group in groups if set(pair) & set(group)]
+        merged = [each for group in touched for each in group]
+        merged += [each for each in pair if each not in merged]
+        groups = [group for group in groups if group not in touched] + [merged]
+    return [tuple(group) for group in groups]
+
+
+def needs(
+    steps: Sequence[tuple[str, Collection[str]]], group_of: Mapping[str, str]
+) -> dict[str, tuple[int, set[str]]]:
+    """Each step, or linked group by its id in `group_of`, with its place
+    and what must run before it: what its steps read, and for a step not
+    linked, the step not linked written before it. A group's place is its
+    last step's. The ids are unique."""
+    found: dict[str, tuple[int, set[str]]] = {}
+    for index, (step, reads) in enumerate(steps):
+        key = group_of.get(step, step)
+        held = found.get(key, (index, set()))[1]
+        found[key] = (index, held | {group_of.get(read, read) for read in reads} - {key})
+    plain = [step for step, _ in steps if step not in group_of]
+    for earlier, later in pairwise(plain):
+        found[later][1].add(earlier)
+    return found
+
+
+def run_order(
+    steps: Sequence[tuple[str, Collection[str]]], group_of: Mapping[str, str]
+) -> list[str]:
+    """The steps, each linked group as one by its id, in the order they run:
+    each group after what it needs, the rest as written. Where nothing can
+    run next, the rest follow by place; the save refuses that."""
+    found = needs(steps, group_of)
+    placed: list[str] = []
+    while len(placed) < len(found):
+        left = [key for key in found if key not in placed]
+        ready = [key for key in left if found[key][1] & found.keys() <= set(placed)]
+        placed.append(min(ready or left, key=lambda key: found[key][0]))
+    return placed
+
+
+def step_reference(raw: object) -> Reference | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        found = whole_reference(raw, flat=True)
+    except BadReference:
+        return None
+    return found if found is not None and found.kind == "steps" else None
+
+
+def step_reads(raw: object, at: Path = ()) -> list[tuple[Path, str]]:
+    """Each step `raw` reads, with the keys it is read at."""
+    if isinstance(raw, dict):
+        return [found for key, each in raw.items() for found in step_reads(each, (*at, key))]
+    if isinstance(raw, list):
+        return [found for index, each in enumerate(raw) for found in step_reads(each, (*at, index))]
+    found = step_reference(raw)
+    return [(at, found.name)] if found is not None else []
+
+
+def _or_empty(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def steps_of(request: Mapping[str, Any]) -> list[tuple[str, str, dict[str, Any]]]:
+    """Each step's id, use and `with`, as far as a half-done request gives them."""
+    found: list[tuple[str, str, dict[str, Any]]] = []
+    steps = request.get("steps")
+    for step in steps if isinstance(steps, list) else []:
+        if not isinstance(step, dict):
+            continue
+        given = step.get("with")
+        found.append(
+            (
+                _or_empty(step.get("id")),
+                _or_empty(step.get("use")),
+                given if isinstance(given, dict) else {},
+            )
+        )
+    return found
+
+
+PIPES = "/pipes"
+"""The folder exec puts each linked program's pipes in."""
+
+
+@dataclass(frozen=True, slots=True)
+class Pipe:
+    """One way of the link at `link` in `links:`: `writer` writes to
+    `written`, which `reader` reads from `read`."""
+
+    link: int
+    writer: str
+    reader: str
+    written: str
+    read: str
+
+
+def pipes(request: Mapping[str, Any]) -> list[Pipe]:
+    """Each pipe the links of `request` make, as far as a draft's links read."""
+    uses = {step: use for step, use, _ in steps_of(request)}
+    links = request.get("links")
+    return [
+        Pipe(index, writer, reader, f"{PIPES}/to_{reader}", f"{PIPES}/from_{writer}")
+        for index, link in enumerate(links if isinstance(links, list) else [])
+        for writer, reader in link_pairs([link], uses)
+    ]
+
 
 WORKFLOW_WHAT = "the workflow"
 
@@ -520,19 +749,26 @@ def run_workflow_of(request: Mapping[str, Any]) -> RunWorkflow:
 __all__ = [
     "EXEC",
     "FORGE_INPUTS",
+    "MAX_PROGRAMS",
+    "PROGRAM_NAME",
     "REFERENCE_ALONE",
     "RESERVED_NAMES",
     "BadReference",
+    "Pipe",
     "Reference",
     "RunInput",
     "RunOutput",
     "RunStep",
     "RunWorkflow",
     "WorkflowRef",
+    "link_pairs",
+    "linked_groups",
     "parse_reference",
     "parse_workflow_ref",
+    "pipes",
     "reserved_message",
     "run_workflow_of",
+    "steps_of",
     "typed_code",
     "validate_version",
     "version_number",

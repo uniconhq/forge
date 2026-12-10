@@ -19,7 +19,14 @@ import yaml
 
 from forge.domain import exact_json
 from forge.domain.ci_files.facts import size_problems, task_facts
-from forge.domain.ci_files.jobs import FILES_TOO_LARGE, LFS_PULL, PORT_ENV, TYPES_ENV, VALUE_MAX
+from forge.domain.ci_files.jobs import (
+    FILES_TOO_LARGE,
+    LFS_PULL,
+    PORT_ENV,
+    PREFIX,
+    TYPES_ENV,
+    VALUE_MAX,
+)
 from forge.domain.ci_files.main_file import (
     LOCK_FILE,
     MAIN_FILE,
@@ -387,6 +394,26 @@ def test_a_task_with_a_value_program_builds_it_at_the_save_and_runs_it_in_score_
     _golden("value-task", files)
 
 
+LINKED: dict[str, Any] = {
+    "steps": [
+        {"id": "entrant", "use": "unicon/exec", "with": {"memory_limit": 64}},
+        {
+            "id": "judge",
+            "use": "unicon/exec",
+            "with": {"stops_others": True, "memory_limit": 64},
+        },
+        {
+            "id": "after",
+            "use": "unicon/exec",
+            "with": {"data": {"facts": "${{ steps.judge.facts }}"}},
+        },
+    ],
+    "links": ["entrant <-> judge"],
+    "outputs": {"time": "${{ steps.entrant.time_ms }}"},
+}
+"""Two linked steps, read on by a later step and an output."""
+
+
 @pytest.mark.parametrize(
     "request_",
     [
@@ -409,17 +436,15 @@ def test_a_task_with_a_value_program_builds_it_at_the_save_and_runs_it_in_score_
             },
             id="typed",
         ),
+        pytest.param(LINKED, id="linked"),
         pytest.param(
-            {
-                "steps": [
-                    {
-                        "id": "a",
-                        "use": "unicon/exec",
-                        "with": {"programs": {"p": {"stops_others": True, "memory_limit": 64}}},
-                    }
-                ]
-            },
-            id="typed-programs",
+            {**LINKED, "steps": [LINKED["steps"][i] for i in (0, 2, 1)]}, id="linked apart"
+        ),
+        pytest.param(
+            {**LINKED, "steps": [LINKED["steps"][i] for i in (2, 0, 1)]}, id="linked after"
+        ),
+        pytest.param(
+            {**LINKED, "steps": [LINKED["steps"][i] for i in (0, 0, 1)]}, id="linked twice"
         ),
         pytest.param(
             {"steps": [], "outputs": {"score": "${{ steps.a.b }}", "odd": "words"}}, id="outputs"
@@ -442,6 +467,38 @@ def test_a_versions_request_reads_back_from_its_two_files(request_: dict[str, An
     facts = MainFacts("acme/outer.workflow", {**USES, "acme/inner@v1": INNER})
     files = workflow_files(request_, facts)
     assert read_request(files[MAIN_FILE], files[VALUES_FILE], INNER_TYPES) == request_
+
+
+def test_linked_steps_run_as_one_job_whose_outputs_later_jobs_read() -> None:
+    files = workflow_files(LINKED, MAIN_FACTS)
+    jobs = _jobs(files[MAIN_FILE])
+    assert [job["name"] for job in jobs.values()] == [
+        f"{PREFIX}entrant+judge",
+        f"{PREFIX}after",
+    ]
+    ports = _prep(jobs["_1"])
+    assert exact_json.loads(ports["PORT_links"]) == ["entrant -> judge", "judge -> entrant"]
+    assert ports["PORT_programs/judge/stops_others"] == '"true"'
+    after = _prep(jobs["after"])
+    assert exact_json.loads(after["PORT_data/facts"]) == {
+        "step": f"{PREFIX}entrant+judge",
+        "output": "judge.facts",
+    }
+
+
+def test_linked_steps_written_around_a_step_run_where_what_they_read_is_done() -> None:
+    prep = {"id": "prep", "use": "unicon/exec", "with": {"memory_limit": 64}}
+    judge = {**LINKED["steps"][1], "with": {"data": {"prep": "${{ steps.prep.facts }}"}}}
+    request = {**LINKED, "steps": [LINKED["steps"][0], prep, judge, LINKED["steps"][2]]}
+
+    files = workflow_files(request, MAIN_FACTS)
+
+    assert [job["name"] for job in _jobs(files[MAIN_FILE]).values()] == [
+        f"{PREFIX}prep",
+        f"{PREFIX}entrant+judge",
+        f"{PREFIX}after",
+    ]
+    assert read_request(files[MAIN_FILE], files[VALUES_FILE]) == request
 
 
 def test_a_value_typed_into_a_nested_workflow_reads_back_as_the_type_it_declares() -> None:

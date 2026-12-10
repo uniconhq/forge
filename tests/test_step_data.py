@@ -273,22 +273,21 @@ def test_an_outputs_json_that_is_not_the_steps_outputs_is_a_fault(
         read_outputs(document, islands.steps["solution"], ["r1", "r2"], {})
 
 
-def test_a_file_an_output_names_must_be_one_a_job_can_place(islands: RunPlan) -> None:
+def test_a_file_an_output_names_takes_a_name_an_upload_takes(islands: RunPlan) -> None:
     uploads = {
         path: Upload(SHA, 1)
-        for path in ("out/r1/stdout", "out/my file/stdout", "out/bad/-x", "out/bad/ok")
+        for path in ("out/r1/stdout", "out/my file/stdout", "out/bad/.git", "out/bad/ok")
     }
 
     def read(**outputs: Any) -> list[Any]:
         document = _batch("r1", outcome="unfinished", ended="crashed", **outputs)
         return read_outputs(document, islands.steps["solution"], ["r1"], uploads)
 
-    with pytest.raises(Fault, match="'out/my file/stdout', which a job cannot place"):
-        read(output={"folder": "out/my file"})
-    with pytest.raises(Fault, match="'out/bad/-x', which a job cannot place"):
+    # A job places what an upload may be named (Decision 10), and no more.
+    with pytest.raises(Fault, match=r"'out/bad/\.git', which a job cannot place"):
         read(output={"folder": "out/bad"})
-    [item] = read(output={"folder": "out/r1"})
-    assert item.files == {"out/r1/stdout": Upload(SHA, 1)}
+    [item] = read(output={"folder": "out/my file"})
+    assert item.files == {"out/my file/stdout": Upload(SHA, 1)}
 
 
 @pytest.mark.parametrize(
@@ -443,7 +442,7 @@ def test_a_step_that_gave_nothing_is_a_system_error_but_a_stop_before_it_is_not(
 
 
 JUDGED_THEN = JUDGED.replace(
-    "outputs:\n",
+    "links: [entrant <-> judge]\noutputs:\n",
     """\
   - id: after
     use: unicon/exec
@@ -452,9 +451,10 @@ JUDGED_THEN = JUDGED.replace(
       language: python
       memory_limit: 64
       data:
-        facts: ${{ steps.game.facts }}
+        facts: ${{ steps.judge.facts }}
+links: [entrant <-> judge]
 outputs:
-  why: ${{ steps.game.judge.values_error }}
+  why: ${{ steps.judge.values_error }}
   after_ms: ${{ steps.after.time_ms }}
 """,
 )
@@ -482,17 +482,17 @@ def test_a_programs_values_error_stops_the_run_with_its_texts_kept() -> None:
         "ended": "finished",
         "ended_at": 3,
         "log": "",
+        "facts": {"file": "out/facts.json"},
     }
     game = _found(
-        facts={"file": "out/facts.json"},
         **{f"entrant.{name}": value for name, value in program.items()},
         **{f"judge.{name}": value for name, value in program.items()},
         **{"judge.values_error": "moves does not hold"},
     )
     found: dict[Item, Found | Faulted] = {
-        ("build-game-judge", None): _found(log=""),
+        ("build-entrant+judge-judge", None): _found(log=""),
         ("build-after", None): _found(log=""),
-        ("game", run.id): game,
+        ("entrant+judge", run.id): game,
     }
 
     result = result_of(plan, "grading", frozenset(), found)
@@ -504,7 +504,7 @@ def test_a_programs_values_error_stops_the_run_with_its_texts_kept() -> None:
 
 
 def test_a_values_error_stays_on_the_run_when_the_workflow_does_not_name_it() -> None:
-    unnamed = JUDGED_THEN.replace("  why: ${{ steps.game.judge.values_error }}\n", "")
+    unnamed = JUDGED_THEN.replace("  why: ${{ steps.judge.values_error }}\n", "")
     plan = planned(
         {"unicon/exec": exec_declaration()},
         JUDGED_THEN_TASK,
@@ -523,17 +523,17 @@ def test_a_values_error_stays_on_the_run_when_the_workflow_does_not_name_it() ->
         "ended": "finished",
         "ended_at": 3,
         "log": "",
+        "facts": {"file": "out/facts.json"},
     }
     game = _found(
-        facts={"file": "out/facts.json"},
         **{f"entrant.{name}": value for name, value in program.items()},
         **{f"judge.{name}": value for name, value in program.items()},
         **{"judge.values_error": "moves does not hold"},
     )
     found: dict[Item, Found | Faulted] = {
-        ("build-game-judge", None): _found(log=""),
+        ("build-entrant+judge-judge", None): _found(log=""),
         ("build-after", None): _found(log=""),
-        ("game", run.id): game,
+        ("entrant+judge", run.id): game,
     }
 
     result = result_of(plan, "grading", frozenset(), found)
@@ -554,7 +554,7 @@ def test_a_values_error_is_never_kept_under_an_output_the_workflow_names() -> No
     the judge's staff-only text is not kept under the workflow's output
     `judge_values_error`, which `after` gives and never gave here."""
     taken = JUDGED_THEN.replace(
-        "  why: ${{ steps.game.judge.values_error }}\n",
+        "  why: ${{ steps.judge.values_error }}\n",
         "  judge_values_error: ${{ steps.after.values_error }}\n",
     )
     plan = planned(
@@ -575,17 +575,17 @@ def test_a_values_error_is_never_kept_under_an_output_the_workflow_names() -> No
         "ended": "finished",
         "ended_at": 3,
         "log": "",
+        "facts": {"file": "out/facts.json"},
     }
     game = _found(
-        facts={"file": "out/facts.json"},
         **{f"entrant.{name}": value for name, value in program.items()},
         **{f"judge.{name}": value for name, value in program.items()},
         **{"judge.values_error": "moves does not hold"},
     )
     found: dict[Item, Found | Faulted] = {
-        ("build-game-judge", None): _found(log=""),
+        ("build-entrant+judge-judge", None): _found(log=""),
         ("build-after", None): _found(log=""),
-        ("game", run.id): game,
+        ("entrant+judge", run.id): game,
     }
 
     result = result_of(plan, "grading", frozenset(), found)

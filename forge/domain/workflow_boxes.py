@@ -3,18 +3,23 @@ primitive steps (SIMPLER-CORE.md 7.4).
 
 A box's `use:` names a run workflow at a version. `flatten` walks every box
 depth first and writes one `RunWorkflow` whose steps are the primitive
-steps, each named by its path (`build/compile`). A workflow with no box is
-left as it was written. The checker then reads that flat workflow, and
-`placed` maps a problem back onto the written file: one inside a box lands
-on the outermost box, with `step` holding the path.
+steps, each named by its path (`build/compile`). Steps one workflow links
+become one step of exec's programs form, named by their ids joined with
+`+` (`entrant+judge`), placed after every step they read. A workflow with
+no box and no link is left as it was written. The checker then reads that
+flat workflow, and `placed` maps a problem back onto the written file: one
+inside a box lands on the outermost box, with `step` holding the path, and
+one in a linked group on the step it is about.
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 from forge.domain.primitives import Port
 from forge.domain.run_workflow import RunWorkflowCheck
 from forge.domain.workflow_definition import (
+    EXEC,
     MAX_USES,
     BadReference,
     Reference,
@@ -22,6 +27,11 @@ from forge.domain.workflow_definition import (
     RunOutput,
     RunStep,
     RunWorkflow,
+    linked_groups,
+    needs,
+    run_order,
+    step_reads,
+    step_reference,
     whole_reference,
 )
 from forge.domain.yaml_models import Path, Problem
@@ -49,13 +59,20 @@ class FlatWorkflow:
     """A run workflow expanded into primitive steps. `places` maps each flat
     step's path to the index of the outermost written step it comes from.
     `pins` is the `use:` of pins 1 onwards, in the order each version was
-    first met.
+    first met. `linked` holds each linked group's steps by its id, in the
+    order its programs run.
     """
 
     workflow: RunWorkflow
     places: dict[str, int]
     boxes: tuple[BoxGiven, ...]
     pins: tuple[str, ...]
+    linked: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+
+    @property
+    def rewritten(self) -> bool:
+        """Whether the flat workflow differs from the written one."""
+        return bool(self.boxes or self.linked)
 
 
 def port_of(given: RunInput) -> Port:
@@ -129,12 +146,6 @@ class _Rewrite:
         step_id = reference.name
         use = self._use(step_id)
         if use is not None and use in self.inners:
-            if reference.program is not None:
-                self._bad(
-                    "A nested workflow gives only its outputs, as "
-                    f"${{{{ steps.{step_id}.<output> }}}}."
-                )
-                return raw
             named = _from(self.inners[use].outputs.get(reference.output or ""))
             if named is None:
                 listed = ", ".join(sorted(self.inners[use].outputs)) or "none"
@@ -181,10 +192,10 @@ def flatten(
     """The flat workflow of `outer`, or the problems that refuse it. `inners`
     maps a box's `use:` to the run workflow it names, and `pins` maps that
     `use:` to its pin, from 1 in the order the versions were first met. A
-    workflow with no box is returned as it was written.
+    workflow with no box and no link is returned as it was written.
     """
     places: dict[str, int]
-    if not any(str(step.use) in inners for step in outer.steps):
+    if not outer.links and not any(str(step.use) in inners for step in outer.steps):
         places = {step.id: index for index, step in enumerate(outer.steps)}
         return FlatWorkflow(outer, places, (), ())
 
@@ -192,6 +203,7 @@ def flatten(
     steps: list[RunStep] = []
     places = dict[str, int]()
     boxes: list[BoxGiven] = []
+    pairs: list[tuple[str, str]] = []
 
     def walk(
         workflow: RunWorkflow,
@@ -202,6 +214,10 @@ def flatten(
         *,
         own: bool,
     ) -> None:
+        pairs.extend(
+            (f"{prefix}/{first}", f"{prefix}/{second}") if prefix else (first, second)
+            for first, second in workflow.link_pairs()
+        )
         for index, step in enumerate(workflow.steps):
             written = index if own else place
             use = str(step.use)
@@ -260,14 +276,162 @@ def flatten(
     problems.extend(output_writer.problems)
     if problems:
         return problems
+    groups = _Groups(linked_groups(pairs), pairs, steps, places, boxes)
+    problems = groups.problems()
+    if problems:
+        return problems
     flat = RunWorkflow.model_construct(
         environment=outer.environment,
         inputs=outer.inputs,
-        steps=tuple(steps),
-        outputs=outputs,
+        steps=groups.steps(),
+        outputs={name: groups.relinked(entry) for name, entry in outputs.items()},
     )
     order = tuple(use for use, _pin in sorted(pins.items(), key=lambda item: item[1]))
-    return FlatWorkflow(flat, places, tuple(boxes), order)
+    return FlatWorkflow(flat, places, groups.boxes(boxes), order, groups.members)
+
+
+class _Groups:
+    """The flat steps with each linked group made one step of exec's
+    programs form, and every reference to one of its steps rewritten to
+    that step's program in it."""
+
+    def __init__(
+        self,
+        groups: list[tuple[str, ...]],
+        pairs: list[tuple[str, str]],
+        steps: list[RunStep],
+        places: Mapping[str, int],
+        boxes: list[BoxGiven],
+    ) -> None:
+        self.flat = steps
+        self.pairs = pairs
+        self.places = places
+        self.given = boxes
+        self.by_id = {step.id: step for step in steps}
+        index = {step.id: at for at, step in enumerate(steps)}
+        self.members: dict[str, tuple[str, ...]] = {}
+        self.of: dict[str, tuple[str, str]] = {}
+        """Each linked step's group and its program's name there."""
+        for group in groups:
+            ordered = tuple(sorted(group, key=index.__getitem__))
+            prefix, _, _ = ordered[0].rpartition("/")
+            names = [each.rpartition("/")[2] for each in ordered]
+            group_id = (f"{prefix}/" if prefix else "") + "+".join(names)
+            self.members[group_id] = ordered
+            self.of |= {path: (group_id, name) for path, name in zip(ordered, names, strict=True)}
+        self.group_of = {path: group_id for path, (group_id, _) in self.of.items()}
+        self.reads = [(step.id, [read for _, read in step_reads(step.with_, ())]) for step in steps]
+        # A box's `with:` is checked at its first step, so that step waits for it.
+        for box in boxes:
+            self.reads[box.first][1].extend(read for _, read in step_reads(box.given, ()))
+        self.order = run_order(self.reads, self.group_of)
+
+    def problems(self) -> list[Problem]:
+        """A linked step reading a step it is linked with, and a step reading
+        a linked step whose group waits for it."""
+        needed = needs(self.reads, self.group_of)
+        readers: list[tuple[str, int, str, object]] = [
+            (step.id, self.places[step.id], step.id, step.with_) for step in self.flat
+        ]
+        readers += [(box.path, box.place, self.flat[box.first].id, box.given) for box in self.given]
+        found: list[Problem] = []
+        for step, at, first, raw in readers:
+            own = self.group_of.get(first, first)
+            for keys, read in step_reads(raw, ()):
+                group = self.group_of.get(read)
+                if group is None:
+                    continue
+                if group == own:
+                    message = (
+                        f"{step} reads {read}, a step it is linked with, and linked steps "
+                        "run at the same time. Read it in a later step, or through the pipe."
+                    )
+                elif _waits(needed, group, own):
+                    others = ", ".join(each for each in self.members[group] if each != read)
+                    message = (
+                        f"{step} reads {read}, which runs together with {others}, and they "
+                        f"wait for {step} or a step written after it, so no order runs them. "
+                        f"Read {read} after them, or through the pipe."
+                    )
+                else:
+                    continue
+                found.append(_problem(step, at, keys, message))
+        return found
+
+    def steps(self) -> tuple[RunStep, ...]:
+        found: list[RunStep] = []
+        for key in self.order:
+            members = self.members.get(key)
+            if members is None:
+                step = self.by_id[key]
+                relinked = self.relinked(step.with_)
+                if relinked != step.with_:
+                    step = RunStep.model_construct(id=step.id, use=step.use, with_=relinked)
+                found.append(step)
+                continue
+            by_name = {self.of[each][1]: each for each in members}
+            links = [
+                f"{self.of[first][1]} -> {self.of[second][1]}"
+                for first, second in self.pairs
+                if first in members
+            ]
+            given = {
+                "programs": {
+                    name: self.relinked(self.by_id[path].with_) for name, path in by_name.items()
+                },
+                "links": links,
+            }
+            found.append(RunStep.model_construct(id=key, use=EXEC, with_=given))
+        return tuple(found)
+
+    def relinked(self, raw: Any) -> Any:
+        """`raw` with each reference to a linked step read from its group."""
+        if isinstance(raw, dict):
+            return {key: self.relinked(each) for key, each in raw.items()}
+        if isinstance(raw, list):
+            return [self.relinked(each) for each in raw]
+        if isinstance(raw, RunOutput):
+            relinked = self.relinked(raw.from_)
+            return raw if relinked == raw.from_ else raw.model_copy(update={"from_": relinked})
+        found = step_reference(raw)
+        if found is None or found.name not in self.of or found.output is None:
+            return raw
+        group_id, name = self.of[found.name]
+        return str(Reference("steps", group_id, found.output, name))
+
+    def boxes(self, boxes: list[BoxGiven]) -> tuple[BoxGiven, ...]:
+        """Each box with its first step's index in the steps kept, and its
+        `with:` read from the groups."""
+        position = {key: at for at, key in enumerate(self.order)}
+        kept = [position[self.group_of.get(step.id, step.id)] for step in self.flat]
+        return tuple(
+            replace(
+                box,
+                first=kept[box.first],
+                given=self.relinked(dict(box.given)),
+            )
+            for box in boxes
+        )
+
+
+def _problem(step: str, at: int, keys: Path, message: str) -> Problem:
+    if "/" in step:
+        return Problem(path=("steps", at), message=f"In `{step}`: {message}", step=step)
+    return Problem(path=("steps", at, "with", *keys), message=message, step=step)
+
+
+def _waits(needed: Mapping[str, tuple[int, set[str]]], start: str, goal: str) -> bool:
+    """Whether `start` waits, step by step, for `goal`."""
+    seen: set[str] = set()
+    left = [start]
+    while left:
+        key = left.pop()
+        if key == goal:
+            return True
+        if key not in seen and key in needed:
+            seen.add(key)
+            left.extend(needed[key][1])
+    return False
 
 
 def _box_with(
@@ -362,11 +526,31 @@ def place(flat: FlatWorkflow, path: Path) -> Path:
         return kept
     if index >= len(flat.workflow.steps):
         return path
-    step = flat.workflow.steps[index]
-    written = flat.places.get(step.id, index)
-    if "/" not in step.id:
+    step_id = flat.workflow.steps[index].id
+    if step_id in flat.linked:
+        member, rest = _member(flat, step_id, rest)
+        if member is None:
+            first = flat.linked[step_id][0]
+            return ("links",) if "/" not in first else ("steps", flat.places[first])
+        step_id = member
+    written = flat.places.get(step_id, index)
+    if "/" not in step_id:
         return ("steps", written, *rest)
     return ("steps", written)
+
+
+def _member(flat: FlatWorkflow, group: str, rest: Path) -> tuple[str | None, Path]:
+    """The linked step a path into its group's step is about, and the path
+    in that step; none for the group's links. A path about the group as a
+    whole lands on its last step."""
+    members = flat.linked[group]
+    if rest[:2] == ("with", "links"):
+        return None, ()
+    if rest[:2] == ("with", "programs") and len(rest) > 2:
+        named = [each for each in members if each.rpartition("/")[2] == rest[2]]
+        if named:
+            return named[0], ("with", *rest[3:])
+    return members[-1], ()
 
 
 def _box_input(flat: FlatWorkflow, index: int, rest: Path) -> Path | None:
@@ -407,13 +591,16 @@ def _placed_problem(flat: FlatWorkflow, problem: Problem) -> Problem:
         return Problem(path=place(flat, problem["path"]), message=problem["message"])
     if index >= len(flat.workflow.steps):
         return problem
-    step = flat.workflow.steps[index]
-    if "/" not in step.id:
-        return Problem(path=place(flat, problem["path"]), message=problem["message"], step=step.id)
+    step_id = flat.workflow.steps[index].id
+    if step_id in flat.linked:
+        member, _ = _member(flat, step_id, problem["path"][2:])
+        step_id = member or step_id
+    if "/" not in step_id:
+        return Problem(path=place(flat, problem["path"]), message=problem["message"], step=step_id)
     return Problem(
         path=place(flat, problem["path"]),
-        message=f"In `{step.id}`: {problem['message']}",
-        step=step.id,
+        message=f"In `{step_id}`: {problem['message']}",
+        step=step_id,
     )
 
 

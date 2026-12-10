@@ -511,7 +511,8 @@ def test_execs_programs_form_runs_programs_linked_and_sizes_its_container() -> N
     assert programs.outputs["memory_kb"].better is Better.LOWER
     assert programs.outputs["ended_at"].at_least == 0
     assert several.inputs["links"].type is Type.LINKS
-    assert set(several.outputs) == {"facts", "outcome"}
+    assert set(several.outputs) == {"outcome"}
+    assert programs.outputs["facts"].type is Type.FILE
     assert several.outputs["outcome"].once == ("compile_error",)
     assert several.limits_from["time_ms"] == (
         FromMax(max="programs.cpu_time_limit", scale=4000, add=6000),

@@ -7,11 +7,11 @@ type under the two widenings, and the ports of these shapes take their own:
 
 - a port that takes several values (`many`), a list of one or more;
 - a `named_files` port, a mapping of names to files or folders, each name a
-  file name (no leading `.`, no `/`);
-- a `programs` port, a mapping of one to eight program names to each
-  program's ports, typed against what the port declares;
-- a `links` port, a list of `"<from> -> <to>"` between programs given, none
-  to itself and none twice.
+  file name (no leading `.`, no `/`).
+
+Forge alone gives a `programs` and a `links` port, to a group of linked steps
+(`forge.domain.workflow_boxes`); each program's ports are checked as that
+step's, and its problems land on the step.
 
 `${{ workflow.<path> }}` is a file of the workflow at the commit the version
 names, or a folder when it ends in `/`; it must be there, and be what the
@@ -57,13 +57,8 @@ from forge.domain.port_values import (
 )
 from forge.domain.primitives import (
     FILE_NAME,
-    LINK,
     MANIFEST,
-    MAX_LINKS,
-    MAX_PROGRAMS,
-    PROGRAM_NAME,
     PROGRAMS,
-    WALL_CLOCK,
     DefaultFrom,
     FromInput,
     FromMax,
@@ -90,7 +85,6 @@ from forge.domain.yaml_models import (
     InvalidDefinition,
     Path,
     Problem,
-    already_listed,
     is_number,
     path_text,
 )
@@ -481,7 +475,6 @@ class _Checker:
         own_manifest: Manifest | None = None
         manifests: dict[str, Manifest | None] = {}
         given_programs: dict[str, Mapping[str, Any]] = {}
-        links: tuple[Path, object] | None = None
         for name, raw in given.items():
             port = declaration.inputs.get(name)
             if port is None:
@@ -493,18 +486,16 @@ class _Checker:
                     for source in sources
                     if isinstance(source, FromSum | FromMax) and source.values is None
                 }
-                given_programs = self._programs((*at, name), use, port, raw, over, manifests)
+                given_programs = raw
+                self._programs((*at, name), use, port, raw, over, manifests)
             elif port.type is Type.LINKS:
-                links = ((*at, name), raw)
+                continue
             elif name == MANIFEST and declaration.outputs_from == "manifest":
                 own_names = EXEC_OWN_NAMES | set(declaration.outputs)
                 own_manifest = self._manifest((*at, name), raw, port, own_names)
             else:
                 self._value((*at, name), raw, port, name in raised)
         programs_port = declaration.inputs.get(PROGRAMS)
-        if links is not None:
-            names = set(given_programs) if given_programs or PROGRAMS not in given else None
-            self._links(*links, names)
         if programs_port is not None:
             self._time_limits((*at, PROGRAMS), step_id, programs_port, given_programs)
         self.reached[step_id] = frozenset(self._inputs_in(given.values()))
@@ -679,11 +670,9 @@ class _Checker:
                 f"How {step_id} ended is read as ${{{{ steps.{step_id}.ended }}}}; its outcome "
                 "is the platform's own."
             )
-        if name is not None and not (step.programs or PROGRAMS in step.declaration.inputs):
-            raise Refused(f"The step {step_id} has no output called {output}.")
-        program = step.programs.get(name) if name is not None else step.program
-        if name is not None and program is None:
-            raise Refused(f"The step {step_id} runs no program called {name}.")
+        program = step.programs[name] if name is not None else step.program
+        # A linked step is named by its own id, not its group's.
+        shown, called = (name, value) if name is not None else (step_id, output)
         port = step.outputs.get(output)
         manifest = program.manifest if program is not None else None
         read = manifest.program if isinstance(manifest, WorkflowManifest) else None
@@ -696,15 +685,15 @@ class _Checker:
             return step, None, program
         if isinstance(manifest, WorkflowManifest):
             raise Refused(
-                f"The step {step_id} has no output called {output}: neither {step.use} gives "
+                f"The step {shown} has no output called {called}: neither {step.use} gives "
                 f"it nor {manifest.path} declares it."
             )
         if name is not None:
             raise Refused(
-                f"The step {step_id} has no output called {output}: {step.use} gives no "
+                f"The step {shown} has no output called {called}: {step.use} gives no "
                 f"{value} of a program, and {name} is given no manifest that declares one."
             )
-        raise Refused(f"The step {step_id} has no output called {output}.")
+        raise Refused(f"The step {shown} has no output called {called}.")
 
     # The ports only contract 6 has
 
@@ -756,47 +745,15 @@ class _Checker:
         at: Path,
         use: str,
         port: Port,
-        raw: object,
+        raw: Mapping[str, Mapping[str, Any]],
         raised: set[str],
         manifests: dict[str, Manifest | None],
-    ) -> dict[str, Mapping[str, Any]]:
-        """Check a programs value; the programs that read, with their
-        ports' values, each one's manifest put in `manifests`.
-        """
-        if not isinstance(raw, dict) or not raw:
-            self.refuse(
-                at,
-                f"Give the programs as a mapping of names to each one's settings, one to "
-                f"{MAX_PROGRAMS}, such as entrant: {{program: ${{{{ inputs.code }}}}}}.",
-            )
-            return {}
-        if len(raw) > MAX_PROGRAMS:
-            self.refuse(at, f"A step runs at most {MAX_PROGRAMS} programs. Run fewer.")
+    ) -> None:
+        """Check the programs a linked group gives, each one's manifest put
+        in `manifests`."""
         inner = port.inputs or {}
-        found: dict[str, Mapping[str, Any]] = {}
         for name, given in raw.items():
-            where = (*at, str(name))
-            if not isinstance(name, str) or not PROGRAM_NAME.fullmatch(name):
-                self.refuse(
-                    where,
-                    f"{name!r} cannot be a program's name. Use at most 64 lower case letters, "
-                    "digits and underscores (_), starting with a letter.",
-                )
-                continue
-            if name == WALL_CLOCK:
-                self.refuse(
-                    where,
-                    f"{WALL_CLOCK} is what Unicon says stopped a program that ran out of time "
-                    "waiting. Call this program something else.",
-                )
-                continue
-            if not isinstance(given, dict):
-                self.refuse(
-                    where,
-                    f"Give the program's settings, such as program: "
-                    f"${{{{ inputs.code }}}}. {use} takes {', '.join(inner)}.",
-                )
-                continue
+            where = (*at, name)
             self._ports(where, use, inner, given)
             for key, value in given.items():
                 inner_port = inner.get(key)
@@ -807,45 +764,6 @@ class _Checker:
                     manifests[name] = self._manifest((*where, key), value, inner_port, own_names)
                 else:
                     self._value((*where, key), value, inner_port, key in raised)
-            found[name] = given
-        return found
-
-    def _links(self, at: Path, raw: object, names: set[str] | None) -> list[tuple[str, str]]:
-        """Check a links value against the programs given, `names`, or
-        against nothing when the programs value did not read; the links
-        that read, in order.
-        """
-        if not isinstance(raw, list):
-            self.refuse(
-                at, 'Give the links as a list, each "<from> -> <to>", such as "entrant -> judge".'
-            )
-            return []
-        if len(raw) > MAX_LINKS:
-            self.refuse(at, f"A step has at most {MAX_LINKS} links. Use fewer.")
-        found: list[tuple[str, str]] = []
-        for index, text in enumerate(raw):
-            where = (*at, index)
-            matched = LINK.fullmatch(text) if isinstance(text, str) else None
-            if matched is None:
-                self.refuse(
-                    where,
-                    'Write each link as "<from> -> <to>", two program names, such as '
-                    '"entrant -> judge".',
-                )
-                continue
-            writer, reader = matched.group(1), matched.group(2)
-            missing = [name for name in (writer, reader) if names is not None and name not in names]
-            if missing:
-                self.refuse(where, f"{missing[0]} is not one of the step's programs.")
-                continue
-            if writer == reader:
-                self.refuse(where, f"{writer} cannot be linked to itself.")
-                continue
-            if (writer, reader) in found:
-                self.refuse(where, already_listed(text))
-                continue
-            found.append((writer, reader))
-        return found
 
     def _manifest(
         self, at: Path, raw: object, port: Port, own_names: Iterable[str]

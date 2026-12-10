@@ -53,6 +53,7 @@ from forge.domain.run_plan.environment_plan import fitted
 from forge.domain.run_task import check_run_task
 from forge.domain.run_workflow import WorkflowFiles, check_run_workflow
 from forge.domain.yaml_models import path_text
+from forge.testing import check_written
 from tests.test_run_task import (
     CARTPOLE,
     CARTPOLE_FILES,
@@ -111,8 +112,9 @@ def planned(
     its path.
     """
     definition = parse_task(task)
-    parsed = workflow_of(workflow)
-    checked = check_run_workflow(parsed, primitives, WorkflowFiles(frozenset(files), files))
+    parsed, checked = check_written(
+        workflow_of(workflow), primitives, WorkflowFiles(frozenset(files), files)
+    )
     assert checked.problems == []
     found = check_run_task(
         definition,
@@ -495,12 +497,12 @@ def test_linked_programs_need_a_box_each(
         )
     )
 
-    assert plan.steps["game"].boxes == 2
+    assert plan.steps["entrant+judge"].boxes == 2
     # Both programs' 256 MB and the programs form's room of 1024 MB, more
     # than Python's build with exec's room, with both compiled
     # programs, each up to 32 MB, on top.
-    assert held(plan, "game").limits.memory_mb == 256 + 256 + 1024 + 32 + 32
-    assert plan.steps["game"].inputs == {
+    assert held(plan, "entrant+judge").limits.memory_mb == 256 + 256 + 1024 + 32 + 32
+    assert plan.steps["entrant+judge"].inputs == {
         "programs": {
             "programs": {
                 "entrant": {
@@ -2354,21 +2356,21 @@ inputs:
   second: folder
   second_language: {type: enum, options: [cpp, python]}
 steps:
-  - id: duel
+  - id: first
     use: unicon/exec
     with:
-      programs:
-        first:
-          program: ["${{ inputs.first }}"]
-          language: ${{ inputs.first_language }}
-          memory_limit: 64
-        second:
-          program: ["${{ inputs.second }}"]
-          language: ${{ inputs.second_language }}
-          memory_limit: 64
-      links: [first -> second, second -> first]
+      program: ["${{ inputs.first }}"]
+      language: ${{ inputs.first_language }}
+      memory_limit: 64
+  - id: second
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.second }}"]
+      language: ${{ inputs.second_language }}
+      memory_limit: 64
+links: [first <-> second]
 outputs:
-  moves: ${{ steps.duel.first.time_ms }}
+  moves: ${{ steps.first.time_ms }}
 """
 """Two entrant programs side by side, each in a language of its own."""
 DUEL_TASK = """\
@@ -2408,12 +2410,12 @@ def test_a_step_with_two_entrant_languages_holds_the_c_build_room_for_either_cho
         chosen = of.chosen(
             {"first_language": {"value": first}, "second_language": {"value": "cpp"}}
         )
-        return held(chosen, "duel").limits.memory_mb
+        return held(chosen, "first+second").limits.memory_mb
 
     assert reserved(before, "python") < wanted
     assert reserved(plan, "python") == wanted
     assert reserved(plan, "cpp") == reserved(before, "cpp")
-    assert held(plan, "duel").memory_by["second_language"] == {"cpp": wanted}
+    assert held(plan, "first+second").memory_by["second_language"] == {"cpp": wanted}
 
 
 def test_a_regrade_keeps_the_most_memory_when_one_followed_input_is_no_longer_offered(
@@ -2426,11 +2428,11 @@ def test_a_regrade_keeps_the_most_memory_when_one_followed_input_is_no_longer_of
     plan = ok(
         planned(primitives, DUEL_TASK, DUEL, files, frozenset({"task.yaml"}), environment=lock)
     )
-    most = held(plan, "duel").limits.memory_mb
+    most = held(plan, "first+second").limits.memory_mb
 
     def reserved(first: str, second: str) -> int:
         inputs = {"first_language": {"value": first}, "second_language": {"value": second}}
-        return held(plan.chosen(inputs), "duel").limits.memory_mb
+        return held(plan.chosen(inputs), "first+second").limits.memory_mb
 
     assert reserved("cpp", "cpp") < most
     assert reserved("cpp", "python") == most

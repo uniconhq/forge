@@ -11,8 +11,9 @@ from forge.domain.yaml_models import Model, Number
 
 STEP_ID = r"^[a-z0-9][a-z0-9_-]*$"
 # A step's name inside a plan: a written id, or the path of written ids
-# joined by `/` once a workflow holds another as a box.
-FLAT_STEP_ID = r"^[a-z0-9][a-z0-9_-]*(/[a-z0-9][a-z0-9_-]*)*$"
+# joined by `/` once a workflow holds another as a box; a linked group's
+# ids are joined by `+`.
+FLAT_STEP_ID = r"^[a-z0-9][a-z0-9_+-]*(/[a-z0-9][a-z0-9_+-]*)*$"
 RESULT_MAX = 1024 * 1024
 ERROR_LIMIT = 500
 

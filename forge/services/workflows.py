@@ -877,9 +877,9 @@ async def resolved_outputs(
         files,
         inner_files=expanded.inner_files,
         boxes=expanded.flat.boxes,
-        flat=bool(expanded.flat.boxes),
+        flat=expanded.flat.rewritten,
     )
-    resolved = placed(checked, expanded.flat) if expanded.flat.boxes else checked
+    resolved = placed(checked, expanded.flat) if expanded.flat.rewritten else checked
     return resolved.outputs, expanded.flat.workflow
 
 
@@ -958,9 +958,9 @@ async def _problems(
         files,
         inner_files=expanded.inner_files,
         boxes=expanded.flat.boxes,
-        flat=bool(expanded.flat.boxes),
+        flat=expanded.flat.rewritten,
     )
-    found = placed(checked, expanded.flat).problems if expanded.flat.boxes else checked.problems
+    found = placed(checked, expanded.flat).problems if expanded.flat.rewritten else checked.problems
     said = {problem["path"] for problem in expanded.problems}
     return [
         *stray_units(definition),

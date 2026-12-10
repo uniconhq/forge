@@ -23,7 +23,7 @@ done once answers with `outputs`, every output is one the step declares, of its 
 outcome among them, an outcome one of the words it lists, a required one
 present once the item `finished` with its values read, and every file or
 folder it names one the step uploaded, each name in its path one a job may
-place (`NAME`), and no text holding a NUL, which the database keeps in no
+place (an upload's name), and no text holding a NUL, which the database keeps in no
 text. Anything else, an `error` included, is a fault of the step: nothing
 it wrote is kept. A `values_error`, whoever's program gave it, is no
 fault: it is a fact of that run, kept as a text even when the workflow
@@ -89,11 +89,10 @@ from forge.domain.run_plan import (
     RunStep,
     builds_packages,
 )
+from forge.domain.uploads import filename_problem
 
 RESULT_VERSION = 6
 """The result a task's pipeline makes, `result.schema.json`'s version 6."""
-NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-"""One segment of a path the job places a file at."""
 UPLOAD_PATH = re.compile(r"out(/(?!\.\.?(/|$))[^/\x00-\x1f\x7f]+)+")
 UPLOADS_MAX = 1024
 """The most files one item of a step may upload."""
@@ -445,7 +444,7 @@ def _files(
         else:
             continue
         for path in named:
-            if not all(NAME.fullmatch(segment) for segment in path.split("/")):
+            if any(filename_problem(segment) for segment in path.split("/")):
                 raise Fault(f"The output {name} names {path!r}, which a job cannot place.")
         files.update(named)
     if finished(outputs):

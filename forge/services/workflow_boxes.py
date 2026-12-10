@@ -21,7 +21,6 @@ from forge.domain.ci_files.main_file import (
     WorkflowUse,
     called,
     read_request,
-    steps_of,
     workflow_repo,
 )
 from forge.domain.environment import Environment
@@ -41,6 +40,7 @@ from forge.domain.workflow_definition import (
     WorkflowRef,
     parse_workflow_ref,
     run_workflow_of,
+    steps_of,
 )
 from forge.domain.workflows import MAX_DEPTH
 from forge.domain.yaml_models import InvalidDefinition, Path, Problem, load_mapping

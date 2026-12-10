@@ -50,7 +50,7 @@ from forge.domain.types import Type
 from forge.domain.workflow_definition import RunWorkflow, run_workflow_of
 from forge.domain.yaml_models import InvalidDefinition, load_mapping, path_text
 from forge.services.entrant_view import shown_now
-from forge.testing import RUN_WORKFLOWS
+from forge.testing import RUN_WORKFLOWS, check_written
 from tests.conftest import sibling
 
 
@@ -143,24 +143,24 @@ inputs:
   time_limit: number
   judge_time_limit: number
 steps:
-  - id: game
+  - id: entrant
     use: unicon/exec
     with:
-      programs:
-        entrant:
-          program: ["${{ inputs.code }}"]
-          language: python
-          cpu_time_limit: ${{ inputs.time_limit }}
-          memory_limit: 256
-        judge:
-          program: ["${{ inputs.judge }}"]
-          language: python
-          manifest: ${{ inputs.judge_manifest }}
-          cpu_time_limit: ${{ inputs.judge_time_limit }}
-          memory_limit: 256
-      links: [entrant -> judge, judge -> entrant]
+      program: ["${{ inputs.code }}"]
+      language: python
+      cpu_time_limit: ${{ inputs.time_limit }}
+      memory_limit: 256
+  - id: judge
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.judge }}"]
+      language: python
+      manifest: ${{ inputs.judge_manifest }}
+      cpu_time_limit: ${{ inputs.judge_time_limit }}
+      memory_limit: 256
+links: [entrant <-> judge]
 outputs:
-  moves: {from: "${{ steps.game.judge.moves }}", unit: moves}
+  moves: {from: "${{ steps.judge.moves }}", unit: moves}
 """
 """An interactive workflow whose judge's manifest is the task's, so what
 reads its reports is checked at the task's save."""
@@ -306,8 +306,9 @@ def check(
     machine: Machine = PLATFORM_MACHINE,
 ) -> RunTaskCheck:
     definition = parse_task(task)
-    parsed = workflow_of(workflow)
-    checked = check_run_workflow(parsed, primitives, WorkflowFiles(frozenset(files), files))
+    parsed, checked = check_written(
+        workflow_of(workflow), primitives, WorkflowFiles(frozenset(files), files)
+    )
     assert checked.problems == []
     return check_run_task(
         definition,
@@ -978,7 +979,7 @@ def test_manifests_that_disagree_on_a_columns_type_are_refused(
 
     assert (
         "judge/program.yaml declares moves as a number and judge/text.yaml as text, but step "
-        "game writes moves as one output of every run. Give it one type in every file."
+        "judge writes moves as one output of every run. Give it one type in every file."
     ) in [problem["message"] for problem in found.problems]
     assert found.task is None
 
@@ -1041,7 +1042,7 @@ def test_manifests_that_disagree_on_a_value_the_workflow_does_not_read_are_refus
 
     assert [problem["message"] for problem in found.problems] == [
         "judge/program.yaml declares note as a number and judge/text.yaml as text, but step "
-        "game writes note as one output of every run. Give it one type in every file."
+        "judge writes note as one output of every run. Give it one type in every file."
     ]
 
 
@@ -1073,7 +1074,7 @@ def test_the_judge_needs_a_longer_time_limit_than_its_peer(
     found = judged(primitives, JUDGED_TASK.replace("judge_time_limit: 3", "judge_time_limit: 1"))
 
     assert at(found, "inputs.judge_time_limit") == [
-        "In the step game, judge is given a manifest, so it judges, and needs a longer wall "
+        "judge is given a manifest, so it judges, and needs a longer wall "
         "time limit than entrant: 3 seconds is not more than 3. A wall time limit left out is "
         "twice the CPU limit and a second, and entrant's should run out first."
     ]

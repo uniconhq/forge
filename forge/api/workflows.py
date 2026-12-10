@@ -1,10 +1,10 @@
 """Workflows for a signed-in person: making one, the ones they may read,
 one as its page shows it, its definition at a version, its draft read and
 saved as its request, making a version, checking a definition on its
-own, copying one, a version's inputs and outputs for drawing
-it as a box, the types a wire into a port may carry, and the files a
-version was frozen with, listed and downloaded; exec, the one primitive,
-for the palette; and the types they come back as.
+own, the pipes its links make, copying one, a version's inputs and
+outputs for drawing it as a box, the types a wire into a port may carry,
+and the files a version was frozen with, listed and downloaded; exec, the
+one primitive, for the palette; and the types they come back as.
 """
 
 from forge.domain.port_values import accepted_types
@@ -17,6 +17,7 @@ from forge.domain.primitives import (
     Port,
     PrimitiveDeclaration,
 )
+from forge.domain.workflow_definition import Pipe, pipes
 from forge.domain.workflows import Yanked
 from forge.domain.yaml_models import Problem
 from forge.services.primitives import Primitive
@@ -65,6 +66,7 @@ __all__ = [
     "LimitFrom",
     "Limits",
     "NewWorkflow",
+    "Pipe",
     "Port",
     "Primitive",
     "PrimitiveDeclaration",
@@ -84,6 +86,7 @@ __all__ = [
     "file_slot",
     "files",
     "listing",
+    "pipes",
     "primitives",
     "read_draft",
     "read_file",

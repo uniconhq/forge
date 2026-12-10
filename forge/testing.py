@@ -68,7 +68,10 @@ from forge.domain.definitions import STARTER_STATEMENT, STATEMENT_FILE, TASK_FIL
 from forge.domain.identity import PLATFORM, AsUser
 from forge.domain.ids import ContestId, OrgId, RunId, TaskId, VersionId
 from forge.domain.keys import key_from_name, random_key
-from forge.domain.workflow_definition import VALUES_FILE
+from forge.domain.primitives import PrimitiveDeclaration
+from forge.domain.run_workflow import RunWorkflowCheck, WorkflowFiles, check_run_workflow
+from forge.domain.workflow_boxes import flatten, placed
+from forge.domain.workflow_definition import VALUES_FILE, RunWorkflow
 from forge.domain.yaml_models import dump_yaml, load_mapping
 from forge.log import JsonFormatter
 from forge.runtime.context import Context
@@ -157,6 +160,20 @@ RUN_WORKFLOWS = {
 reference it has at the fake: a folder holding its request and the files it
 reads, under deploy's top, for a test that reads one from deploy's
 checkout."""
+
+
+def check_written(
+    workflow: RunWorkflow,
+    primitives: Mapping[str, PrimitiveDeclaration],
+    files: WorkflowFiles | None,
+) -> tuple[RunWorkflow, RunWorkflowCheck]:
+    """`workflow`, which holds no box, as a save checks it: the flat
+    workflow, its linked steps grouped, and the check, its problems placed
+    on the written file."""
+    flat = flatten(workflow, {}, {})
+    assert not isinstance(flat, list), flat
+    found = check_run_workflow(flat.workflow, primitives, files, flat=flat.rewritten)
+    return flat.workflow, placed(found, flat) if flat.rewritten else found
 
 
 async def seed_classic(fake: FakeForge) -> None:

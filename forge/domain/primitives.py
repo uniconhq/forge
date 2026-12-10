@@ -117,14 +117,6 @@ PROGRAM = "program"
 MANIFEST = "manifest"
 """The file input a program's `program.yaml` is given on, under either
 `outputs_from`."""
-PROGRAM_NAME = re.compile(r"[a-z][a-z0-9_]{0,63}")
-"""A program's name in a programs value, the contract's `program_name`."""
-WALL_CLOCK = "wall_clock"
-"""What `stopped_by` says of the wall clock, so no program's name."""
-MAX_PROGRAMS = 8
-LINK = re.compile(f"({PROGRAM_NAME.pattern}) -> ({PROGRAM_NAME.pattern})")
-"""One link of a links value, `<from> -> <to>`."""
-MAX_LINKS = 56
 LIMIT_NAMES = ("time_ms", "memory_mb", "pids", "output_mb", "gpus")
 OUTCOME_PORT = "outcome"
 """The output every primitive gives, how an item ended, which forge alone reads."""

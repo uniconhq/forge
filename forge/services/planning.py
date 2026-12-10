@@ -404,7 +404,7 @@ async def _check_runs(
         files,
         inner_files=expanded.inner_files,
         boxes=flat.boxes,
-        flat=bool(flat.boxes),
+        flat=flat.rewritten,
     )
     workflow = flat.workflow
     problems = [_workflow_problem(ref, problem) for problem in resolved.problems]

@@ -53,6 +53,7 @@ from forge.domain.uploads import (
         ("a/b.py", False),
         ("a\\b.py", False),
         ("what?.py", False),
+        ("a\x7fb.py", False),
         (" main.py", False),
         ("x" * 256, False),
         (".gitattributes", False),

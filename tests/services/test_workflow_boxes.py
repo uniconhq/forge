@@ -180,22 +180,22 @@ inputs:
   time_limit: {type: number}
   judge_time_limit: {type: number}
 steps:
-  - id: game
+  - id: entrant
     use: unicon/exec
     with:
-      programs:
-        entrant:
-          program: ["${{ inputs.code }}"]
-          language: python
-          cpu_time_limit: ${{ inputs.time_limit }}
-          memory_limit: 256
-        judge:
-          program: ["${{ inputs.judge }}"]
-          language: python
-          manifest: ${{ inputs.manifest }}
-          cpu_time_limit: ${{ inputs.judge_time_limit }}
-          memory_limit: 256
-      links: [entrant -> judge, judge -> entrant]
+      program: ["${{ inputs.code }}"]
+      language: python
+      cpu_time_limit: ${{ inputs.time_limit }}
+      memory_limit: 256
+  - id: judge
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.judge }}"]
+      language: python
+      manifest: ${{ inputs.manifest }}
+      cpu_time_limit: ${{ inputs.judge_time_limit }}
+      memory_limit: 256
+links: [entrant <-> judge]
 """
 
 LEAF = """\
@@ -558,9 +558,7 @@ steps:
     assert "workflow@1.src/" in found[0]["message"]
 
 
-async def test_an_exec_programs_step_inside_a_box_keeps_its_programs(
-    setup: Setup, acme: Acme
-) -> None:
+async def test_steps_linked_inside_a_box_run_as_one_step(setup: Setup, acme: Acme) -> None:
     bob = await _own(setup, acme)
     await _version(setup, acme, bob, "play", PLAY)
     outer = """\
@@ -583,8 +581,9 @@ steps:
     await _version(setup, acme, bob, "match", outer)
     expanded = await _expanded(setup, bob, outer)
     assert expanded.flat is not None and expanded.problems == []
-    game = expanded.flat.workflow.steps[0]
-    assert game.id == "play/game"
+    [game] = expanded.flat.workflow.steps
+    assert game.id == "play/entrant+judge"
+    assert expanded.flat.linked == {"play/entrant+judge": ("play/entrant", "play/judge")}
     assert set(game.with_["programs"]) == {"entrant", "judge"}
     assert game.with_["links"] == ["entrant -> judge", "judge -> entrant"]
     assert game.with_["programs"]["entrant"]["program"] == ["${{ inputs.code }}"]
@@ -710,3 +709,78 @@ async def test_a_box_of_a_version_there_is_not_is_not_found(setup: Setup, acme: 
     assert (await workflows.box(setup, ada, "bob/timed@v1")).inputs
     with pytest.raises(NotFound, match="There is no workflow bob/timed@v2 that you can read"):
         await workflows.box(setup, ada, "bob/timed@v2")
+
+
+PAIR = """\
+inputs:
+  sub: {type: folder}
+steps:
+  - id: x
+    use: unicon/exec
+    with:
+      program: ["${{ workflow.leaf/ }}"]
+      language: python
+      memory_limit: 64
+  - id: y
+    use: unicon/exec
+    with:
+      program: ["${{ workflow.leaf/ }}"]
+      language: python
+      memory_limit: 64
+      data: {sub: "${{ inputs.sub }}"}
+outputs:
+  out: ${{ steps.x.output }}
+"""
+
+AROUND = """\
+inputs:
+  code: {type: folder}
+steps:
+  - id: entrant
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.code }}"]
+      language: python
+      memory_limit: 64
+  - id: helper
+    use: bob/pair@v1
+    with:
+      sub: ${{ steps.entrant.output }}
+  - id: judge
+    use: unicon/exec
+    with:
+      program: ["${{ inputs.code }}"]
+      language: python
+      memory_limit: 64
+links: [entrant <-> judge]
+"""
+
+
+async def test_a_box_reading_linked_steps_runs_after_them(setup: Setup, acme: Acme) -> None:
+    bob = await _own(setup, acme)
+    await _version(setup, acme, bob, "pair", PAIR, LEAF_FILES)
+    expanded = await _expanded(setup, bob, AROUND)
+    assert expanded.flat is not None and expanded.problems == []
+    assert [step.id for step in expanded.flat.workflow.steps] == [
+        "entrant+judge",
+        "helper/x",
+        "helper/y",
+    ]
+    assert await workflows.check(setup, bob, _request(AROUND)) == ()
+
+
+async def test_a_box_linked_steps_wait_for_that_reads_them_is_refused(
+    setup: Setup, acme: Acme
+) -> None:
+    bob = await _own(setup, acme)
+    await _version(setup, acme, bob, "pair", PAIR, LEAF_FILES)
+    outer = AROUND.replace("links:", '      data: {h: "${{ steps.helper.out }}"}\nlinks:')
+    assert await workflows.check(setup, bob, _request(outer)) == (
+        {
+            "path": ("steps", 1, "with", "sub"),
+            "message": "helper reads entrant, which runs together with judge, and they wait for "
+            "helper or a step written after it, so no order runs them. Read entrant after them, "
+            "or through the pipe.",
+            "step": "helper",
+        },
+    )
