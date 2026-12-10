@@ -1,7 +1,7 @@
 import uuid
 from collections.abc import Mapping
 
-from forge.domain.ci_files.task_file import TaskFacts
+from forge.domain.ci_files.task_file import TaskFacts, forge_writes
 from forge.domain.content import Edit
 from forge.domain.definitions import (
     PUBLIC_FOLDER,
@@ -280,6 +280,49 @@ async def save(
         return _draft(organiser, task, version, (Problem(path=(), message=LANDED_UNDER),), ())
     return await _publish(
         ctx, organiser, task, checked, version, latest, newest, changed, rerun, scores, read
+    )
+
+
+@action
+async def restore(
+    ctx: Context,
+    organiser: Organiser,
+    task: TaskId,
+    version: VersionId,
+    *,
+    confirm: bool = False,
+    asked: str | None = None,
+    keep_as_draft: bool = False,
+) -> Published | Draft | Preparing:
+    """Save the task as it was at `version` as a new save, with a save's
+    checks, question and choice of a draft: its request, and each of its files written back,
+    an upload by its pointer, and each file added since removed. Needs the
+    manager role at the task.
+    """
+    require(organiser, task_scope(task), Role.MANAGER)
+    as_ = organiser.identity
+    head = await ctx.forge.content.list_files(as_, task)
+    old = await ctx.forge.content.list_files(as_, task, at=version)
+    changes: dict[str, Edit] = {}
+    for path in sorted(old.tokens.keys() | head.tokens.keys()):
+        if forge_writes(path) or old.tokens.get(path) == head.tokens.get(path):
+            continue
+        if path not in old.tokens:
+            changes[path] = Edit(None, head.tokens[path])
+            continue
+        content = (await ctx.forge.content.read_file(as_, task, path, at=version)).content
+        changes[path] = Edit(content, head.tokens.get(path))
+    request = (await task_files.read_at(ctx, task, version)).request
+    return await save(
+        ctx,
+        organiser,
+        task,
+        changes,
+        request=RequestEdit(request, task_files.request_token(head)),
+        confirm=confirm,
+        asked=asked,
+        keep_as_draft=keep_as_draft,
+        message=f"Restore {version[:7]}",
     )
 
 

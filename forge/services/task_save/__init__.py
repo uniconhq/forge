@@ -24,7 +24,7 @@ from forge.services.task_save.records import (
     Published,
     RequestEdit,
 )
-from forge.services.task_save.save_flow import save
+from forge.services.task_save.save_flow import restore, save
 from forge.services.task_save.stored_facts import RUNS_UNREAD
 from forge.services.task_save.task_form import WorkflowForm, workflow_form
 
@@ -44,6 +44,7 @@ __all__ = [
     "WorkflowForm",
     "check",
     "list_publications",
+    "restore",
     "save",
     "shown_now",
     "workflow_form",

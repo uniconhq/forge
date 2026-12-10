@@ -16,6 +16,7 @@ from forge.services.task_save import (
     RequestEdit,
     WorkflowForm,
     list_publications,
+    restore,
     save,
     workflow_form,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "list_publications",
     "preparation",
     "read_request",
+    "restore",
     "save",
     "workflow_form",
 ]

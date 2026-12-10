@@ -414,6 +414,29 @@ async def test_a_pointer_to_an_object_the_task_holds_may_be_written_back(
         await files.write(setup, acme.ada, entered.task, ".gitattributes", pointer, None)
 
 
+async def test_a_restore_points_an_uploaded_file_at_its_old_upload(
+    setup: Setup, acme: Acme, entered: Entered
+) -> None:
+    slot = await _slot(setup, acme, entered.task)
+    await _send(setup, acme, slot, entered.task)
+    await files.write_upload(setup, acme.ada, entered.task, PATH, slot.id, None, confirm=True)
+
+    head = await acme.fake.content.list_files(acme.ada.identity, entered.task)
+    await files.write(
+        setup, acme.ada, entered.task, PATH, b"typed over\n", head.tokens[PATH], confirm=True
+    )
+
+    assert PATH.encode() not in (await _listing(acme, entered.task) or b"")
+
+    restored = await task_save.restore(setup, acme.ada, entered.task, head.version, confirm=True)
+
+    assert isinstance(restored, task_save.Published | task_save.Draft), restored
+    written = await acme.fake.content.read_file(acme.ada.identity, entered.task, PATH)
+    assert written.content == pointer_text(_digest(DATA), len(DATA))
+    # The list of uploads names it again, so a job's checkout gets its bytes.
+    assert PATH.encode() in (await _listing(acme, entered.task) or b"")
+
+
 async def test_an_upload_names_a_file_the_place_can_hold(
     setup: Setup, acme: Acme, entered: Entered
 ) -> None:

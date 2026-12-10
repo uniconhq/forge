@@ -25,6 +25,7 @@ from forge.db.tables import Grading, Upload
 from forge.domain.content import Edit, blob_id
 from forge.domain.definitions import Part
 from forge.domain.errors import (
+    AdminOnly,
     ConfirmationRequired,
     InvalidInputs,
     NotFound,
@@ -384,6 +385,48 @@ async def test_a_task_whose_latest_runs_cannot_be_worked_out_again_is_refused(
 
     assert _errors(result) == [("", task_save.RUNS_UNREAD)]
     assert len(acme.fake.calls_to("publish")) == 1
+
+
+async def test_a_task_restored_to_an_old_version_saves_it_again_as_a_new_one(
+    setup: Setup, acme: Acme, sum_task: TaskId
+) -> None:
+    await _published(setup, acme, sum_task, "islands")
+    first_version = (await acme.fake.content.list_files(PLATFORM, sum_task)).version
+    text = TASKS["islands"][0].replace("name: Islands", "name: Islands again")
+    changed = await _save(
+        setup,
+        acme,
+        sum_task,
+        {
+            "task.yaml": text.encode(),
+            "statement.md": b"Solve it faster.\n",
+            "notes.txt": b"added later\n",
+        },
+        confirm=True,
+    )
+    assert isinstance(changed, Published) and changed.number == 2
+
+    # The title is an admin's, so a manager may not put the old one back.
+    await acme.fake.orgs.grant_role(8, Scope("acme", "spring"), Role.MANAGER)
+    manager = await organiser(setup, acme.fake, 8, Scope("acme", "spring"), Role.MANAGER)
+    with pytest.raises(AdminOnly):
+        await task_save.restore(setup, manager, sum_task, first_version, confirm=True)
+    restored = await prepared(
+        setup,
+        acme.ada,
+        sum_task,
+        await task_save.restore(setup, acme.ada, sum_task, first_version, confirm=True),
+    )
+
+    assert isinstance(restored, Published) and restored.number == 3
+    head = await acme.fake.content.list_files(PLATFORM, sum_task)
+    assert "notes.txt" not in head.tokens
+    statement = await acme.fake.content.read_file(PLATFORM, sum_task, "statement.md")
+    assert statement.content == b"Solve the task.\n"
+    async with setup.unit_of_work() as ctx:
+        now = await task_files.read_at(ctx, sum_task, head.version)
+        then = await task_files.read_at(ctx, sum_task, first_version)
+    assert now.request == then.request
 
 
 async def test_a_task_whose_scoring_is_empty_is_refused(
