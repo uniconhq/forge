@@ -10,12 +10,9 @@ a rejudge are new rows; nothing about one row is written into another.
 
 from forge.services.gradings.attempt_history import (
     _next_attempt,
-    last_goods,
-    latest_of,
     queue_score,
-    record,
 )
-from forge.services.gradings.controls import cancel, rejudge, retry
+from forge.services.gradings.controls import cancel, rejudge, retry, score_again
 from forge.services.gradings.following import behind, stop, stop_scores
 from forge.services.gradings.listing import (
     _is_latest,
@@ -29,6 +26,7 @@ from forge.services.gradings.listing import (
     narrowed,
     observed_tasks,
     queue_depth,
+    records,
 )
 from forge.services.gradings.lookups import (
     changed,
@@ -65,7 +63,6 @@ from forge.services.gradings.room import (
     _places,
     _without_room,
     place_of,
-    retry_limits,
     task_limit,
     waits_for_room,
 )
@@ -142,8 +139,6 @@ __all__ = [
     "has_result",
     "in_contest",
     "kind_of",
-    "last_goods",
-    "latest_of",
     "latest_with_result",
     "list_gradings",
     "narrowed",
@@ -158,12 +153,12 @@ __all__ = [
     "queue_depth",
     "queue_score",
     "queue_submission",
-    "record",
+    "records",
     "regrade",
     "rejudge",
     "retry",
     "retry_by_itself",
-    "retry_limits",
+    "score_again",
     "scored_cancelled",
     "scored_ended",
     "staff_cancelled",

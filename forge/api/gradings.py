@@ -1,5 +1,6 @@
 """An organiser's controls over the gradings of a task they manage:
 cancelling one in system_error with a sentence, retrying a finished one,
+scoring a done one again,
 rejudging every submission against the current publication, and reading the
 task's gradings and a grading's run log; a contest's gradings as one feed,
 filtered to the failed ones that wait for staff if asked, and its queue
@@ -21,6 +22,7 @@ from forge.services.gradings import (
     queue_depth,
     rejudge,
     retry,
+    score_again,
     sweep,
     sweeping,
     task_of,
@@ -39,6 +41,7 @@ __all__ = [
     "queue_depth",
     "rejudge",
     "retry",
+    "score_again",
     "sweep",
     "sweeping",
     "task_of",

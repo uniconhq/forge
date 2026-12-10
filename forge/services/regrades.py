@@ -288,21 +288,9 @@ async def gradings_of(
     read.sort(key=lambda each: (each.row.queued_at, each.row.id), reverse=True)
     read = read[: max(1, min(limit, gradings.LIST_LIMIT))]
     rows = [each.row for each in read]
-    last = await gradings.latest_of(ctx, rows)
-    goods = await gradings.last_goods(ctx, rows)
-    limits = await gradings.retry_limits(ctx, [found for found in rows if found.id in last])
     records: list[GradingRecord] = [
-        replace(
-            gradings.record(
-                ctx,
-                each.row,
-                latest=each.row.id in last,
-                last_good=goods.get(each.row.id),
-                retry_limit=limits.get(each.row.id),
-            ),
-            change=each.compared,
-        )
-        for each in read
+        replace(record, change=each.compared)
+        for record, each in zip(await gradings.records(ctx, rows), read, strict=True)
     ]
     return await gradings.entries(ctx, organiser, contest, records)
 

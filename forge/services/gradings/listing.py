@@ -30,7 +30,7 @@ from forge.runtime.actions import action
 from forge.runtime.context import Context
 from forge.services import entrant_view, entrants, names
 from forge.services.access import Organiser, require
-from forge.services.gradings.attempt_history import last_goods, latest_of, record
+from forge.services.gradings.attempt_history import last_goods, latest_of, record, scored_of
 from forge.services.gradings.records import (
     LIST_LIMIT,
     FeedEntry,
@@ -41,6 +41,27 @@ from forge.services.gradings.records import (
 from forge.services.gradings.room import retry_limits
 
 log = get_logger(__name__)
+
+
+async def records(ctx: Context, rows: Sequence[Grading]) -> list[GradingRecord]:
+    """`rows` as an organiser reads them, each told whether it is its
+    submission's latest attempt, its last good one, its retry limit and
+    whether it has a score row."""
+    last = await latest_of(ctx, rows)
+    goods = await last_goods(ctx, rows)
+    limits = await retry_limits(ctx, [row for row in rows if row.id in last])
+    scored = await scored_of(ctx, rows)
+    return [
+        record(
+            ctx,
+            row,
+            latest=row.id in last,
+            last_good=goods.get(row.id),
+            retry_limit=limits.get(row.id),
+            scored=row.id in scored,
+        )
+        for row in rows
+    ]
 
 
 @action
@@ -64,24 +85,7 @@ async def list_gradings(
         .scalars()
         .all()
     )
-    last = await latest_of(ctx, rows)
-    goods = await last_goods(ctx, rows)
-    limits = await retry_limits(ctx, [row for row in rows if row.id in last])
-    return await entries(
-        ctx,
-        organiser,
-        contest_id_of(task_scope(task)),
-        [
-            record(
-                ctx,
-                row,
-                latest=row.id in last,
-                last_good=goods.get(row.id),
-                retry_limit=limits.get(row.id),
-            )
-            for row in rows
-        ],
-    )
+    return await entries(ctx, organiser, contest_id_of(task_scope(task)), await records(ctx, rows))
 
 
 @action
@@ -134,24 +138,7 @@ async def feed(
         .scalars()
         .all()
     )
-    last = await latest_of(ctx, rows)
-    goods = await last_goods(ctx, rows)
-    limits = await retry_limits(ctx, [row for row in rows if row.id in last])
-    return await entries(
-        ctx,
-        organiser,
-        contest,
-        [
-            record(
-                ctx,
-                row,
-                latest=row.id in last,
-                last_good=goods.get(row.id),
-                retry_limit=limits.get(row.id),
-            )
-            for row in rows
-        ],
-    )
+    return await entries(ctx, organiser, contest, await records(ctx, rows))
 
 
 @action

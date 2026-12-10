@@ -21,12 +21,14 @@ def record(
     latest: bool,
     last_good: int | None = None,
     retry_limit: int | None = None,
+    scored: bool = False,
 ) -> GradingRecord:
     """The grading as an organiser reads it, `latest` saying whether it is
     its submission's latest attempt and `last_good` the latest earlier one
     that finished with a result, kept only on a latest attempt that has not
     finished with one itself, since that is when it counts; and
-    `retry_limit` the `submissions.max` a retry of it now would end over.
+    `retry_limit` the `submissions.max` a retry of it now would end over;
+    `scored` whether it has a score row.
     """
     status = GradingStatus(row.status)
     return GradingRecord(
@@ -52,6 +54,7 @@ def record(
         limit=row.submission_limit if status is GradingStatus.OVER_LIMIT else None,
         retry_limit=retry_limit if latest else None,
         regrade=row.regrade_id,
+        scored=scored,
     )
 
 
@@ -71,6 +74,20 @@ async def latest_of(ctx: Context, rows: Iterable[Grading]) -> frozenset[uuid.UUI
     last = {(submission, pipeline): attempt for submission, pipeline, attempt in found.all()}
     return frozenset(
         row.id for row in listed if row.attempt == last.get((row.submission_id, row.pipeline))
+    )
+
+
+async def scored_of(ctx: Context, rows: Iterable[Grading]) -> frozenset[uuid.UUID]:
+    """The gradings among `rows` that have a score row."""
+    ids = [row.id for row in rows]
+    if not ids:
+        return frozenset()
+    return frozenset(
+        await ctx.db.scalars(
+            select(Grading.scored_id)
+            .where(Grading.pipeline == SCORE, Grading.scored_id.in_(ids))
+            .distinct()
+        )
     )
 
 

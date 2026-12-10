@@ -50,7 +50,8 @@ class GradingRecord:
     as a system error or over the limit, `retry_limit` is the task's
     `submissions.max` when a retry of it now would end over the limit, so
     the retry's confirmation can say so before it runs; none otherwise.
-    `regrade` names the regrade of many the attempt belongs to, and
+    `scored` says whether the grading has a score row, so its scoring can
+    be run again. `regrade` names the regrade of many the attempt belongs to, and
     `change`, given only where the gradings are read by regrade, what that
     regrade did to the submission.
     """
@@ -78,6 +79,7 @@ class GradingRecord:
     retry_limit: int | None = None
     regrade: uuid.UUID | None = None
     change: Compared | None = None
+    scored: bool = False
 
 
 @dataclass(frozen=True, slots=True)

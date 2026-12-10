@@ -1,5 +1,9 @@
 import uuid
 
+from sqlalchemy import select
+
+from forge.db.tables import Grading
+from forge.db.tables.gradings import SCORE
 from forge.domain.errors import Conflict, NotFound, WrongStatus
 from forge.domain.grading import (
     FINISHED,
@@ -18,6 +22,7 @@ from forge.services import entrant_view, timelines
 from forge.services.access import Organiser, require
 from forge.services.gradings import attempt_history, regrading
 from forge.services.gradings.attempt_history import record
+from forge.services.gradings.following import stop_scores
 from forge.services.gradings.lookups import finish, staff_cancelled
 from forge.services.gradings.records import GradingRecord, Rejudged
 from forge.services.gradings.room import _over_limit
@@ -114,6 +119,44 @@ async def retry(ctx: Context, organiser: Organiser, grading: uuid.UUID) -> Gradi
     )
     good = latest_with_result(attempts)
     return record(ctx, made, latest=True, last_good=good.attempt if good else None)
+
+
+@action
+async def score_again(ctx: Context, organiser: Organiser, grading: uuid.UUID) -> GradingRecord:
+    """Run a submission's scoring again, its grading kept: its open score
+    rows are stopped and a new one queued at the publication its last one
+    scored against, in the regrade that one belonged to, as a retry is.
+    `WrongStatus` for a grading that is not done, and `Conflict` for one
+    with a later attempt, or with no scoring to run. The task is held
+    alone, as by a retry.
+    """
+    found = await _managed(ctx, organiser, grading, lock=False)
+    await timelines.hold_task(ctx, TaskId(found.task_id))
+    attempts = await _line(ctx, found)
+    row = next(attempt for attempt in attempts if attempt.id == grading)
+    status = GradingStatus(row.status)
+    if status is not GradingStatus.DONE:
+        raise WrongStatus(
+            f"Only a done grading can be scored again, and this one {STATUS_WORDS[status]}.",
+            current=status.value,
+        )
+    if any(other.attempt > row.attempt for other in attempts):
+        raise Conflict("This submission has a later attempt. Score that one instead.")
+    last = await ctx.db.scalar(
+        select(Grading)
+        .where(
+            Grading.pipeline == SCORE, Grading.scored_id == row.id, Grading.scored_check.is_(None)
+        )
+        .order_by(Grading.attempt.desc())
+        .limit(1)
+    )
+    if last is None:
+        raise Conflict("This grading has no scoring to run again.")
+    await stop_scores(ctx, row)
+    made = await attempt_history.queue_score(ctx, row, PublicationId(last.publication_id))
+    await ctx.db.flush()
+    log.info("gradings.scored_again", grading=str(row.id), attempt=made.attempt)
+    return record(ctx, row, latest=True, scored=True)
 
 
 @action

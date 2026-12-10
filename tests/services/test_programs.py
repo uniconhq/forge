@@ -21,7 +21,8 @@ from sqlalchemy import select
 
 from forge.db.tables.entrants import Entrant
 from forge.domain.ci_files.task_file import SCORE_PATH
-from forge.domain.grading import SCORE_FILE, GradingStatus
+from forge.domain.errors import Conflict
+from forge.domain.grading import SCORE_FILE, UNFINISHED, GradingStatus
 from forge.domain.ids import PublicationId, RunId
 from forge.domain.names import EntrantOwner
 from forge.domain.regrades import ValueChange
@@ -296,6 +297,61 @@ async def test_a_program_that_fails_is_retried_once_and_then_waits_for_staff(
     assert ended.result is not None
     assert {run["reports"]["score"] for run in ended.result["runs"]} == {0, 1}
     assert (await _organised(setup, acme, islands))["mean"] == "waiting"
+
+
+async def test_staff_score_a_grading_again_once_its_program_is_fixed_without_grading_it_again(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _checked(setup, acme)
+    _, row = await _ran(setup, acme, islands)
+    manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    [listed] = await gradings.list_gradings(setup, manager, islands.task)
+    assert listed.grading.scored is True
+    for _ in range(2):
+        await _scored(setup, acme, row.id, _broken)
+        await setup.settle()
+    assert (await _organised(setup, acme, islands))["mean"] == "waiting"
+
+    again = await gradings.score_again(setup, manager, row.id)
+    assert (again.id, again.attempt, again.scored) == (row.id, 1, True)
+    [*_, score] = await _rows(setup, "score")
+    assert (score.attempt, score.automatic, score.scored_id) == (3, False, row.id)
+    assert await _scored(setup, acme, row.id, _reported(0.75)) is GradingStatus.DONE
+    assert len(await _rows(setup, "grading")) == 1
+    assert (await _organised(setup, acme, islands))["mean"] == Fraction(3, 4)
+
+    # Asked while a score row is still open, that one is stopped.
+    await gradings.score_again(setup, manager, row.id)
+    await gradings.score_again(setup, manager, row.id)
+    statuses = [each.status for each in await _rows(setup, "score")]
+    assert statuses[-2] == GradingStatus.CANCELLED and statuses[-1] in UNFINISHED
+
+    # Once graded again, the earlier attempt is not the one to score.
+    await setup.settle()
+    await _scored(setup, acme, row.id, _reported(0.75))
+    await gradings.retry(setup, manager, row.id)
+    with pytest.raises(Conflict, match="later attempt"):
+        await gradings.score_again(setup, manager, row.id)
+
+
+async def test_a_grading_with_no_scoring_is_not_scored_again(
+    setup: Setup, acme: Acme, spring: str, clock: FakeClock
+) -> None:
+    clock.set(BEFORE_CLOSE)
+    islands = await _islands(setup, acme, text=REVIEWED, contest=LIVE)
+    [save] = await _rows(setup, "save")
+    await _step(setup, acme, save.id, "save", "build-compare", _built())
+    assert await _report(setup, save.id, "save") is GradingStatus.DONE
+    await setup.settle()
+    _, row = await _ran(setup, acme, islands)
+    assert await _report(setup, row.id, "grading") is GradingStatus.DONE
+    manager = await organiser(setup, acme.fake, 7, ISLANDS, Role.MANAGER)
+    [listed] = await gradings.list_gradings(setup, manager, islands.task)
+    assert listed.grading.scored is False
+    with pytest.raises(Conflict, match="no scoring"):
+        await gradings.score_again(setup, manager, row.id)
 
 
 @pytest.mark.parametrize(
